@@ -208,6 +208,9 @@ impl RemoteClient {
                 if let Some(ref rev) = args.rev {
                     qs.push_str(&format!("&rev={}", url_encode(rev)));
                 }
+                if args.highlight {
+                    qs.push_str("&highlight=tokens");
+                }
                 Ok(Some(self.get_json(&qs).await?))
             }
             Command::Log(args) => {
@@ -454,6 +457,12 @@ impl RemoteClient {
                 crate::cli::ApiAction::Schema => {
                     Ok(Some(self.get_json("/api/v1/veco/schema").await?))
                 }
+            },
+            Command::Lang(cmd) => match &cmd.action {
+                crate::cli::git::LangAction::Ls => {
+                    Ok(Some(self.get_json("/api/v1/veco/languages").await?))
+                }
+                _ => Ok(None),
             },
             _ => Ok(None),
         }

@@ -1,6 +1,8 @@
 //! Bare Git repository lifecycle, nested folder management, and trash-can operations.
 
 pub mod archive;
+pub mod highlight;
+pub mod lang;
 pub mod merge;
 pub mod read;
 pub mod search;

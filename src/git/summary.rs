@@ -1,4 +1,4 @@
-//! Single-call repository summary with language breakdown, README extraction, and counts.
+//! Single-call repository summary with extensible language breakdown, `.gitattributes`, README extraction, and counts.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -8,11 +8,12 @@ use gix::object::tree::EntryKind;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+use crate::git::lang::{GitAttributesRules, LanguageRegistry};
 use crate::git::read::{
     CommitInfo, commit_to_info, is_binary_bytes, list_branches, list_tags, open_gix,
     resolve_commit_oid,
 };
-use crate::git::write::{ReleaseInfo, list_releases};
+use crate::git::write::{ReleaseInfo, hydrate_release_links, list_releases};
 use crate::radicle::{CobStore, IssueState, PatchState};
 use crate::store::{CiStatusRecord, RepoRecord};
 
@@ -21,6 +22,8 @@ use crate::store::{CiStatusRecord, RepoRecord};
 pub struct LanguageStat {
     /// Human-readable language name.
     pub language: String,
+    /// Hex display color (e.g. `#b380ff` for FOL).
+    pub color: String,
     /// Total blob bytes attributed to this language.
     pub bytes: u64,
     /// Percentage of classified code bytes (`0.0..=100.0`).
@@ -62,12 +65,21 @@ pub struct RepoSummary {
     pub latest_ci_statuses: Vec<CiStatusRecord>,
 }
 
-/// Computes a full repository summary directly in-process via `gix`.
+/// Computes a full repository summary directly in-process via `gix` using built-in language rules.
 pub fn build_repo_summary(bare_dir: &Path, repo_record: RepoRecord) -> Result<RepoSummary> {
+    build_repo_summary_with_registry(bare_dir, repo_record, &LanguageRegistry::builtin())
+}
+
+/// Computes a full repository summary using a loaded `LanguageRegistry` (`languages.toml` + grammars).
+pub fn build_repo_summary_with_registry(
+    bare_dir: &Path,
+    repo_record: RepoRecord,
+    registry: &LanguageRegistry,
+) -> Result<RepoSummary> {
     let branches = list_branches(bare_dir).unwrap_or_default();
     let tags = list_tags(bare_dir).unwrap_or_default();
     let mut releases = list_releases(bare_dir).unwrap_or_default();
-    crate::git::write::hydrate_release_links(&mut releases, &repo_record.release_links);
+    hydrate_release_links(&mut releases, &repo_record.release_links);
     let open_issues = CobStore::list_issues(bare_dir, Some(IssueState::Open))
         .map(|v| v.len())
         .unwrap_or(0);
@@ -124,17 +136,24 @@ pub fn build_repo_summary(bare_dir: &Path, repo_record: RepoRecord) -> Result<Re
         .tree()
         .map_err(|e| crate::error::VecoError::Git(e.to_string()))?;
 
-    // Extract root README if present.
     let (readme_path, readme_content) = find_root_readme(&gix_repo, &root_tree);
+    let gitattrs = load_root_gitattributes(&gix_repo, &root_tree);
 
-    // Aggregate language bytes across the repository tree.
-    let mut lang_bytes: BTreeMap<&'static str, u64> = BTreeMap::new();
-    collect_language_bytes(&gix_repo, &root_tree, &mut lang_bytes);
-    let total_bytes: u64 = lang_bytes.values().sum();
+    let mut lang_bytes: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    collect_language_bytes(
+        &gix_repo,
+        &root_tree,
+        "",
+        registry,
+        gitattrs.as_ref(),
+        &mut lang_bytes,
+    );
+    let total_bytes: u64 = lang_bytes.values().map(|(_, b)| *b).sum();
     let mut languages: Vec<LanguageStat> = lang_bytes
         .into_iter()
-        .map(|(lang, bytes)| LanguageStat {
-            language: lang.to_string(),
+        .map(|(lang, (color, bytes))| LanguageStat {
+            language: lang,
+            color,
             bytes,
             percentage: if total_bytes > 0 {
                 ((bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0
@@ -167,6 +186,22 @@ pub fn build_repo_summary(bare_dir: &Path, repo_record: RepoRecord) -> Result<Re
         latest_release: releases.into_iter().next(),
         latest_ci_statuses,
     })
+}
+
+fn load_root_gitattributes(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+) -> Option<GitAttributesRules> {
+    let entry = tree.lookup_entry_by_path(".gitattributes").ok()??;
+    if !matches!(
+        entry.mode().kind(),
+        EntryKind::Blob | EntryKind::BlobExecutable
+    ) {
+        return None;
+    }
+    let blob = repo.find_blob(entry.oid()).ok()?;
+    let text = std::str::from_utf8(&blob.data).ok()?;
+    Some(GitAttributesRules::parse(text))
 }
 
 fn find_root_readme(
@@ -202,11 +237,22 @@ fn find_root_readme(
 fn collect_language_bytes(
     repo: &gix::Repository,
     tree: &gix::Tree<'_>,
-    acc: &mut BTreeMap<&'static str, u64>,
+    prefix: &str,
+    registry: &LanguageRegistry,
+    attrs: Option<&GitAttributesRules>,
+    acc: &mut BTreeMap<String, (String, u64)>,
 ) {
     for item in tree.iter() {
         let Ok(entry) = item else { continue };
         let name = entry.filename().to_str_lossy();
+        let rel_path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if attrs.is_some_and(|a| a.is_ignored(&rel_path)) {
+            continue;
+        }
         match entry.mode().kind() {
             EntryKind::Tree => {
                 if matches!(
@@ -216,59 +262,20 @@ fn collect_language_bytes(
                     continue;
                 }
                 if let Ok(sub) = repo.find_tree(entry.oid()) {
-                    collect_language_bytes(repo, &sub, acc);
+                    collect_language_bytes(repo, &sub, &rel_path, registry, attrs, acc);
                 }
             }
             EntryKind::Blob | EntryKind::BlobExecutable => {
-                if let Some(lang) = detect_language(&name)
+                if let Some(lang) = registry.detect_for_path(&rel_path, attrs)
                     && let Ok(hdr) = repo.find_header(entry.oid())
                 {
-                    *acc.entry(lang).or_insert(0) += hdr.size();
+                    let slot = acc
+                        .entry(lang.name.clone())
+                        .or_insert_with(|| (lang.color.clone(), 0));
+                    slot.1 += hdr.size();
                 }
             }
             _ => {}
         }
     }
-}
-
-fn detect_language(filename: &str) -> Option<&'static str> {
-    let lower = filename.to_ascii_lowercase();
-    if lower == "dockerfile" || lower.starts_with("dockerfile.") {
-        return Some("Dockerfile");
-    }
-    if lower == "makefile" || lower == "gnumakefile" {
-        return Some("Makefile");
-    }
-    let ext = lower.rsplit('.').next()?;
-    if ext == lower {
-        return None;
-    }
-    Some(match ext {
-        "rs" => "Rust",
-        "nix" => "Nix",
-        "go" => "Go",
-        "ts" | "tsx" | "mts" => "TypeScript",
-        "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
-        "py" => "Python",
-        "c" | "h" => "C",
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "C++",
-        "zig" => "Zig",
-        "lua" => "Lua",
-        "sh" | "bash" | "zsh" => "Shell",
-        "html" | "htm" => "HTML",
-        "css" | "scss" => "CSS",
-        "sql" => "SQL",
-        "toml" => "TOML",
-        "yaml" | "yml" => "YAML",
-        "json" => "JSON",
-        "md" | "markdown" => "Markdown",
-        "java" => "Java",
-        "kt" | "kts" => "Kotlin",
-        "rb" => "Ruby",
-        "hs" => "Haskell",
-        "ml" | "mli" => "OCaml",
-        "ex" | "exs" => "Elixir",
-        "proto" => "Protobuf",
-        _ => return None,
-    })
 }

@@ -32,6 +32,7 @@ hmac = "0.12"
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 ipnet = "2"
+libloading = "0.8"
 memchr = "2"
 rand = "0.9"
 rayon = "1"
@@ -53,6 +54,8 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "limit", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tree-sitter = "0.26"
+tree-sitter-highlight = "0.26"
 uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

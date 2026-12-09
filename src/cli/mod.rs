@@ -149,6 +149,8 @@ pub enum Command {
     },
     /// Inspect API metadata and OpenAPI 3.1 schema (`veco api schema`).
     Api(ApiCmd),
+    /// Inspect language registry and dynamic Tree-sitter syntax highlighting (`veco lang`).
+    Lang(git::LangCmd),
 }
 
 /// API inspection command (`veco api`).
@@ -767,6 +769,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 emit_json(&schema)
             }
         },
+        Command::Lang(cmd) => git::handle_lang(cmd, &cfg, cli.json),
     }
 }
 
@@ -1394,7 +1397,8 @@ fn handle_repo(
                 .get_repo_by_path(&rp)?
                 .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
             let bare = rp.bare_disk_path(repos.repos_dir());
-            let summary = crate::git::summary::build_repo_summary(&bare, rec)?;
+            let reg = crate::git::lang::LanguageRegistry::load(store.state_dir())?;
+            let summary = crate::git::summary::build_repo_summary_with_registry(&bare, rec, &reg)?;
             if json {
                 return emit_json(&summary);
             }

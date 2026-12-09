@@ -22,13 +22,15 @@ use crate::auth::Principal;
 use crate::error::{Result, VecoError};
 use crate::events::VecoEvent;
 use crate::git::archive::{ArchiveFormat, build_archive_bytes, validate_archive_ref};
+use crate::git::highlight::highlight_source;
+use crate::git::lang::LanguageRegistry;
 use crate::git::merge::MergeStrategy;
 use crate::git::read::{
     blame_file, compare_revs, diff_revs, get_commit_detail, list_branches, list_commits, list_tags,
     list_tree, read_blob,
 };
 use crate::git::search::{SearchOptions, SearchTarget, search_repos};
-use crate::git::summary::build_repo_summary;
+use crate::git::summary::build_repo_summary_with_registry;
 use crate::git::write::{
     CommitAuthor, FileWriteRequest, create_branch, create_release, create_tag, delete_branch,
     delete_file_in_bare_repo, delete_release, delete_tag, list_releases, wiki_delete, wiki_get,
@@ -47,6 +49,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/veco/health", get(health))
         .route("/api/v1/veco/schema", get(openapi_schema))
+        .route("/api/v1/veco/languages", get(list_languages))
         .route("/api/v1/veco/events", get(sse_events))
         .route("/api/v1/veco/internal/event", post(ingest_internal_event))
         .route("/api/v1/veco/whoami", get(whoami))
@@ -133,6 +136,29 @@ async fn openapi_schema(State(state): State<AppState>) -> Json<Value> {
     Json(crate::http::schema::build_openapi_schema(
         &state.config.domain,
     ))
+}
+
+async fn list_languages(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let reg = LanguageRegistry::load(&state.config.state_dir)?;
+    let items: Vec<Value> = reg
+        .list()
+        .iter()
+        .map(|l| {
+            json!({
+                "id": l.id,
+                "name": l.name,
+                "color": l.color,
+                "extensions": l.extensions,
+                "filenames": l.filenames,
+                "aliases": l.aliases,
+                "scope": l.scope,
+                "has_grammar": l.has_grammar(),
+            })
+        })
+        .collect();
+    Ok(Json(Value::Array(items)))
 }
 
 async fn ingest_internal_event(
@@ -1384,6 +1410,8 @@ struct RepoOpQuery {
     tag: Option<String>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    highlight: Option<String>,
 }
 
 fn split_repo_op(rest: &str) -> Result<(RepoPath, &str)> {
@@ -1432,7 +1460,8 @@ async fn repo_ops_get(
             if authorize(&state, &principal, "mirror:admin", &rp, None).is_err() {
                 rec.mirrors.clear();
             }
-            Ok(Json(build_repo_summary(&bare, rec)?).into_response())
+            let reg = LanguageRegistry::load(&state.config.state_dir)?;
+            Ok(Json(build_repo_summary_with_registry(&bare, rec, &reg)?).into_response())
         }
         "deploy-keys" => {
             authorize(&state, &principal, "repo:admin", &rp, None)?;
@@ -1479,7 +1508,27 @@ async fn repo_ops_get(
                 .path
                 .as_deref()
                 .ok_or_else(|| VecoError::InvalidInput("missing ?path=<file>".into()))?;
-            Ok(Json(read_blob(&bare, q.rev.as_deref(), file)?).into_response())
+            let mut blob = read_blob(&bare, q.rev.as_deref(), file)?;
+            let reg = LanguageRegistry::load(&state.config.state_dir)?;
+            if let Some(lang) = reg.detect_for_path(file, None) {
+                blob.language = Some(lang.name.clone());
+                blob.language_color = Some(lang.color.clone());
+                if let (Some(mode), Some(text)) = (q.highlight.as_deref(), blob.text.as_deref()) {
+                    let want_html =
+                        mode.eq_ignore_ascii_case("html") || mode.eq_ignore_ascii_case("both");
+                    let out = highlight_source(lang, text, want_html)?;
+                    if mode.eq_ignore_ascii_case("tokens")
+                        || mode.eq_ignore_ascii_case("both")
+                        || mode.eq_ignore_ascii_case("true")
+                    {
+                        blob.highlight_spans = Some(out.spans);
+                    }
+                    if want_html {
+                        blob.highlight_html = out.html;
+                    }
+                }
+            }
+            Ok(Json(blob).into_response())
         }
         "blame" => {
             let file = q

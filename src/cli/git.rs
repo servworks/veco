@@ -44,6 +44,9 @@ pub struct BlobArgs {
     /// Revision (defaults to `HEAD`).
     #[arg(long)]
     pub rev: Option<String>,
+    /// Apply Tree-sitter syntax highlighting (ANSI in terminal, token spans in `--json`).
+    #[arg(long)]
+    pub highlight: bool,
 }
 
 /// Commit log arguments.
@@ -355,6 +358,37 @@ pub enum WikiAction {
     },
 }
 
+/// Language registry and dynamic Tree-sitter highlighter command (`veco lang`).
+#[derive(Debug, Args)]
+pub struct LangCmd {
+    /// Language action.
+    #[command(subcommand)]
+    pub action: LangAction,
+}
+
+/// Language subcommands.
+#[derive(Debug, Subcommand)]
+pub enum LangAction {
+    /// List registered languages and whether a dynamic Tree-sitter `.so` grammar is loaded.
+    Ls,
+    /// Detect the language for a filename or path.
+    Detect {
+        /// File path or filename.
+        path: String,
+    },
+    /// Highlight a local file using the dynamic Tree-sitter grammar engine.
+    Highlight {
+        /// Local file path to highlight.
+        file: PathBuf,
+        /// Optional explicit language ID or name override.
+        #[arg(long)]
+        lang: Option<String>,
+        /// Emit sanitized HTML instead of ANSI terminal colors.
+        #[arg(long)]
+        html: bool,
+    },
+}
+
 fn bare_path(cfg: &VecoConfig, repo: &str) -> Result<PathBuf> {
     let rp = RepoPath::parse(repo)?;
     let disk = rp.bare_disk_path(&cfg.repos_dir);
@@ -394,17 +428,115 @@ pub fn handle_tree(args: TreeArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
 /// Handles `veco blob`.
 pub fn handle_blob(args: BlobArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
     let disk = bare_path(cfg, &args.repo)?;
-    let blob = read_blob(&disk, args.rev.as_deref(), &args.file)?;
+    let mut blob = read_blob(&disk, args.rev.as_deref(), &args.file)?;
+    let reg = crate::git::lang::LanguageRegistry::load(&cfg.state_dir)?;
+    let detected = reg.detect_for_path(&args.file, None);
+    if let Some(lang) = detected {
+        blob.language = Some(lang.name.clone());
+        blob.language_color = Some(lang.color.clone());
+        if args.highlight
+            && let Some(ref text) = blob.text
+        {
+            let hl = crate::git::highlight::highlight_source(lang, text, false)?;
+            blob.highlight_spans = Some(hl.spans);
+        }
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&blob)?);
         return Ok(());
     }
-    if let Some(text) = blob.text {
-        print!("{text}");
+    if let Some(ref text) = blob.text {
+        if args.highlight
+            && let Some(ref spans) = blob.highlight_spans
+            && !spans.is_empty()
+        {
+            print!("{}", crate::git::highlight::render_ansi(text, spans));
+        } else {
+            print!("{text}");
+        }
     } else {
         println!("<binary blob: {} bytes>", blob.size);
     }
     Ok(())
+}
+
+/// Handles `veco lang`.
+pub fn handle_lang(cmd: LangCmd, cfg: &VecoConfig, json: bool) -> Result<()> {
+    let reg = crate::git::lang::LanguageRegistry::load(&cfg.state_dir)?;
+    match cmd.action {
+        LangAction::Ls => {
+            if json {
+                let items: Vec<serde_json::Value> = reg
+                    .list()
+                    .iter()
+                    .map(|l| {
+                        serde_json::json!({
+                            "id": l.id,
+                            "name": l.name,
+                            "color": l.color,
+                            "extensions": l.extensions,
+                            "has_grammar": l.has_grammar(),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&items)?);
+                return Ok(());
+            }
+            for l in reg.list() {
+                println!(
+                    "{:<14} {:<18} {:<8} grammar={:<5} exts={}",
+                    l.id,
+                    l.name,
+                    l.color,
+                    l.has_grammar(),
+                    l.extensions.join(",")
+                );
+            }
+            Ok(())
+        }
+        LangAction::Detect { path } => {
+            let detected = reg.detect_for_path(&path, None);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&detected)?);
+                return Ok(());
+            }
+            match detected {
+                Some(l) => println!("{} ({}, grammar={})", l.name, l.color, l.has_grammar()),
+                None => println!("unknown"),
+            }
+            Ok(())
+        }
+        LangAction::Highlight { file, lang, html } => {
+            let source = fs::read_to_string(&file)?;
+            let def = match lang {
+                Some(ref spec) => reg
+                    .find(spec)
+                    .ok_or_else(|| VecoError::NotFound(format!("unknown language: {spec}")))?,
+                None => reg
+                    .detect_for_path(&file.to_string_lossy(), None)
+                    .ok_or_else(|| {
+                        VecoError::NotFound(format!(
+                            "could not detect language for {}",
+                            file.display()
+                        ))
+                    })?,
+            };
+            let out = crate::git::highlight::highlight_source(def, &source, html)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else if html {
+                println!("{}", out.html.unwrap_or_default());
+            } else if !out.spans.is_empty() {
+                print!(
+                    "{}",
+                    crate::git::highlight::render_ansi(&source, &out.spans)
+                );
+            } else {
+                print!("{source}");
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Handles `veco log`.

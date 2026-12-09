@@ -147,6 +147,18 @@ pub struct BlobContent {
     /// UTF-8 text if non-binary and valid UTF-8.
     #[serde(default)]
     pub text: Option<String>,
+    /// Detected language display name (e.g. `FOL`, `Rust`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Detected language hex color (e.g. `#b380ff`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language_color: Option<String>,
+    /// Syntax highlight token spans when highlighting is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_spans: Option<Vec<crate::git::highlight::HighlightSpan>>,
+    /// Sanitized syntax-highlighted HTML when `?highlight=html` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_html: Option<String>,
     /// Raw bytes (omitted from JSON serialization unless callers request base64).
     #[serde(skip)]
     pub bytes: Vec<u8>,
@@ -577,6 +589,10 @@ pub fn read_blob(bare_dir: &Path, rev: Option<&str>, file_path: &str) -> Result<
         size: bytes.len(),
         is_binary,
         text,
+        language: None,
+        language_color: None,
+        highlight_spans: None,
+        highlight_html: None,
         bytes,
     })
 }
