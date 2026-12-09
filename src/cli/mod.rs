@@ -1,5 +1,7 @@
 //! Command-line interface for veco (`--json` and human-readable output).
 
+pub mod acl;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -71,6 +73,8 @@ pub enum Command {
     Repo(RepoCmd),
     /// Manage nested namespace folders.
     Folder(FolderCmd),
+    /// Inspect and manage Gitolite-grade ACL policies and audit logs.
+    Acl(acl::AclCmd),
 }
 
 // -----------------------------------------------------------------------------
@@ -560,6 +564,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Org(cmd) => handle_org(cmd, &store, cli.json),
         Command::Repo(cmd) => handle_repo(cmd, &store, &repos, &actor, cli.json),
         Command::Folder(cmd) => handle_folder(cmd, &repos, cli.json),
+        Command::Acl(cmd) => acl::handle_acl(cmd, &cfg, &store, cli.json),
     }
 }
 

@@ -8,6 +8,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::acl::Policy;
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::events::{EventBus, VecoEvent};
@@ -89,10 +90,19 @@ impl RepoManager {
             )));
         }
 
+        let policy = Policy::load_or_default(&self.config.policy_path())?;
+        let (policy_private, policy_branch) = policy.resolve_folder_defaults(repo_path);
+
         let branch = default_branch
             .filter(|b| !b.is_empty())
-            .unwrap_or(&self.config.default_branch)
-            .to_string();
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if !policy_branch.is_empty() {
+                    policy_branch
+                } else {
+                    self.config.default_branch.clone()
+                }
+            });
 
         init_bare_git_dir(&disk_path, &branch)?;
 
@@ -101,7 +111,7 @@ impl RepoManager {
             uuid: Uuid::new_v4(),
             path: repo_path.canonical(),
             rid: None,
-            private: private.unwrap_or(self.config.private_by_default),
+            private: private.unwrap_or(policy_private || self.config.private_by_default),
             archived: false,
             description: description.unwrap_or("").to_string(),
             default_branch: branch,

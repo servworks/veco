@@ -1,5 +1,6 @@
 //! Unified Git, Radicle & Forge Engine (`veco`).
 
+pub mod acl;
 pub mod auth;
 pub mod cli;
 pub mod config;
