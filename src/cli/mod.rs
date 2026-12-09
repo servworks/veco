@@ -626,7 +626,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         cfg.repos_dir = dir.clone();
     }
     if let Some(ref dir) = cli.state_dir {
-        cfg.state_dir = dir.clone();
+        cfg.rebind_state_dir(dir.clone());
     }
 
     let store = StateStore::open(&cfg.state_dir)?;

@@ -250,14 +250,7 @@ impl VecoConfig {
         if let Ok(v) = std::env::var("VECO_STATE_DIR")
             && !v.is_empty()
         {
-            let state = PathBuf::from(v);
-            self.state_dir = state.clone();
-            if self.server.unix_socket == Path::new("/var/lib/veco/veco.sock") {
-                self.server.unix_socket = state.join("veco.sock");
-            }
-            if self.server.ssh_host_key == Path::new("/var/lib/veco/ssh_host_ed25519_key") {
-                self.server.ssh_host_key = state.join("ssh_host_ed25519_key");
-            }
+            self.rebind_state_dir(PathBuf::from(v));
         }
         if let Ok(v) = std::env::var("VECO_DOMAIN")
             && !v.is_empty()
@@ -301,6 +294,20 @@ impl VecoConfig {
             && !v.is_empty()
         {
             self.ci.muros_token = Some(v);
+        }
+    }
+
+    /// Rebinds `state_dir` and updates default subpaths (`unix_socket`, `ssh_host_key`, `rad_home`).
+    pub fn rebind_state_dir(&mut self, state: PathBuf) {
+        self.state_dir = state.clone();
+        if self.server.unix_socket == Path::new("/var/lib/veco/veco.sock") {
+            self.server.unix_socket = state.join("veco.sock");
+        }
+        if self.server.ssh_host_key == Path::new("/var/lib/veco/ssh_host_ed25519_key") {
+            self.server.ssh_host_key = state.join("ssh_host_ed25519_key");
+        }
+        if self.radicle.rad_home == Path::new("/var/lib/radicle") {
+            self.radicle.rad_home = state.join("radicle");
         }
     }
 
