@@ -561,6 +561,13 @@ pub enum RepoAction {
         #[arg(long)]
         private: bool,
     },
+    /// Clone a repository into a local working directory.
+    Clone {
+        /// Repository path (`owner/[folder/]repo`).
+        path: String,
+        /// Optional destination directory.
+        dest: Option<PathBuf>,
+    },
 }
 
 // -----------------------------------------------------------------------------
@@ -1378,6 +1385,33 @@ fn handle_repo(
                 return emit_json(&rec);
             }
             println!("forked {} -> {}", src, rec.path);
+            Ok(())
+        }
+        RepoAction::Clone { path, dest } => {
+            let rp = RepoPath::parse(&path)?;
+            let src_disk = rp.bare_disk_path(repos.repos_dir());
+            if !src_disk.exists() {
+                return Err(VecoError::NotFound(format!("repository not found: {rp}")));
+            }
+            let target_dir = dest.unwrap_or_else(|| PathBuf::from(rp.name().as_str()));
+            let out = std::process::Command::new("git")
+                .arg("clone")
+                .arg(&src_disk)
+                .arg(&target_dir)
+                .output()?;
+            if !out.status.success() {
+                return Err(VecoError::Git(format!(
+                    "git clone failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            if json {
+                return emit_json(&serde_json::json!({
+                    "repo": rp.canonical(),
+                    "dest": target_dir,
+                }));
+            }
+            println!("cloned {} -> {}", rp.canonical(), target_dir.display());
             Ok(())
         }
     }

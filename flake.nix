@@ -1,5 +1,5 @@
 {
-  description = "veco Rust development shell";
+  description = "veco — Unified Git, Radicle & Forge Engine";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs?rev=4c1018dae018162ec878d42fec712642d214fdfa";
@@ -8,8 +8,14 @@
   };
 
   outputs =
-    { nixpkgs, flake-utils, nixgl, ... }:
-    flake-utils.lib.eachDefaultSystem (
+    { self, nixpkgs, flake-utils, nixgl, ... }:
+    let
+      nixosModules = {
+        veco = import ./nix/module.nix { inherit self; };
+        default = import ./nix/module.nix { inherit self; };
+      };
+    in
+    (flake-utils.lib.eachDefaultSystem (
       system:
       let
         overlays = [
@@ -27,6 +33,21 @@
           config = {
             allowUnfree = true;
             nvidia.acceptLicense = true;
+          };
+        };
+
+        vecoPkg = pkgs.rustPlatform.buildRustPackage {
+          pname = "veco";
+          version = "0.1.0";
+          src = self;
+          cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          nativeCheckInputs = [ pkgs.git pkgs.openssh ];
+          doCheck = false;
+          meta = with pkgs.lib; {
+            description = "Unified standalone Git, Radicle & Forge engine";
+            license = licenses.mit;
+            mainProgram = "veco";
           };
         };
 
@@ -71,6 +92,11 @@
         ];
       in
       {
+        packages = {
+          default = vecoPkg;
+          veco = vecoPkg;
+        };
+
         devShells.default = pkgs.mkShell {
           packages = [
             pkgs.rustc
@@ -92,14 +118,7 @@
             nixglPkgs.nixVulkanNvidia
           ] ++ guiLibs;
 
-          # A musl toolchain for the static build, handed over as a path rather than a package.
-          # As a package its headers land on the default search path, and an ordinary build then
-          # compiles against musl while linking against glibc -- which succeeds without a word and
-          # crashes at startup. Only the static build is given it: .make.lua reads MUSL_CC.
-          # gcc targeting musl, which is the only one of the two that has a C++ standard library.
           MUSL_CC = pkgs.pkgsMusl.stdenv.cc;
-          # musl-clang: the host clang, pointed at musl's headers and libs. C only -- it has no
-          # libstdc++, so a C++ build against it fails on the first #include <string>.
           MUSL_CLANG = pkgs.musl.dev;
 
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
@@ -107,5 +126,7 @@
           WGPU_DEBUG = "0";
         };
       }
-    );
+    )) // {
+      inherit nixosModules;
+    };
 }
