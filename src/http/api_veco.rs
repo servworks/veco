@@ -1584,6 +1584,12 @@ async fn repo_ops_get(
                     .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
             Ok(Json(CobStore::diff_patch(&bare, id)?).into_response())
         }
+        "patches/mergeable" => {
+            let id =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
+            Ok(Json(CobStore::check_mergeable(&bare, id)?).into_response())
+        }
         "rad" => Ok(Json(state.radicle.status(Some(&rp))?).into_response()),
         "mirrors" => {
             authorize(&state, &principal, "mirror:admin", &rp, None)?;
@@ -1894,14 +1900,51 @@ async fn repo_ops_post(
         }
         "patches/comment" => {
             authorize(&state, &principal, "patch:write", &rp, None)?;
-            let patch = CobStore::comment_patch(
+            let location = match (
+                body.get("file_path").and_then(Value::as_str),
+                body.get("line").and_then(Value::as_u64),
+            ) {
+                (Some(fp), Some(ln)) => Some(crate::radicle::CommentLocation {
+                    file_path: fp.to_string(),
+                    line: ln as u32,
+                    side: body
+                        .get("side")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    commit_oid: body
+                        .get("commit_oid")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                }),
+                _ => None,
+            };
+            let patch = CobStore::comment_patch_inline(
                 &bare,
                 &str_field(&body, "id")?,
                 &str_field(&body, "body")?,
-                None,
+                body.get("reply_to")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                location,
                 &author,
             )?;
             publish_api_cob(&state, &rp, "patch", &patch.id, "comment", &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/update" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let preview = CobStore::get_patch(&bare, &id)?;
+            let head = body
+                .get("head")
+                .and_then(Value::as_str)
+                .unwrap_or(&preview.head_branch);
+            let desc = body
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("updated revision");
+            let patch = CobStore::add_patch_revision(&bare, &id, head, desc, &author)?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "synchronize", &actor);
             Ok(Json(serde_json::to_value(patch)?))
         }
         "patches/state" => {
@@ -1953,13 +1996,18 @@ async fn repo_ops_post(
                     )?;
                 }
             }
-            let (merged, res) = CobStore::merge_patch(
+            let delete_branch = body
+                .get("delete_branch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (merged, res) = CobStore::merge_patch_with_options(
                 &bare,
                 &id,
                 strat,
                 &author,
                 dec.requirements,
                 rec.ci_statuses,
+                delete_branch,
             )?;
             publish_api_push(&state, &rp, &actor, &res.full_ref, &res.commit_oid);
             publish_api_cob(&state, &rp, "patch", &merged.id, "merge", &actor);

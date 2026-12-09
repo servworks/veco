@@ -30,6 +30,35 @@ struct CobManifest {
     version: u32,
 }
 
+/// Optional inline code-review location on a patch diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentLocation {
+    /// File path relative to repository root.
+    pub file_path: String,
+    /// 1-based line number in the target diff side.
+    pub line: u32,
+    /// Diff side (`old` or `new`, defaults to `new`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    /// Optional commit OID the inline comment targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_oid: Option<String>,
+}
+
+/// Worktree-free mergeability check result for a patch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeabilityReport {
+    /// Whether the patch merges cleanly without conflicts.
+    pub mergeable: bool,
+    /// Current base branch tip commit SHA.
+    pub base_oid: String,
+    /// Patch head commit SHA.
+    pub head_oid: String,
+    /// Conflicting file paths when `mergeable` is `false`.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+}
+
 /// Comment attached to an issue or patch thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CobComment {
@@ -42,6 +71,9 @@ pub struct CobComment {
     /// Optional reply-to comment ID.
     #[serde(default)]
     pub reply_to: Option<String>,
+    /// Optional inline diff location for code-review comments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<CommentLocation>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
@@ -239,6 +271,8 @@ enum PatchOp {
         body: String,
         #[serde(default)]
         reply_to: Option<String>,
+        #[serde(default)]
+        location: Option<CommentLocation>,
     },
     Review {
         revision_id: String,
@@ -545,7 +579,9 @@ impl CobStore {
         let root_oid = write_cob_commit(bare_dir, PATCH_TYPE_NAME, None, &op, &req.author)?;
         let full_ref = format!("refs/cobs/{PATCH_TYPE_NAME}/{root_oid}");
         update_ref_cas(bare_dir, &full_ref, &root_oid, ZERO_OID)?;
-        Self::get_patch(bare_dir, &root_oid)
+        let patch = Self::get_patch(bare_dir, &root_oid)?;
+        let _ = sync_patch_pull_ref(bare_dir, patch.number, &patch.head_oid);
+        Ok(patch)
     }
 
     /// Lists all `xyz.radicle.patch` COBs sorted by deterministic ordinal number.
@@ -585,12 +621,69 @@ impl CobStore {
         compare_revs(bare_dir, &patch.base_oid, &patch.head_oid)
     }
 
+    /// Checks whether a patch merges cleanly into its current base branch without mutating refs.
+    pub fn check_mergeable(bare_dir: &Path, id_or_num: &str) -> Result<MergeabilityReport> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        let repo = open_gix(bare_dir)?;
+        let base_oid = resolve_commit_oid(&repo, Some(&patch.base_branch))?
+            .ok_or_else(|| {
+                VecoError::NotFound(format!("base branch not found: {}", patch.base_branch))
+            })?
+            .to_string();
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(bare_dir)
+            .args([
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                &base_oid,
+                &patch.head_oid,
+            ])
+            .output()?;
+        if out.status.success() {
+            return Ok(MergeabilityReport {
+                mergeable: true,
+                base_oid,
+                head_oid: patch.head_oid,
+                conflicts: Vec::new(),
+            });
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut conflicts = Vec::new();
+        for line in stdout.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            conflicts.push(trimmed.to_string());
+        }
+        Ok(MergeabilityReport {
+            mergeable: false,
+            base_oid,
+            head_oid: patch.head_oid,
+            conflicts,
+        })
+    }
+
     /// Appends a discussion comment to a patch COB.
     pub fn comment_patch(
         bare_dir: &Path,
         id_or_num: &str,
         body: &str,
         reply_to: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        Self::comment_patch_inline(bare_dir, id_or_num, body, reply_to, None, author)
+    }
+
+    /// Appends a general or inline diff code-review comment to a patch COB.
+    pub fn comment_patch_inline(
+        bare_dir: &Path,
+        id_or_num: &str,
+        body: &str,
+        reply_to: Option<String>,
+        location: Option<CommentLocation>,
         author: &CommitAuthor,
     ) -> Result<Patch> {
         if body.trim().is_empty() {
@@ -606,6 +699,7 @@ impl CobStore {
             &PatchOp::Comment {
                 body: body.to_string(),
                 reply_to,
+                location,
             },
             author,
         )?;
@@ -664,12 +758,14 @@ impl CobStore {
             &patch.id,
             &PatchOp::Revision {
                 base_oid,
-                head_oid,
+                head_oid: head_oid.clone(),
                 description: description.to_string(),
             },
             author,
         )?;
-        Self::get_patch(bare_dir, &patch.id)
+        let updated = Self::get_patch(bare_dir, &patch.id)?;
+        let _ = sync_patch_pull_ref(bare_dir, updated.number, &head_oid);
+        Ok(updated)
     }
 
     /// Merges a patch into its target base branch (merge, squash, or rebase) and records COB merge op.
@@ -680,6 +776,27 @@ impl CobStore {
         author: &CommitAuthor,
         requirements: BranchRequirements,
         ci_statuses: Vec<CiStatusRecord>,
+    ) -> Result<(Patch, MergeResult)> {
+        Self::merge_patch_with_options(
+            bare_dir,
+            id_or_num,
+            strategy,
+            author,
+            requirements,
+            ci_statuses,
+            false,
+        )
+    }
+
+    /// Merges a patch into its target base branch with optional head-branch deletion.
+    pub fn merge_patch_with_options(
+        bare_dir: &Path,
+        id_or_num: &str,
+        strategy: MergeStrategy,
+        author: &CommitAuthor,
+        requirements: BranchRequirements,
+        ci_statuses: Vec<CiStatusRecord>,
+        delete_branch: bool,
     ) -> Result<(Patch, MergeResult)> {
         let patch = Self::get_patch(bare_dir, id_or_num)?;
         if patch.state == PatchState::Merged {
@@ -718,6 +835,10 @@ impl CobStore {
             },
             author,
         )?;
+        if delete_branch && !patch.head_branch.is_empty() && patch.head_branch != patch.base_branch
+        {
+            let _ = crate::git::write::delete_branch(bare_dir, &patch.head_branch);
+        }
         let updated = Self::get_patch(bare_dir, &patch.id)?;
         Ok((updated, merge_res))
     }
@@ -752,6 +873,23 @@ fn normalize_tags(items: Vec<String>) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .collect();
     set.into_iter().collect()
+}
+
+/// Maintains the synthetic read-only `refs/pull/<number>/head` ref for CI/fetch consumption.
+pub fn sync_patch_pull_ref(bare_dir: &Path, number: u64, head_oid: &str) -> Result<()> {
+    let full_ref = format!("refs/pull/{number}/head");
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(bare_dir)
+        .args(["update-ref", &full_ref, head_oid])
+        .output()?;
+    if !out.status.success() {
+        return Err(VecoError::Git(format!(
+            "failed to update {full_ref}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 fn load_all_issues(bare_dir: &Path) -> Result<Vec<Issue>> {
@@ -907,6 +1045,7 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     author: ev.author,
                     body,
                     reply_to,
+                    location: None,
                     created_at: ev.timestamp,
                 });
             }
@@ -1019,12 +1158,17 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     created_at: ev.timestamp,
                 });
             }
-            PatchOp::Comment { body, reply_to } => {
+            PatchOp::Comment {
+                body,
+                reply_to,
+                location,
+            } => {
                 comments.push(CobComment {
                     id: ev.oid,
                     author: ev.author,
                     body,
                     reply_to,
+                    location,
                     created_at: ev.timestamp,
                 });
             }

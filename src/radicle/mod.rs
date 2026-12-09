@@ -4,8 +4,9 @@ pub mod cob;
 pub mod sync;
 
 pub use cob::{
-    CobComment, CobStore, ISSUE_TYPE_NAME, Issue, IssueState, NewPatchRequest, PATCH_TYPE_NAME,
-    Patch, PatchMergeRecord, PatchReview, PatchRevision, PatchState, ReviewVerdict,
+    CobComment, CobStore, CommentLocation, ISSUE_TYPE_NAME, Issue, IssueState, MergeabilityReport,
+    NewPatchRequest, PATCH_TYPE_NAME, Patch, PatchMergeRecord, PatchReview, PatchRevision,
+    PatchState, ReviewVerdict,
 };
 pub use sync::{RadicleEngine, RadicleRepoStatus, RadicleStatus, RadicleSyncReport};
 

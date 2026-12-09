@@ -341,6 +341,8 @@ pub fn is_internal_ref(ref_name: &str) -> bool {
         || ref_name.starts_with("refs/forge/")
         || ref_name == "refs/cobs"
         || ref_name.starts_with("refs/cobs/")
+        || ref_name == "refs/pull"
+        || ref_name.starts_with("refs/pull/")
 }
 
 #[cfg(test)]
@@ -385,6 +387,7 @@ mod tests {
         assert!(is_internal_ref("refs/veco/meta"));
         assert!(is_internal_ref("refs/forge/meta"));
         assert!(is_internal_ref("refs/cobs/xyz.radicle.issue/1"));
+        assert!(is_internal_ref("refs/pull/1/head"));
         assert!(!is_internal_ref("refs/heads/main"));
         assert!(!is_internal_ref("refs/tags/v1.0.0"));
     }

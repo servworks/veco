@@ -1037,10 +1037,44 @@ impl RemoteClient {
                 ))
                 .await?,
             )),
-            PatchAction::Comment { repo, id, body } => Ok(Some(
+            PatchAction::Mergeable { repo, id } => Ok(Some(
+                self.get_json(&format!(
+                    "/api/v1/veco/repo/{repo}/-/patches/mergeable?id={}",
+                    url_encode(id)
+                ))
+                .await?,
+            )),
+            PatchAction::Update {
+                repo,
+                id,
+                head,
+                description,
+            } => Ok(Some(
+                self.post_json(
+                    &format!("/api/v1/veco/repo/{repo}/-/patches/update"),
+                    &json!({ "id": id, "head": head, "description": description }),
+                )
+                .await?,
+            )),
+            PatchAction::Comment {
+                repo,
+                id,
+                body,
+                file,
+                line,
+                side,
+                commit,
+            } => Ok(Some(
                 self.post_json(
                     &format!("/api/v1/veco/repo/{repo}/-/patches/comment"),
-                    &json!({ "id": id, "body": body }),
+                    &json!({
+                        "id": id,
+                        "body": body,
+                        "file_path": file,
+                        "line": line,
+                        "side": side,
+                        "commit_oid": commit,
+                    }),
                 )
                 .await?,
             )),
@@ -1056,10 +1090,19 @@ impl RemoteClient {
                 )
                 .await?,
             )),
-            PatchAction::Merge { repo, id, strategy } => Ok(Some(
+            PatchAction::Merge {
+                repo,
+                id,
+                strategy,
+                delete_branch,
+            } => Ok(Some(
                 self.post_json(
                     &format!("/api/v1/veco/repo/{repo}/-/patches/merge"),
-                    &json!({ "id": id, "strategy": strategy }),
+                    &json!({
+                        "id": id,
+                        "strategy": strategy,
+                        "delete_branch": delete_branch,
+                    }),
                 )
                 .await?,
             )),

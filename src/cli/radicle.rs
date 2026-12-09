@@ -178,7 +178,27 @@ pub enum PatchAction {
         /// Patch number or COB OID.
         id: String,
     },
-    /// Add a comment to a patch.
+    /// Check whether a patch merges cleanly into its base branch without conflicts.
+    Mergeable {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+    },
+    /// Append a new revision to a patch from its head branch or a specified revision.
+    Update {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Optional head revision (defaults to the patch's head branch).
+        #[arg(long)]
+        head: Option<String>,
+        /// Revision description.
+        #[arg(long, default_value = "updated revision")]
+        description: String,
+    },
+    /// Add a general or inline code-review comment to a patch.
     Comment {
         /// Repository path.
         repo: String,
@@ -186,6 +206,18 @@ pub enum PatchAction {
         id: String,
         /// Comment markdown body.
         body: String,
+        /// Optional file path for an inline diff comment.
+        #[arg(long)]
+        file: Option<String>,
+        /// Optional 1-based line number for an inline diff comment.
+        #[arg(long)]
+        line: Option<u32>,
+        /// Optional diff side (`old` or `new`).
+        #[arg(long)]
+        side: Option<String>,
+        /// Optional commit SHA for the inline comment.
+        #[arg(long)]
+        commit: Option<String>,
     },
     /// Submit a code review verdict (`accept`, `reject`, `comment`).
     Review {
@@ -209,6 +241,9 @@ pub enum PatchAction {
         /// Merge strategy (`merge`, `squash`, `rebase`).
         #[arg(long, default_value = "merge")]
         strategy: String,
+        /// Delete the head branch after a successful merge.
+        #[arg(long)]
+        delete_branch: bool,
     },
     /// Close (archive) a patch without merging.
     Close {
@@ -686,14 +721,75 @@ pub fn handle_patch(
             }
             Ok(())
         }
-        PatchAction::Comment { repo, id, body } => {
+        PatchAction::Mergeable { repo, id } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rep = CobStore::check_mergeable(&rp.bare_disk_path(&cfg.repos_dir), &id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            println!("mergeable: {}", rep.mergeable);
+            for c in rep.conflicts {
+                println!("conflict:  {c}");
+            }
+            Ok(())
+        }
+        PatchAction::Update {
+            repo,
+            id,
+            head,
+            description,
+        } => {
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
-            let patch = CobStore::comment_patch(
+            let bare = rp.bare_disk_path(&cfg.repos_dir);
+            let preview = CobStore::get_patch(&bare, &id)?;
+            let head_ref = head.unwrap_or(preview.head_branch);
+            let patch = CobStore::add_patch_revision(&bare, &id, &head_ref, &description, &author)?;
+            bus.publish(VecoEvent::CobChanged {
+                repo_uuid: rec.uuid,
+                kind: "patch".into(),
+                object_id: patch.id.clone(),
+                action: "synchronize".into(),
+                actor: actor.to_string(),
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&patch)?);
+            } else {
+                println!(
+                    "updated patch !{} (revisions={})",
+                    patch.number,
+                    patch.revisions.len()
+                );
+            }
+            Ok(())
+        }
+        PatchAction::Comment {
+            repo,
+            id,
+            body,
+            file,
+            line,
+            side,
+            commit,
+        } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = check_not_archived(store, &rp)?;
+            let location = match (file, line) {
+                (Some(file_path), Some(line)) => Some(crate::radicle::CommentLocation {
+                    file_path,
+                    line,
+                    side,
+                    commit_oid: commit,
+                }),
+                _ => None,
+            };
+            let patch = CobStore::comment_patch_inline(
                 &rp.bare_disk_path(&cfg.repos_dir),
                 &id,
                 &body,
                 None,
+                location,
                 &author,
             )?;
             bus.publish(VecoEvent::CobChanged {
@@ -745,7 +841,12 @@ pub fn handle_patch(
             }
             Ok(())
         }
-        PatchAction::Merge { repo, id, strategy } => {
+        PatchAction::Merge {
+            repo,
+            id,
+            strategy,
+            delete_branch,
+        } => {
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let strat = MergeStrategy::parse(&strategy)?;
@@ -768,13 +869,14 @@ pub fn handle_patch(
                 repo: Some(rec.clone()),
             })?;
 
-            let (merged, res) = CobStore::merge_patch(
+            let (merged, res) = CobStore::merge_patch_with_options(
                 &bare,
                 &id,
                 strat,
                 &author,
                 dec.requirements,
                 rec.ci_statuses.clone(),
+                delete_branch,
             )?;
             bus.publish(VecoEvent::CobChanged {
                 repo_uuid: rec.uuid,

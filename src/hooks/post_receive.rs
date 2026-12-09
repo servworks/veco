@@ -4,6 +4,7 @@ use std::io::{self, BufRead};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -15,7 +16,7 @@ use crate::git::read::get_commit_detail;
 use crate::git::write::CommitAuthor;
 use crate::hooks::pre_receive::{parse_hook_lines, read_push_options_from_env};
 use crate::path::RepoPath;
-use crate::radicle::{CobStore, NewPatchRequest};
+use crate::radicle::{CobStore, IssueState, NewPatchRequest, PatchState};
 use crate::store::{StateStore, append_jsonl, lock_file};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -185,7 +186,138 @@ pub async fn record_post_receive_with_options(
         dispatch_event(cfg, bus, &cob_event).await;
     }
 
+    if let Some(ref rec) = repo_rec {
+        let bare = parent.bare_disk_path(&cfg.repos_dir);
+        let actor_name = actor.strip_prefix("user:").unwrap_or(actor).to_string();
+        let author = CommitAuthor {
+            name: actor_name.clone(),
+            email: format!("{actor_name}@{}", cfg.domain),
+        };
+        let default_ref = format!("refs/heads/{}", rec.default_branch);
+
+        // Auto-update open/draft patches whose head_branch advanced in this push.
+        if let Ok(patches) = CobStore::list_patches(&bare, None) {
+            for upd in &updates {
+                let Some(branch) = upd.ref_name.strip_prefix("refs/heads/") else {
+                    continue;
+                };
+                if upd.new_oid == ZERO_OID {
+                    continue;
+                }
+                for p in &patches {
+                    if matches!(p.state, PatchState::Open | PatchState::Draft)
+                        && p.head_branch == branch
+                        && p.head_oid != upd.new_oid
+                        && let Ok(updated) = CobStore::add_patch_revision(
+                            &bare,
+                            &p.id,
+                            &upd.new_oid,
+                            "updated by push",
+                            &author,
+                        )
+                    {
+                        println!(
+                            "veco: updated patch !{} -> {}",
+                            updated.number,
+                            &upd.new_oid[..upd.new_oid.len().min(7)]
+                        );
+                        let cob_event = VecoEvent::CobChanged {
+                            repo_uuid: rec.uuid,
+                            kind: "patch".to_string(),
+                            object_id: updated.id,
+                            action: "synchronize".to_string(),
+                            actor: actor_name.clone(),
+                        };
+                        dispatch_event(cfg, bus, &cob_event).await;
+                    }
+                }
+            }
+        }
+
+        // Auto-close issues referenced via `Fixes #N` / `Closes #N` / `Resolves #N` on default branch.
+        for upd in &updates {
+            if upd.ref_name != default_ref || upd.new_oid == ZERO_OID {
+                continue;
+            }
+            for (commit_oid, issue_num) in
+                extract_closing_issue_refs(&bare, &upd.old_oid, &upd.new_oid)
+            {
+                let id_str = issue_num.to_string();
+                if let Ok(issue) = CobStore::get_issue(&bare, &id_str)
+                    && issue.state == IssueState::Open
+                {
+                    let short = &commit_oid[..commit_oid.len().min(7)];
+                    let _ = CobStore::comment_issue(
+                        &bare,
+                        &issue.id,
+                        &format!("Closed automatically by commit `{short}`."),
+                        None,
+                        &author,
+                    );
+                    if let Ok(closed) =
+                        CobStore::set_issue_state(&bare, &issue.id, IssueState::Closed, &author)
+                    {
+                        println!("veco: closed issue #{} via {short}", closed.number);
+                        let cob_event = VecoEvent::CobChanged {
+                            repo_uuid: rec.uuid,
+                            kind: "issue".to_string(),
+                            object_id: closed.id,
+                            action: "close".to_string(),
+                            actor: actor_name.clone(),
+                        };
+                        dispatch_event(cfg, bus, &cob_event).await;
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Scans newly pushed commits in `old_oid..new_oid` for `Fixes #N` / `Closes #N` / `Resolves #N`.
+pub fn extract_closing_issue_refs(
+    bare_dir: &Path,
+    old_oid: &str,
+    new_oid: &str,
+) -> Vec<(String, u64)> {
+    let range = if old_oid == ZERO_OID {
+        new_oid.to_string()
+    } else {
+        format!("{old_oid}..{new_oid}")
+    };
+    let Ok(out) = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(bare_dir)
+        .args(["log", "--max-count=100", "--format=%H%x00%B%x1e", &range])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(re) = Regex::new(
+        r"(?i)\b(?:fix|fixes|fixed|close|closes|closed|resolve|resolves|resolved)\s+#(\d+)\b",
+    ) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for rec in String::from_utf8_lossy(&out.stdout).split('\x1e') {
+        let Some((sha, msg)) = rec.trim().split_once('\0') else {
+            continue;
+        };
+        let sha = sha.trim();
+        for caps in re.captures_iter(msg) {
+            if let Some(num) = caps.get(1).and_then(|m| m.as_str().parse::<u64>().ok())
+                && seen.insert(num)
+            {
+                found.push((sha.to_string(), num));
+            }
+        }
+    }
+    found
 }
 
 async fn dispatch_event(cfg: &VecoConfig, bus: Option<&EventBus>, event: &VecoEvent) {
