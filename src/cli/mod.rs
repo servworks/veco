@@ -3,6 +3,7 @@
 pub mod acl;
 pub mod client;
 pub mod git;
+pub mod ops;
 pub mod radicle;
 
 use std::fs;
@@ -129,6 +130,16 @@ pub enum Command {
         /// Hook phase (`pre-receive` or `post-receive`).
         phase: String,
     },
+    /// Manage built-in 3-way Git mirrors and SSH probe/hostkeys.
+    Mirror(ops::MirrorCmd),
+    /// Manage repository webhooks, HMAC delivery logs, and replay.
+    Webhook(ops::WebhookCmd),
+    /// Manage `muros` CI triggers and commit check statuses.
+    Ci(ops::CiCmd),
+    /// Run system health and consistency diagnostics.
+    Doctor,
+    /// Run maintenance tasks (`gc`, `fsck`, `commit-graph`, `stats`, `trash-prune`, `backup`, `import-legacy`).
+    Maint(ops::MaintCmd),
 }
 
 // -----------------------------------------------------------------------------
@@ -670,14 +681,26 @@ pub async fn run(cli: Cli) -> Result<()> {
                 "unknown hook phase: {other}"
             ))),
         },
+        Command::Mirror(cmd) => ops::handle_mirror(cmd, &cfg, &store, cli.json),
+        Command::Webhook(cmd) => ops::handle_webhook(cmd, &cfg, &store, cli.json).await,
+        Command::Ci(cmd) => ops::handle_ci(cmd, &cfg, &store, &bus, &actor, cli.json).await,
+        Command::Doctor => ops::handle_doctor(&cfg, &store, cli.json),
+        Command::Maint(cmd) => ops::handle_maint(cmd, &cfg, &store, cli.json),
     }
 }
 
 async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result<()> {
     let state = crate::http::AppState::new(cfg.clone(), store.clone(), bus.clone());
 
-    // Start background Radicle push/COB sync listener.
+    // Start all integral in-process background workers connected via EventBus.
     let _rad_task = state.radicle.clone().spawn_event_listener(bus.clone());
+    let _mirror_task =
+        crate::mirror::MirrorEngine::new(cfg.clone(), store.clone()).spawn_workers(bus.clone());
+    let _webhook_task = crate::webhooks::WebhookEngine::new(cfg.clone(), store.clone())
+        .spawn_event_listener(bus.clone());
+    let _ci_task = crate::ci::CiEngine::new(cfg.clone(), store.clone(), bus.clone())
+        .spawn_event_listener(bus.clone());
+    let _maint_task = crate::maint::spawn_scheduler(cfg.clone(), store.clone());
 
     let http_listener = tokio::net::TcpListener::bind(&cfg.server.http_addr).await?;
     let ssh_server = crate::ssh::VecoSshServer::new(cfg.clone(), store, bus);

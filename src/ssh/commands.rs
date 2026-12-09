@@ -163,14 +163,24 @@ pub fn execute_ssh_command(
             }
             let rp = RepoPath::parse(&tokens[2])?;
             require_acl(&acl, &audit, principal, "mirror:admin", &rp, None)?;
-            let rec = store
-                .get_repo_by_path(&rp)?
-                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
-            Ok(format!(
-                "mirror sync queued for {} ({} link(s))\n",
-                rec.path,
-                rec.mirrors.len()
-            ))
+            let reports =
+                crate::mirror::MirrorEngine::new(cfg.clone(), store.clone()).sync_repo(&rp)?;
+            let mut out = String::new();
+            for r in reports {
+                out.push_str(&format!(
+                    "{} ({}) state={:?} pushed={} pulled={} diverged={}\n",
+                    r.repo_path,
+                    r.mirror_name,
+                    r.state,
+                    r.pushed_branches.len(),
+                    r.pulled_branches.len(),
+                    r.diverged_branches.len()
+                ));
+            }
+            if out.is_empty() {
+                out.push_str("no active mirrors configured\n");
+            }
+            Ok(out)
         }
         "rad" => {
             if tokens.get(1).map(String::as_str) != Some("status") {

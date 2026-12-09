@@ -61,6 +61,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/veco/acl/audit", get(acl_audit))
         .route("/api/v1/veco/search", get(code_search))
         .route("/api/v1/veco/rad/status", get(rad_status))
+        .route("/api/v1/veco/doctor", get(doctor_check))
+        .route("/api/v1/veco/stats", get(storage_stats))
         .route(
             "/api/v1/veco/repo/{*rest}",
             get(repo_ops_get)
@@ -685,6 +687,27 @@ async fn rad_status(State(state): State<AppState>) -> std::result::Result<Json<V
     Ok(Json(serde_json::to_value(state.radicle.status(None)?)?))
 }
 
+async fn doctor_check(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0)?;
+    Ok(Json(serde_json::to_value(crate::maint::run_doctor(
+        &state.config,
+        &state.store,
+    )?)?))
+}
+
+async fn storage_stats(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    Ok(Json(serde_json::to_value(crate::maint::compute_stats(
+        &state.config,
+        &state.store,
+    )?)?))
+}
+
 // -----------------------------------------------------------------------------
 // Nested-path repository wildcard endpoints (`/api/v1/veco/repo/<owner/.../repo>/-/<op>`)
 // Using `/-/` as the unambiguous delimiter supports arbitrary nested folders!
@@ -843,6 +866,23 @@ async fn repo_ops_get(
             Ok(Json(CobStore::list_patches(&bare, filter)?).into_response())
         }
         "rad" => Ok(Json(state.radicle.status(Some(&rp))?).into_response()),
+        "mirrors" => {
+            let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
+            Ok(Json(eng.list_mirrors(Some(&rp))?).into_response())
+        }
+        "webhooks" => {
+            let eng =
+                crate::webhooks::WebhookEngine::new(state.config.clone(), state.store.clone());
+            Ok(Json(eng.list_webhooks(&rp)?).into_response())
+        }
+        "ci" => {
+            let eng = crate::ci::CiEngine::new(
+                state.config.clone(),
+                state.store.clone(),
+                state.bus.clone(),
+            );
+            Ok(Json(eng.list_statuses(&rp, q.rev.as_deref())?).into_response())
+        }
         other => Err(VecoError::NotFound(format!("unknown repo operation: {other}")).into()),
     }
 }
@@ -1070,6 +1110,34 @@ async fn repo_ops_post(
         "rad/sync" => {
             authorize(&state, &principal, "radicle:admin", &rp, None)?;
             Ok(Json(serde_json::to_value(state.radicle.sync(&rp)?)?))
+        }
+        "mirrors/sync" => {
+            authorize(&state, &principal, "mirror:admin", &rp, None)?;
+            let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
+            Ok(Json(serde_json::to_value(eng.sync_repo(&rp)?)?))
+        }
+        "ci/status" => {
+            authorize(&state, &principal, "repo:write", &rp, None)?;
+            let eng = crate::ci::CiEngine::new(
+                state.config.clone(),
+                state.store.clone(),
+                state.bus.clone(),
+            );
+            let rec = eng.record_status(
+                &rp,
+                &str_field(&body, "commit")?,
+                body.get("context")
+                    .and_then(Value::as_str)
+                    .unwrap_or("muros"),
+                &str_field(&body, "state")?,
+                body.get("target_url")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                body.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )?;
+            Ok(Json(serde_json::to_value(rec)?))
         }
         other => Err(VecoError::NotFound(format!("unknown POST repo op: {other}")).into()),
     }

@@ -1,5 +1,6 @@
 //! Atomic filesystem storage, locking primitives, and persistent state models.
 
+pub mod import;
 pub mod state;
 
 use std::fs::{self, File, OpenOptions};
