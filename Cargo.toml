@@ -18,14 +18,20 @@ path = "src/main.rs"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 fs2 = "0.4"
+gix = { version = "0.90", default-features = false, features = ["basic", "blame", "max-performance", "sha1"] }
 globset = "0.4"
 hex = "0.4"
+memchr = "2"
 rand = "0.9"
+rayon = "1"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 ssh-key = { version = "0.6", features = ["ed25519", "rsa", "ecdsa", "alloc"] }
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
@@ -33,6 +39,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 

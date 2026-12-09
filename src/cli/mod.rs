@@ -1,6 +1,7 @@
 //! Command-line interface for veco (`--json` and human-readable output).
 
 pub mod acl;
+pub mod git;
 
 use std::fs;
 use std::path::PathBuf;
@@ -75,6 +76,32 @@ pub enum Command {
     Folder(FolderCmd),
     /// Inspect and manage Gitolite-grade ACL policies and audit logs.
     Acl(acl::AclCmd),
+    /// List directory entries in a repository tree.
+    Tree(git::TreeArgs),
+    /// Read a file blob from a repository.
+    Blob(git::BlobArgs),
+    /// Show commit history.
+    Log(git::LogArgs),
+    /// Show commit details and diff.
+    Commit(git::CommitArgs),
+    /// Show file diffs between two revisions.
+    Diff(git::RevPairArgs),
+    /// Compare two revisions (ahead/behind commits and diff).
+    Compare(git::RevPairArgs),
+    /// Show line-by-line blame for a file.
+    Blame(git::BlameArgs),
+    /// Manage repository branches.
+    Branch(git::BranchCmd),
+    /// Manage repository tags.
+    Tag(git::TagCmd),
+    /// Export a repository snapshot as `.tar.gz` or `.zip`.
+    Archive(git::ArchiveArgs),
+    /// Search code or commit messages in parallel across repositories.
+    Search(git::SearchArgs),
+    /// Manage releases backed by annotated Git tags.
+    Release(git::ReleaseCmd),
+    /// Manage repository wiki pages.
+    Wiki(git::WikiCmd),
 }
 
 // -----------------------------------------------------------------------------
@@ -565,6 +592,19 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Repo(cmd) => handle_repo(cmd, &store, &repos, &actor, cli.json),
         Command::Folder(cmd) => handle_folder(cmd, &repos, cli.json),
         Command::Acl(cmd) => acl::handle_acl(cmd, &cfg, &store, cli.json),
+        Command::Tree(args) => git::handle_tree(args, &cfg, cli.json),
+        Command::Blob(args) => git::handle_blob(args, &cfg, cli.json),
+        Command::Log(args) => git::handle_log(args, &cfg, cli.json),
+        Command::Commit(args) => git::handle_commit(args, &cfg, cli.json),
+        Command::Diff(args) => git::handle_diff(args, &cfg, cli.json),
+        Command::Compare(args) => git::handle_compare(args, &cfg, cli.json),
+        Command::Blame(args) => git::handle_blame(args, &cfg, cli.json),
+        Command::Branch(cmd) => git::handle_branch(cmd, &cfg, cli.json),
+        Command::Tag(cmd) => git::handle_tag(cmd, &cfg, &actor, cli.json),
+        Command::Archive(args) => git::handle_archive(args, &cfg, cli.json),
+        Command::Search(args) => git::handle_search(args, &cfg, &store, cli.json),
+        Command::Release(cmd) => git::handle_release(cmd, &cfg, &actor, cli.json),
+        Command::Wiki(cmd) => git::handle_wiki(cmd, &cfg, &repos, &actor, cli.json),
     }
 }
 

@@ -1,0 +1,831 @@
+//! CLI subcommands for Git browsing, bare-tree edits, branches, tags, archives, releases, wiki, and search.
+
+use std::fs;
+use std::path::PathBuf;
+
+use clap::{Args, Subcommand};
+
+use crate::config::VecoConfig;
+use crate::error::{Result, VecoError};
+use crate::git::RepoManager;
+use crate::git::archive::{ArchiveFormat, build_archive_bytes};
+use crate::git::read::{
+    blame_file, compare_revs, diff_revs, get_commit_detail, list_branches, list_commits, list_tags,
+    list_tree, read_blob,
+};
+use crate::git::search::{SearchOptions, SearchTarget, search_repos};
+use crate::git::write::{
+    CommitAuthor, create_branch, create_release, create_tag, delete_branch, delete_release,
+    delete_tag, edit_release, list_releases, wiki_delete, wiki_get, wiki_list, wiki_save,
+};
+use crate::path::RepoPath;
+use crate::store::StateStore;
+
+/// Tree listing arguments.
+#[derive(Debug, Args)]
+pub struct TreeArgs {
+    /// Repository path (`owner/[folder/]repo`).
+    pub repo: String,
+    /// Revision (branch, tag, or SHA; defaults to `HEAD`).
+    #[arg(long)]
+    pub rev: Option<String>,
+    /// Subdirectory path inside the tree.
+    #[arg(long)]
+    pub path: Option<String>,
+}
+
+/// Blob reading arguments.
+#[derive(Debug, Args)]
+pub struct BlobArgs {
+    /// Repository path.
+    pub repo: String,
+    /// File path relative to repository root.
+    pub file: String,
+    /// Revision (defaults to `HEAD`).
+    #[arg(long)]
+    pub rev: Option<String>,
+}
+
+/// Commit log arguments.
+#[derive(Debug, Args)]
+pub struct LogArgs {
+    /// Repository path.
+    pub repo: String,
+    /// Revision (defaults to `HEAD`).
+    #[arg(long)]
+    pub rev: Option<String>,
+    /// Maximum number of commits.
+    #[arg(long, default_value_t = 30)]
+    pub limit: usize,
+    /// Number of commits to skip.
+    #[arg(long, default_value_t = 0)]
+    pub skip: usize,
+    /// Optional path filter.
+    #[arg(long)]
+    pub path: Option<String>,
+}
+
+/// Commit detail arguments.
+#[derive(Debug, Args)]
+pub struct CommitArgs {
+    /// Repository path.
+    pub repo: String,
+    /// Commit revision or SHA.
+    pub rev: String,
+}
+
+/// Diff and compare arguments.
+#[derive(Debug, Args)]
+pub struct RevPairArgs {
+    /// Repository path.
+    pub repo: String,
+    /// Base revision.
+    pub base: String,
+    /// Head revision.
+    pub head: String,
+}
+
+/// Blame arguments.
+#[derive(Debug, Args)]
+pub struct BlameArgs {
+    /// Repository path.
+    pub repo: String,
+    /// File path relative to repository root.
+    pub file: String,
+    /// Revision (defaults to `HEAD`).
+    #[arg(long)]
+    pub rev: Option<String>,
+}
+
+/// Branch management command.
+#[derive(Debug, Args)]
+pub struct BranchCmd {
+    /// Branch action.
+    #[command(subcommand)]
+    pub action: BranchAction,
+}
+
+/// Branch actions.
+#[derive(Debug, Subcommand)]
+pub enum BranchAction {
+    /// List branches.
+    Ls {
+        /// Repository path.
+        repo: String,
+    },
+    /// Create a branch at a target revision.
+    Create {
+        /// Repository path.
+        repo: String,
+        /// New branch name.
+        name: String,
+        /// Target revision (defaults to `HEAD`).
+        #[arg(long, default_value = "HEAD")]
+        target: String,
+    },
+    /// Delete a branch.
+    Delete {
+        /// Repository path.
+        repo: String,
+        /// Branch name to delete.
+        name: String,
+    },
+}
+
+/// Tag management command.
+#[derive(Debug, Args)]
+pub struct TagCmd {
+    /// Tag action.
+    #[command(subcommand)]
+    pub action: TagAction,
+}
+
+/// Tag actions.
+#[derive(Debug, Subcommand)]
+pub enum TagAction {
+    /// List tags with peeled target commit SHAs.
+    Ls {
+        /// Repository path.
+        repo: String,
+    },
+    /// Create a lightweight or annotated tag.
+    Create {
+        /// Repository path.
+        repo: String,
+        /// Tag name.
+        name: String,
+        /// Target revision.
+        #[arg(long, default_value = "HEAD")]
+        target: String,
+        /// Optional annotation message (creates an annotated tag when provided).
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Delete a tag.
+    Delete {
+        /// Repository path.
+        repo: String,
+        /// Tag name.
+        name: String,
+    },
+}
+
+/// Archive generation arguments.
+#[derive(Debug, Args)]
+pub struct ArchiveArgs {
+    /// Repository path.
+    pub repo: String,
+    /// Revision (defaults to `HEAD`).
+    #[arg(long)]
+    pub rev: Option<String>,
+    /// Format (`tar.gz` or `zip`).
+    #[arg(long, default_value = "tar.gz")]
+    pub format: String,
+    /// Output file path.
+    #[arg(short, long)]
+    pub output: PathBuf,
+}
+
+/// Code and commit search arguments.
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    /// Query substring or regular expression.
+    pub query: String,
+    /// Restrict search to a single repository path.
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Search commit messages instead of file blobs.
+    #[arg(long)]
+    pub commits: bool,
+    /// Interpret query as a regular expression.
+    #[arg(long)]
+    pub regex: bool,
+    /// Maximum matches to return.
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+}
+
+/// Release management command.
+#[derive(Debug, Args)]
+pub struct ReleaseCmd {
+    /// Release action.
+    #[command(subcommand)]
+    pub action: ReleaseAction,
+}
+
+/// Release actions.
+#[derive(Debug, Subcommand)]
+pub enum ReleaseAction {
+    /// List releases for a repository.
+    Ls {
+        /// Repository path.
+        repo: String,
+    },
+    /// Create a release (annotated tag).
+    Create {
+        /// Repository path.
+        repo: String,
+        /// Release tag name.
+        tag: String,
+        /// Target revision.
+        #[arg(long, default_value = "HEAD")]
+        target: String,
+        /// Release title.
+        #[arg(long)]
+        title: String,
+        /// Release notes body.
+        #[arg(long, default_value = "")]
+        body: String,
+    },
+    /// Edit a release's title and notes.
+    Edit {
+        /// Repository path.
+        repo: String,
+        /// Release tag name.
+        tag: String,
+        /// New title.
+        #[arg(long)]
+        title: String,
+        /// New notes body.
+        #[arg(long, default_value = "")]
+        body: String,
+    },
+    /// Remove a release tag.
+    Rm {
+        /// Repository path.
+        repo: String,
+        /// Release tag name.
+        tag: String,
+    },
+}
+
+/// Wiki management command.
+#[derive(Debug, Args)]
+pub struct WikiCmd {
+    /// Wiki action.
+    #[command(subcommand)]
+    pub action: WikiAction,
+}
+
+/// Wiki actions.
+#[derive(Debug, Subcommand)]
+pub enum WikiAction {
+    /// List wiki pages.
+    Ls {
+        /// Repository path.
+        repo: String,
+    },
+    /// Read a wiki page by slug.
+    Get {
+        /// Repository path.
+        repo: String,
+        /// Page slug (e.g. `Home`).
+        slug: String,
+    },
+    /// Create or update a wiki page.
+    Save {
+        /// Repository path.
+        repo: String,
+        /// Page slug.
+        slug: String,
+        /// Page markdown content (or path to file with `@file`).
+        content: String,
+        /// Optional commit message.
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Delete a wiki page.
+    Rm {
+        /// Repository path.
+        repo: String,
+        /// Page slug.
+        slug: String,
+    },
+}
+
+fn bare_path(cfg: &VecoConfig, repo: &str) -> Result<PathBuf> {
+    let rp = RepoPath::parse(repo)?;
+    let disk = rp.bare_disk_path(&cfg.repos_dir);
+    if !disk.exists() {
+        return Err(VecoError::NotFound(format!("repository not found: {rp}")));
+    }
+    Ok(disk)
+}
+
+fn actor_author(actor: &str) -> CommitAuthor {
+    CommitAuthor {
+        name: actor.to_string(),
+        email: format!("{actor}@localhost"),
+    }
+}
+
+/// Handles `veco tree`.
+pub fn handle_tree(args: TreeArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
+    let disk = bare_path(cfg, &args.repo)?;
+    let entries = list_tree(&disk, args.rev.as_deref(), args.path.as_deref())?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+    for e in entries {
+        println!(
+            "{}  {:<9}  {:>8}  {}",
+            e.mode,
+            e.kind,
+            e.size.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
+            e.path
+        );
+    }
+    Ok(())
+}
+
+/// Handles `veco blob`.
+pub fn handle_blob(args: BlobArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
+    let disk = bare_path(cfg, &args.repo)?;
+    let blob = read_blob(&disk, args.rev.as_deref(), &args.file)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&blob)?);
+        return Ok(());
+    }
+    if let Some(text) = blob.text {
+        print!("{text}");
+    } else {
+        println!("<binary blob: {} bytes>", blob.size);
+    }
+    Ok(())
+}
+
+/// Handles `veco log`.
+pub fn handle_log(args: LogArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
+    let disk = bare_path(cfg, &args.repo)?;
+    let commits = list_commits(
+        &disk,
+        args.rev.as_deref(),
+        args.limit,
+        args.skip,
+        args.path.as_deref(),
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&commits)?);
+        return Ok(());
+    }
+    for c in commits {
+        println!(
+            "{}  {}  {:<18}  {}",
+            c.short_oid,
+            c.authored_at.format("%Y-%m-%d"),
+            c.author_name,
+            c.subject
+        );
+    }
+    Ok(())
+}
+
+/// Handles `veco commit`.
+pub fn handle_commit(args: CommitArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
+    let disk = bare_path(cfg, &args.repo)?;
+    let detail = get_commit_detail(&disk, &args.rev)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&detail)?);
+        return Ok(());
+    }
+    println!("commit {}", detail.commit.oid);
+    println!(
+        "Author: {} <{}>",
+        detail.commit.author_name, detail.commit.author_email
+    );
+    println!("Date:   {}", detail.commit.authored_at.to_rfc3339());
+    println!("\n    {}\n", detail.commit.subject);
+    println!(
+        "{} file(s), +{} -{}",
+        detail.files.len(),
+        detail.total_additions,
+        detail.total_deletions
+    );
+    for f in detail.files {
+        if !f.patch.is_empty() {
+            print!("{}", f.patch);
+        }
+    }
+    Ok(())
+}
+
+/// Handles `veco diff`.
+pub fn handle_diff(args: RevPairArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
+    let disk = bare_path(cfg, &args.repo)?;
+    let files = diff_revs(&disk, &args.base, &args.head)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&files)?);
+        return Ok(());
+    }
+    for f in files {
+        if f.is_binary {
+            println!("Binary file {} ({})", f.path, f.status);
+        } else {
+            print!("{}", f.patch);
+        }
+    }
+    Ok(())
+}
+
+/// Handles `veco compare`.
+pub fn handle_compare(args: RevPairArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
+    let disk = bare_path(cfg, &args.repo)?;
+    let cmp = compare_revs(&disk, &args.base, &args.head)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&cmp)?);
+        return Ok(());
+    }
+    println!(
+        "base={} head={} ahead={} behind={} files={}",
+        &cmp.base_oid[..7],
+        &cmp.head_oid[..7],
+        cmp.ahead_commits.len(),
+        cmp.behind_count,
+        cmp.files.len()
+    );
+    for c in cmp.ahead_commits {
+        println!("  {} {}", c.short_oid, c.subject);
+    }
+    Ok(())
+}
+
+/// Handles `veco blame`.
+pub fn handle_blame(args: BlameArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
+    let disk = bare_path(cfg, &args.repo)?;
+    let lines = blame_file(&disk, args.rev.as_deref(), &args.file)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&lines)?);
+        return Ok(());
+    }
+    for l in lines {
+        println!(
+            "{} ({:<14} {:>4}) {}",
+            &l.commit_oid[..7],
+            l.author,
+            l.line_no,
+            l.content
+        );
+    }
+    Ok(())
+}
+
+/// Handles `veco branch`.
+pub fn handle_branch(cmd: BranchCmd, cfg: &VecoConfig, json: bool) -> Result<()> {
+    match cmd.action {
+        BranchAction::Ls { repo } => {
+            let disk = bare_path(cfg, &repo)?;
+            let branches = list_branches(&disk)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&branches)?);
+                return Ok(());
+            }
+            for b in branches {
+                let mark = if b.is_default { "*" } else { " " };
+                println!("{mark} {:<24} {} {}", b.name, &b.commit_oid[..7], b.subject);
+            }
+            Ok(())
+        }
+        BranchAction::Create { repo, name, target } => {
+            let disk = bare_path(cfg, &repo)?;
+            let oid = create_branch(&disk, &name, &target)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "branch": name,
+                        "oid": oid,
+                    }))?
+                );
+            } else {
+                println!("created branch {name} at {}", &oid[..7]);
+            }
+            Ok(())
+        }
+        BranchAction::Delete { repo, name } => {
+            let disk = bare_path(cfg, &repo)?;
+            delete_branch(&disk, &name)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "deleted": name }))?
+                );
+            } else {
+                println!("deleted branch {name}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Handles `veco tag`.
+pub fn handle_tag(cmd: TagCmd, cfg: &VecoConfig, actor: &str, json: bool) -> Result<()> {
+    match cmd.action {
+        TagAction::Ls { repo } => {
+            let disk = bare_path(cfg, &repo)?;
+            let tags = list_tags(&disk)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tags)?);
+                return Ok(());
+            }
+            for t in tags {
+                println!(
+                    "{:<20} target={} annotated={}",
+                    t.name,
+                    &t.target_commit_oid[..7],
+                    t.is_annotated
+                );
+            }
+            Ok(())
+        }
+        TagAction::Create {
+            repo,
+            name,
+            target,
+            message,
+        } => {
+            let disk = bare_path(cfg, &repo)?;
+            let oid = create_tag(
+                &disk,
+                &name,
+                &target,
+                message.as_deref(),
+                &actor_author(actor),
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "tag": name,
+                        "oid": oid,
+                    }))?
+                );
+            } else {
+                println!("created tag {name} ({})", &oid[..7]);
+            }
+            Ok(())
+        }
+        TagAction::Delete { repo, name } => {
+            let disk = bare_path(cfg, &repo)?;
+            delete_tag(&disk, &name)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "deleted": name }))?
+                );
+            } else {
+                println!("deleted tag {name}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Handles `veco archive`.
+pub fn handle_archive(args: ArchiveArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
+    let rp = RepoPath::parse(&args.repo)?;
+    let disk = rp.bare_disk_path(&cfg.repos_dir);
+    if !disk.exists() {
+        return Err(VecoError::NotFound(format!("repository not found: {rp}")));
+    }
+    let format = ArchiveFormat::parse(&args.format)?;
+    let bytes = build_archive_bytes(&disk, args.rev.as_deref(), rp.name().as_str(), format)?;
+    fs::write(&args.output, &bytes)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "output": args.output,
+                "format": format.extension(),
+                "bytes": bytes.len(),
+            }))?
+        );
+    } else {
+        println!("wrote {} ({} bytes)", args.output.display(), bytes.len());
+    }
+    Ok(())
+}
+
+/// Handles `veco search`.
+pub fn handle_search(
+    args: SearchArgs,
+    cfg: &VecoConfig,
+    store: &StateStore,
+    json: bool,
+) -> Result<()> {
+    let targets = if let Some(ref repo_path) = args.repo {
+        let rp = RepoPath::parse(repo_path)?;
+        let disk = rp.bare_disk_path(&cfg.repos_dir);
+        if !disk.exists() {
+            return Err(VecoError::NotFound(format!("repository not found: {rp}")));
+        }
+        vec![SearchTarget {
+            repo_path: rp.canonical(),
+            bare_dir: disk,
+        }]
+    } else {
+        let mut list = Vec::new();
+        for rec in store.list_repos()? {
+            if let Ok(rp) = RepoPath::parse(&rec.path) {
+                let disk = rp.bare_disk_path(&cfg.repos_dir);
+                if disk.exists() {
+                    list.push(SearchTarget {
+                        repo_path: rec.path,
+                        bare_dir: disk,
+                    });
+                }
+            }
+        }
+        list
+    };
+
+    let matches = search_repos(
+        &targets,
+        &SearchOptions {
+            query: args.query,
+            is_regex: args.regex,
+            search_commits: args.commits,
+            rev: None,
+            limit: args.limit,
+        },
+    )?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&matches)?);
+        return Ok(());
+    }
+    for m in matches {
+        if let Some(line_no) = m.line_no {
+            println!("{}:{}:{}: {}", m.repo, m.location, line_no, m.snippet);
+        } else {
+            println!(
+                "{}:{}: {}",
+                m.repo,
+                &m.location[..7.min(m.location.len())],
+                m.snippet
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Handles `veco release`.
+pub fn handle_release(cmd: ReleaseCmd, cfg: &VecoConfig, actor: &str, json: bool) -> Result<()> {
+    match cmd.action {
+        ReleaseAction::Ls { repo } => {
+            let disk = bare_path(cfg, &repo)?;
+            let releases = list_releases(&disk)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&releases)?);
+                return Ok(());
+            }
+            for r in releases {
+                println!("{:<16} {}  {}", r.tag, &r.target_commit_oid[..7], r.title);
+            }
+            Ok(())
+        }
+        ReleaseAction::Create {
+            repo,
+            tag,
+            target,
+            title,
+            body,
+        } => {
+            let disk = bare_path(cfg, &repo)?;
+            let rel = create_release(&disk, &tag, &target, &title, &body, &actor_author(actor))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rel)?);
+            } else {
+                println!(
+                    "created release {} ({})",
+                    rel.tag,
+                    &rel.target_commit_oid[..7]
+                );
+            }
+            Ok(())
+        }
+        ReleaseAction::Edit {
+            repo,
+            tag,
+            title,
+            body,
+        } => {
+            let disk = bare_path(cfg, &repo)?;
+            let rel = edit_release(&disk, &tag, &title, &body, &actor_author(actor))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rel)?);
+            } else {
+                println!("updated release {}", rel.tag);
+            }
+            Ok(())
+        }
+        ReleaseAction::Rm { repo, tag } => {
+            let disk = bare_path(cfg, &repo)?;
+            delete_release(&disk, &tag)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "deleted": tag }))?
+                );
+            } else {
+                println!("deleted release {tag}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Handles `veco wiki`.
+pub fn handle_wiki(
+    cmd: WikiCmd,
+    cfg: &VecoConfig,
+    repos: &RepoManager,
+    actor: &str,
+    json: bool,
+) -> Result<()> {
+    match cmd.action {
+        WikiAction::Ls { repo } => {
+            let rp = RepoPath::parse(&repo)?;
+            let wiki_dir = rp.parent_repo().wiki_repo().bare_disk_path(&cfg.repos_dir);
+            let pages = wiki_list(&wiki_dir)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&pages)?);
+                return Ok(());
+            }
+            for p in pages {
+                println!("{:<24} {}", p.slug, p.path);
+            }
+            Ok(())
+        }
+        WikiAction::Get { repo, slug } => {
+            let rp = RepoPath::parse(&repo)?;
+            let wiki_dir = rp.parent_repo().wiki_repo().bare_disk_path(&cfg.repos_dir);
+            let content = wiki_get(&wiki_dir, &slug)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "slug": slug,
+                        "content": content,
+                    }))?
+                );
+            } else {
+                print!("{content}");
+            }
+            Ok(())
+        }
+        WikiAction::Save {
+            repo,
+            slug,
+            content,
+            message,
+        } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = repos
+                .store()
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            if rec.archived {
+                return Err(VecoError::Locked("repository is archived".into()));
+            }
+            let wiki_dir = repos.ensure_wiki_repo(&rp)?;
+            let body = if let Some(file_path) = content.strip_prefix('@') {
+                fs::read_to_string(file_path)?
+            } else {
+                content
+            };
+            let res = wiki_save(
+                &wiki_dir,
+                &rec.default_branch,
+                &slug,
+                &body,
+                message.as_deref(),
+                &actor_author(actor),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("saved wiki page {slug} ({})", &res.commit_oid[..7]);
+            }
+            Ok(())
+        }
+        WikiAction::Rm { repo, slug } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = repos
+                .store()
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            if rec.archived {
+                return Err(VecoError::Locked("repository is archived".into()));
+            }
+            let wiki_dir = rp.parent_repo().wiki_repo().bare_disk_path(&cfg.repos_dir);
+            let res = wiki_delete(&wiki_dir, &rec.default_branch, &slug, &actor_author(actor))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("deleted wiki page {slug}");
+            }
+            Ok(())
+        }
+    }
+}

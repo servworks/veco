@@ -1,5 +1,11 @@
 //! Bare Git repository lifecycle, nested folder management, and trash-can operations.
 
+pub mod archive;
+pub mod merge;
+pub mod read;
+pub mod search;
+pub mod write;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -812,5 +818,366 @@ mod tests {
         let moved_rp = RepoPath::parse("bresilla/new/sub/demo").unwrap();
         assert!(store.get_repo_by_path(&moved_rp).unwrap().is_some());
         assert!(moved_rp.bare_disk_path(&cfg.repos_dir).exists());
+    }
+
+    #[test]
+    fn phase2_empty_large_binary_unicode_slash_branch_modes_and_symlinks() {
+        use crate::git::archive::{ArchiveFormat, build_archive_bytes, validate_archive_ref};
+        use crate::git::merge::{MergeRequest, MergeStrategy, merge_branches};
+        use crate::git::read::{
+            blame_file, compare_revs, get_commit_detail, list_branches, list_commits, list_tags,
+            list_tree, read_blob,
+        };
+        use crate::git::search::{SearchOptions, SearchTarget, search_repos};
+        use crate::git::write::{
+            CommitAuthor, FileWriteRequest, create_branch, create_tag, delete_file_in_bare_repo,
+            write_file_in_bare_repo,
+        };
+
+        let tmp = tempdir().unwrap();
+        let bare = tmp.path().join("demo.git");
+        init_bare_git_dir(&bare, "main").unwrap();
+
+        // Empty repo reads cleanly.
+        assert!(list_branches(&bare).unwrap().is_empty());
+        assert!(list_commits(&bare, None, 10, 0, None).unwrap().is_empty());
+        assert!(list_tree(&bare, None, None).unwrap().is_empty());
+        assert!(validate_archive_ref(&bare, None).is_err());
+
+        let author = CommitAuthor {
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+        };
+
+        // Write executable script, Unicode path, and binary blob directly to bare repo.
+        let r1 = write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "bin/run.sh".into(),
+                content: b"#!/bin/sh\necho hello\n".to_vec(),
+                message: "add executable script".into(),
+                author: author.clone(),
+                expected_old_oid: None,
+                mode: Some("100755".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(r1.mode, "100755");
+
+        // Editing without specifying mode preserves 100755.
+        let r2 = write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "bin/run.sh".into(),
+                content: b"#!/bin/sh\necho updated\n".to_vec(),
+                message: "update script".into(),
+                author: author.clone(),
+                expected_old_oid: Some(r1.commit_oid.clone()),
+                mode: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(r2.mode, "100755");
+
+        // Stale CAS expected_old_oid returns 409 Conflict.
+        let cas_err = write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "bin/run.sh".into(),
+                content: b"stale".to_vec(),
+                message: "stale".into(),
+                author: author.clone(),
+                expected_old_oid: Some(r1.commit_oid.clone()),
+                mode: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(cas_err.http_status(), 409);
+
+        // Unicode path and binary blob.
+        write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "docs/café-日本語.txt".into(),
+                content: "needle in unicode file\nsecond line\n".as_bytes().to_vec(),
+                message: "add unicode doc".into(),
+                author: author.clone(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        let bin_bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02, 0x03];
+        write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "assets/logo.png".into(),
+                content: bin_bytes.clone(),
+                message: "add binary".into(),
+                author: author.clone(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        let blob = read_blob(&bare, Some("main"), "assets/logo.png").unwrap();
+        assert!(blob.is_binary);
+        assert!(blob.text.is_none());
+        assert_eq!(blob.bytes, bin_bytes);
+
+        let unicode_blob = read_blob(&bare, Some("main"), "docs/café-日本語.txt").unwrap();
+        assert!(!unicode_blob.is_binary);
+        assert!(unicode_blob.text.unwrap().contains("needle"));
+
+        // Annotated tag peels to real target commit SHA.
+        let main_tip = list_branches(&bare).unwrap()[0].commit_oid.clone();
+        let tag_obj_oid = create_tag(
+            &bare,
+            "v1.0.0",
+            "main",
+            Some("Release 1.0\n\nNotes"),
+            &author,
+        )
+        .unwrap();
+        assert_ne!(tag_obj_oid, main_tip);
+        let tags = list_tags(&bare).unwrap();
+        assert_eq!(tags.len(), 1);
+        assert!(tags[0].is_annotated);
+        assert_eq!(tags[0].tag_oid, tag_obj_oid);
+        assert_eq!(tags[0].target_commit_oid, main_tip);
+
+        // Slash branch + true commit-replay rebase (2 commits on feat/foo).
+        create_branch(&bare, "feat/foo", "main").unwrap();
+        write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "feat/foo".into(),
+                file_path: "feature1.txt".into(),
+                content: b"f1\n".to_vec(),
+                message: "feat commit 1".into(),
+                author: author.clone(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+        write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "feat/foo".into(),
+                file_path: "feature2.txt".into(),
+                content: b"f2\n".to_vec(),
+                message: "feat commit 2".into(),
+                author: author.clone(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+        // Advance main independently without conflict.
+        write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "main-only.txt".into(),
+                content: b"main\n".to_vec(),
+                message: "advance main".into(),
+                author: author.clone(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        let cmp = compare_revs(&bare, "main", "feat/foo").unwrap();
+        assert_eq!(cmp.ahead_commits.len(), 2);
+        assert_eq!(cmp.behind_count, 1);
+
+        let before_count = list_commits(&bare, Some("main"), 100, 0, None)
+            .unwrap()
+            .len();
+        let rebase_res = merge_branches(
+            &bare,
+            &MergeRequest {
+                base_branch: "main".into(),
+                head_rev: "feat/foo".into(),
+                strategy: MergeStrategy::Rebase,
+                message: "ignored for rebase".into(),
+                author: author.clone(),
+                expected_base_oid: None,
+                requirements: Default::default(),
+                approvals: 0,
+                ci_statuses: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(rebase_res.commits_created, 2);
+        let after_count = list_commits(&bare, Some("main"), 100, 0, None)
+            .unwrap()
+            .len();
+        assert_eq!(after_count, before_count + 2);
+
+        // Merge conflict returns HTTP 409 without moving base branch.
+        create_branch(&bare, "conflict/a", "main").unwrap();
+        create_branch(&bare, "conflict/b", "main").unwrap();
+        write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "conflict/a".into(),
+                file_path: "shared.txt".into(),
+                content: b"version A\n".to_vec(),
+                message: "change A".into(),
+                author: author.clone(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+        write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "conflict/b".into(),
+                file_path: "shared.txt".into(),
+                content: b"version B\n".to_vec(),
+                message: "change B".into(),
+                author: author.clone(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+        let conflict_err = merge_branches(
+            &bare,
+            &MergeRequest {
+                base_branch: "conflict/a".into(),
+                head_rev: "conflict/b".into(),
+                strategy: MergeStrategy::Merge,
+                message: "merge conflict".into(),
+                author: author.clone(),
+                expected_base_oid: None,
+                requirements: Default::default(),
+                approvals: 0,
+                ci_statuses: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(conflict_err.http_status(), 409);
+
+        // Blame and commit detail.
+        let blamed = blame_file(&bare, Some("main"), "docs/café-日本語.txt").unwrap();
+        assert_eq!(blamed.len(), 2);
+        assert_eq!(blamed[0].author, "Alice");
+        let detail = get_commit_detail(&bare, "main").unwrap();
+        assert!(!detail.files.is_empty());
+
+        // Delete file works on bare repo.
+        delete_file_in_bare_repo(&bare, "main", "main-only.txt", "remove file", &author, None)
+            .unwrap();
+        assert!(read_blob(&bare, Some("main"), "main-only.txt").is_err());
+
+        // Archives (.tar.gz and .zip) + invalid ref check.
+        assert!(validate_archive_ref(&bare, Some("does-not-exist")).is_err());
+        let tgz = build_archive_bytes(&bare, Some("main"), "demo", ArchiveFormat::TarGz).unwrap();
+        assert!(tgz.len() > 20);
+        let zp = build_archive_bytes(&bare, Some("main"), "demo", ArchiveFormat::Zip).unwrap();
+        assert_eq!(&zp[..2], b"PK");
+
+        // Parallel code and commit search skips binary blobs.
+        let targets = vec![SearchTarget {
+            repo_path: "bresilla/demo".into(),
+            bare_dir: bare.clone(),
+        }];
+        let code_hits = search_repos(
+            &targets,
+            &SearchOptions {
+                query: "needle".into(),
+                is_regex: false,
+                search_commits: false,
+                rev: Some("main".into()),
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(code_hits.len(), 1);
+        assert_eq!(code_hits[0].location, "docs/café-日本語.txt");
+
+        let commit_hits = search_repos(
+            &targets,
+            &SearchOptions {
+                query: "feat commit [12]".into(),
+                is_regex: true,
+                search_commits: true,
+                rev: Some("main".into()),
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(commit_hits.len(), 2);
+
+        // Verify >500-file tree listing has no cap (create via fast-import / mktree in a worktree).
+        let big_bare = tmp.path().join("big.git");
+        init_bare_git_dir(&big_bare, "main").unwrap();
+        let wt = tmp.path().join("wt");
+        Command::new("git")
+            .args(["clone", big_bare.to_str().unwrap(), wt.to_str().unwrap()])
+            .status()
+            .unwrap();
+        for i in 0..520 {
+            fs::write(wt.join(format!("file_{i:04}.txt")), format!("line {i}\n")).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("file_0000.txt", wt.join("bad_link")).unwrap();
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["add", "."])
+            .status()
+            .unwrap();
+        Command::new("git")
+            .current_dir(&wt)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "520 files",
+            ])
+            .status()
+            .unwrap();
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["push", "origin", "HEAD:refs/heads/main"])
+            .status()
+            .unwrap();
+
+        let big_tree = list_tree(&big_bare, Some("main"), None).unwrap();
+        assert!(big_tree.len() >= 520);
+
+        // Writing through a symlink entry must be rejected.
+        #[cfg(unix)]
+        {
+            let sym_err = write_file_in_bare_repo(
+                &big_bare,
+                &FileWriteRequest {
+                    branch: "main".into(),
+                    file_path: "bad_link".into(),
+                    content: b"nope".to_vec(),
+                    message: "overwrite symlink".into(),
+                    author,
+                    expected_old_oid: None,
+                    mode: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(sym_err.http_status(), 400);
+        }
     }
 }
