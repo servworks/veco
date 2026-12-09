@@ -4,6 +4,7 @@ pub mod api_compat;
 pub mod api_veco;
 pub mod metrics;
 pub mod ratelimit;
+pub mod raw;
 pub mod schema;
 pub mod smart_git;
 

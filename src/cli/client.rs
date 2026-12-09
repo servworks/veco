@@ -699,6 +699,7 @@ impl RemoteClient {
                 public,
                 description,
                 default_branch,
+                template,
             } => {
                 let priv_opt = if *private {
                     Some(true)
@@ -708,11 +709,15 @@ impl RemoteClient {
                     None
                 };
                 Ok(Some(
-                    self.create_repo(
-                        path,
-                        priv_opt,
-                        description.as_deref(),
-                        default_branch.as_deref(),
+                    self.post_json(
+                        "/api/v1/veco/repos",
+                        &json!({
+                            "path": path,
+                            "private": priv_opt,
+                            "description": description,
+                            "default_branch": default_branch,
+                            "template": template,
+                        }),
                     )
                     .await?,
                 ))
@@ -816,6 +821,10 @@ impl RemoteClient {
                     .await?,
                 ))
             }
+            RepoAction::SyncFork { path } => Ok(Some(
+                self.post_json(&format!("/api/v1/veco/repo/{path}/-/sync-fork"), &json!({}))
+                    .await?,
+            )),
             RepoAction::Clone { .. } => Ok(None),
         }
     }

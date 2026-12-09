@@ -501,7 +501,7 @@ pub enum RepoAction {
         /// Optional namespace prefix (`owner` or `owner/folder`).
         namespace: Option<String>,
     },
-    /// Create an empty bare repository.
+    /// Create an empty bare repository (or seed from a `--template` repository).
     Create {
         /// Repository path (`owner/[folder/]repo`).
         path: String,
@@ -517,6 +517,9 @@ pub enum RepoAction {
         /// Default branch name.
         #[arg(long)]
         default_branch: Option<String>,
+        /// Optional template repository path to copy `HEAD` tree into a fresh single commit.
+        #[arg(long)]
+        template: Option<String>,
     },
     /// Show repository metadata.
     Info {
@@ -611,6 +614,11 @@ pub enum RepoAction {
         /// Mark forked repository as private.
         #[arg(long)]
         private: bool,
+    },
+    /// Synchronize a forked repository's default branch with its upstream parent.
+    SyncFork {
+        /// Forked repository path.
+        path: String,
     },
     /// Clone a repository into a local working directory.
     Clone {
@@ -1354,6 +1362,7 @@ fn handle_repo(
             public,
             description,
             default_branch,
+            template,
         } => {
             let rp = RepoPath::parse(&path)?;
             let priv_opt = if private {
@@ -1363,12 +1372,27 @@ fn handle_repo(
             } else {
                 None
             };
-            let rec = repos.create_repo(
-                &rp,
-                priv_opt,
-                description.as_deref(),
-                default_branch.as_deref(),
-            )?;
+            let rec = if let Some(ref tmpl) = template {
+                let author = crate::git::write::CommitAuthor {
+                    name: actor.to_string(),
+                    email: format!("{actor}@localhost"),
+                };
+                repos.create_from_template(
+                    &RepoPath::parse(tmpl)?,
+                    &rp,
+                    priv_opt,
+                    description.as_deref(),
+                    default_branch.as_deref(),
+                    &author,
+                )?
+            } else {
+                repos.create_repo(
+                    &rp,
+                    priv_opt,
+                    description.as_deref(),
+                    default_branch.as_deref(),
+                )?
+            };
             if json {
                 return emit_json(&rec);
             }
@@ -1559,6 +1583,17 @@ fn handle_repo(
                 return emit_json(&rec);
             }
             println!("forked {} -> {}", src, rec.path);
+            Ok(())
+        }
+        RepoAction::SyncFork { path } => {
+            let rep = repos.sync_fork(&RepoPath::parse(&path)?)?;
+            if json {
+                return emit_json(&rep);
+            }
+            println!(
+                "sync-fork {} ({} -> {}): {}",
+                rep.repo_path, rep.upstream_path, rep.branch, rep.status
+            );
             Ok(())
         }
         RepoAction::Clone { path, dest } => {

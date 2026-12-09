@@ -31,6 +31,13 @@ pub async fn handle_smart_git(
 ) -> Response {
     let trimmed = raw_path.trim_start_matches('/');
 
+    if method == Method::GET
+        && let Some(raw_resp) =
+            crate::http::raw::handle_raw_shortcut(&state, &raw_path, &headers, via_unix)
+    {
+        return raw_resp;
+    }
+
     let (repo_part, endpoint) = if let Some(prefix) = trimmed.strip_suffix("/info/refs") {
         (prefix, "info/refs")
     } else if let Some(prefix) = trimmed.strip_suffix("/git-upload-pack") {

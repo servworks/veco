@@ -36,6 +36,24 @@ pub struct FolderEntry {
     pub kind: String,
 }
 
+/// Outcome of synchronizing a forked repository with its upstream parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkSyncReport {
+    /// Forked repository canonical path.
+    pub repo_path: String,
+    /// Upstream parent repository canonical path.
+    pub upstream_path: String,
+    /// Synchronized branch name.
+    pub branch: String,
+    /// Sync status (`up_to_date`, `fast_forwarded`, or `diverged`).
+    pub status: String,
+    /// Previous local tip SHA (if any).
+    #[serde(default)]
+    pub old_oid: Option<String>,
+    /// Upstream tip SHA.
+    pub upstream_oid: String,
+}
+
 /// Manages bare repositories and nested folder trees on disk in sync with `StateStore`.
 #[derive(Debug, Clone)]
 pub struct RepoManager {
@@ -306,6 +324,177 @@ impl RepoManager {
             repo_path: saved.path.clone(),
         });
         Ok(saved)
+    }
+
+    /// Creates a new repository seeded with a fresh single root commit copied from `template`'s `HEAD` tree.
+    pub fn create_from_template(
+        &self,
+        template: &RepoPath,
+        dst: &RepoPath,
+        private: Option<bool>,
+        description: Option<&str>,
+        default_branch: Option<&str>,
+        author: &write::CommitAuthor,
+    ) -> Result<RepoRecord> {
+        let src_disk = template
+            .parent_repo()
+            .bare_disk_path(&self.config.repos_dir);
+        if !src_disk.exists() {
+            return Err(VecoError::NotFound(format!(
+                "template repository not found: {template}"
+            )));
+        }
+        let rec = self.create_repo(dst, private, description, default_branch)?;
+        let dst_disk = dst.bare_disk_path(&self.config.repos_dir);
+
+        let fetch_out = Command::new("git")
+            .arg("--git-dir")
+            .arg(&dst_disk)
+            .args([
+                "fetch",
+                "--depth=1",
+                src_disk.to_str().unwrap_or_default(),
+                "HEAD:refs/veco/template-tmp",
+            ])
+            .output()?;
+        if !fetch_out.status.success() {
+            // Empty template repository: leave destination as a clean empty bare repo.
+            return Ok(rec);
+        }
+
+        let tree_out = Command::new("git")
+            .arg("--git-dir")
+            .arg(&dst_disk)
+            .args(["rev-parse", "refs/veco/template-tmp^{tree}"])
+            .output()?;
+        if tree_out.status.success() {
+            let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+            let msg = format!("Initial commit from template {}", template.canonical());
+            let new_oid = write::commit_tree(&dst_disk, &tree_oid, &[], &msg, author)?;
+            let target_ref = format!("refs/heads/{}", rec.default_branch);
+            write::update_ref_cas(
+                &dst_disk,
+                &target_ref,
+                &new_oid,
+                "0000000000000000000000000000000000000000",
+            )?;
+        }
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&dst_disk)
+            .args(["update-ref", "-d", "refs/veco/template-tmp"])
+            .output();
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&dst_disk)
+            .args(["gc", "--prune=now", "--quiet"])
+            .output();
+
+        Ok(rec)
+    }
+
+    /// Synchronizes a forked repository's default branch with its upstream `forked_from` repository.
+    pub fn sync_fork(&self, repo_path: &RepoPath) -> Result<ForkSyncReport> {
+        let parent_rp = repo_path.parent_repo();
+        let rec = self
+            .store
+            .get_repo_by_path(&parent_rp)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent_rp}")))?;
+        let upstream_uuid = rec.forked_from.ok_or_else(|| {
+            VecoError::InvalidInput(format!("repository '{}' is not a fork", rec.path))
+        })?;
+        let upstream_rec = self
+            .store
+            .get_repo_by_uuid(upstream_uuid)?
+            .ok_or_else(|| VecoError::NotFound("upstream parent repository not found".into()))?;
+        let upstream_rp = RepoPath::parse(&upstream_rec.path)?;
+        let upstream_disk = upstream_rp.bare_disk_path(&self.config.repos_dir);
+        let local_disk = parent_rp.bare_disk_path(&self.config.repos_dir);
+        if !upstream_disk.exists() {
+            return Err(VecoError::NotFound(format!(
+                "upstream bare repository missing: {}",
+                upstream_rec.path
+            )));
+        }
+
+        let branch = rec.default_branch.clone();
+        let local_ref = format!("refs/heads/{branch}");
+        let upstream_ref = format!("refs/heads/{}", upstream_rec.default_branch);
+        let tmp_ref = "refs/veco/upstream-sync";
+
+        let fetch_out = Command::new("git")
+            .arg("--git-dir")
+            .arg(&local_disk)
+            .args([
+                "fetch",
+                "--no-tags",
+                upstream_disk.to_str().unwrap_or_default(),
+                &format!("+{upstream_ref}:{tmp_ref}"),
+            ])
+            .output()?;
+        if !fetch_out.status.success() {
+            return Err(VecoError::Git(format!(
+                "failed to fetch upstream branch '{}': {}",
+                upstream_rec.default_branch,
+                String::from_utf8_lossy(&fetch_out.stderr).trim()
+            )));
+        }
+
+        let upstream_oid = String::from_utf8_lossy(
+            &Command::new("git")
+                .arg("--git-dir")
+                .arg(&local_disk)
+                .args(["rev-parse", tmp_ref])
+                .output()?
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        let local_repo = read::open_gix(&local_disk)?;
+        let old_oid = write::resolve_exact_ref(&local_repo, &local_ref)?;
+
+        let status = match old_oid.as_deref() {
+            None => {
+                write::update_ref_cas(
+                    &local_disk,
+                    &local_ref,
+                    &upstream_oid,
+                    "0000000000000000000000000000000000000000",
+                )?;
+                "fast_forwarded"
+            }
+            Some(local_sha) if local_sha == upstream_oid => "up_to_date",
+            Some(local_sha) => {
+                let is_ff = Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&local_disk)
+                    .args(["merge-base", "--is-ancestor", local_sha, &upstream_oid])
+                    .status()?
+                    .success();
+                if is_ff {
+                    write::update_ref_cas(&local_disk, &local_ref, &upstream_oid, local_sha)?;
+                    "fast_forwarded"
+                } else {
+                    "diverged"
+                }
+            }
+        };
+
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&local_disk)
+            .args(["update-ref", "-d", tmp_ref])
+            .output();
+
+        Ok(ForkSyncReport {
+            repo_path: rec.path,
+            upstream_path: upstream_rec.path,
+            branch,
+            status: status.to_string(),
+            old_oid,
+            upstream_oid,
+        })
     }
 
     /// Soft-deletes a repository into `state_dir/trash/`, revoking its deploy keys.

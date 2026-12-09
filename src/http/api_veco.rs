@@ -817,6 +817,8 @@ struct CreateRepoReq {
     description: Option<String>,
     #[serde(default)]
     default_branch: Option<String>,
+    #[serde(default)]
+    template: Option<String>,
 }
 
 async fn list_repos(
@@ -888,12 +890,30 @@ async fn create_repo(
     let principal = extract_principal(&headers, via_unix.0, &state)?;
     let rp = RepoPath::parse(&req.path)?;
     authorize(&state, &principal, "repo:create", &rp, None)?;
-    let rec = state.repos.create_repo(
-        &rp,
-        req.private,
-        req.description.as_deref(),
-        req.default_branch.as_deref(),
-    )?;
+    let rec = if let Some(ref tmpl_raw) = req.template {
+        let tmpl = RepoPath::parse(tmpl_raw)?;
+        authorize(&state, &principal, "repo:read", &tmpl, None)?;
+        let actor = principal.username().unwrap_or("veco").to_string();
+        let author = CommitAuthor {
+            name: actor.clone(),
+            email: format!("{actor}@{}", state.config.domain),
+        };
+        state.repos.create_from_template(
+            &tmpl,
+            &rp,
+            req.private,
+            req.description.as_deref(),
+            req.default_branch.as_deref(),
+            &author,
+        )?
+    } else {
+        state.repos.create_repo(
+            &rp,
+            req.private,
+            req.description.as_deref(),
+            req.default_branch.as_deref(),
+        )?
+    };
     Ok((StatusCode::CREATED, Json(serde_json::to_value(rec)?)))
 }
 
@@ -1669,6 +1689,50 @@ async fn repo_ops_get(
             );
             Ok(Json(eng.list_statuses(&rp, q.rev.as_deref())?).into_response())
         }
+        "raw" => {
+            let file = q
+                .path
+                .as_deref()
+                .ok_or_else(|| VecoError::InvalidInput("missing ?path=<file>".into()))?;
+            let is_private = state
+                .store
+                .get_repo_by_path(&rp)?
+                .is_some_and(|r| r.private);
+            Ok(crate::http::raw::serve_raw_blob(
+                &bare,
+                q.rev.as_deref(),
+                file,
+                &headers,
+                is_private,
+            )?)
+        }
+        "badge/ci.svg" | "badge/release.svg" | "badge/issues.svg" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let kind = op
+                .strip_prefix("badge/")
+                .and_then(|s| s.strip_suffix(".svg"))
+                .unwrap_or("");
+            Ok(crate::http::raw::build_repo_badge(&bare, &rec, kind)?)
+        }
+        "feed/commits.atom" | "feed/releases.atom" | "feed/issues.atom" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let kind = op
+                .strip_prefix("feed/")
+                .and_then(|s| s.strip_suffix(".atom"))
+                .unwrap_or("");
+            Ok(crate::http::raw::build_repo_feed(
+                &bare,
+                &rec,
+                &state.config.domain,
+                kind,
+            )?)
+        }
         other => Err(VecoError::NotFound(format!("unknown repo operation: {other}")).into()),
     }
 }
@@ -2137,6 +2201,27 @@ async fn repo_ops_post(
             let priv_opt = body.get("private").and_then(Value::as_bool);
             let rec = state.repos.fork_repo(&rp, &dst, priv_opt)?;
             Ok(Json(serde_json::to_value(rec)?))
+        }
+        "sync-fork" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            authorize(
+                &state,
+                &principal,
+                "ref:push",
+                &rp,
+                Some(&format!("refs/heads/{}", rec.default_branch)),
+            )?;
+            if let Some(up_uuid) = rec.forked_from
+                && let Some(up_rec) = state.store.get_repo_by_uuid(up_uuid)?
+                && let Ok(up_rp) = RepoPath::parse(&up_rec.path)
+            {
+                authorize(&state, &principal, "repo:read", &up_rp, None)?;
+            }
+            let report = state.repos.sync_fork(&rp)?;
+            Ok(Json(serde_json::to_value(report)?))
         }
         "star" => {
             authorize(&state, &principal, "repo:read", &rp, None)?;
