@@ -1,0 +1,475 @@
+//! End-to-end integration tests for Smart HTTP Git, russh SSH server, hooks, and `/api/v1/*` APIs.
+
+use std::fs;
+use std::process::Command;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use std::io::Write;
+use tempfile::tempdir;
+
+use veco::auth::AuthService;
+use veco::cli::client::RemoteClient;
+use veco::config::VecoConfig;
+use veco::events::EventBus;
+use veco::git::RepoManager;
+use veco::http::{AppState, serve_tcp};
+use veco::path::RepoPath;
+use veco::ssh::VecoSshServer;
+use veco::store::{OrgVisibility, StateStore, TokenScope};
+
+fn configure_git_identity(wt: &std::path::Path) {
+    for (k, v) in [("user.name", "Alice"), ("user.email", "alice@example.com")] {
+        assert!(
+            Command::new("git")
+                .current_dir(wt)
+                .args(["config", k, v])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smart_http_git_clone_push_hooks_pat_scopes_and_compat_api() {
+    let tmp = tempdir().unwrap();
+    let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store
+        .create_user(
+            "alice",
+            Some("Alice"),
+            Some("alice@example.com"),
+            false,
+            false,
+        )
+        .unwrap();
+    store
+        .create_org("acme", None, None, OrgVisibility::Public, Some("alice"))
+        .unwrap();
+
+    let auth = AuthService::new(store.clone());
+    let (rw_token, _) = auth
+        .create_token(
+            "alice",
+            "rw",
+            vec![
+                TokenScope::RepoRead,
+                TokenScope::RepoWrite,
+                TokenScope::IssueWrite,
+            ],
+            None,
+        )
+        .unwrap();
+    let (ro_token, _) = auth
+        .create_token("alice", "ro", vec![TokenScope::RepoRead], None)
+        .unwrap();
+
+    // Point hook shims to the compiled `veco` binary.
+    let veco_bin = env!("CARGO_BIN_EXE_veco");
+    // SAFETY: integration test runs with a single bin path for hooks.
+    unsafe { std::env::set_var("VECO_HOOK_BIN", veco_bin) };
+
+    let bus = EventBus::default();
+    let state = AppState::new(cfg.clone(), store.clone(), bus.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let server_task = tokio::spawn(serve_tcp(state.clone(), listener));
+
+    // 1. Test /api/v1/* Gitea-compat shim endpoints.
+    let http = reqwest::Client::new();
+    let user_resp: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/user"))
+        .header("Authorization", format!("token {rw_token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(user_resp["username"], "alice");
+
+    let created_user_repo = http
+        .post(format!("{base_url}/api/v1/user/repos"))
+        .header("Authorization", format!("Bearer {rw_token}"))
+        .json(&serde_json::json!({ "name": "demo", "description": "smart http test", "private": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_user_repo.status(), 201);
+
+    let created_org_repo = http
+        .post(format!("{base_url}/api/v1/orgs/acme/repos"))
+        .header("Authorization", format!("Bearer {rw_token}"))
+        .json(&serde_json::json!({ "name": "robot", "private": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_org_repo.status(), 201);
+
+    let search_resp: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/repos/search?q=demo"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_resp["data"].as_array().unwrap().len(), 1);
+
+    let info_resp: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/repos/alice/demo"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info_resp["full_name"], "alice/demo");
+
+    // Create & patch an issue via Gitea-compat shim (backed by native Radicle COB!).
+    let issue_created: serde_json::Value = http
+        .post(format!("{base_url}/api/v1/repos/alice/demo/issues"))
+        .bearer_auth(&rw_token)
+        .json(&serde_json::json!({ "title": "First COB issue", "body": "Via compat API" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(issue_created["number"], 1);
+    assert_eq!(issue_created["state"], "open");
+
+    let issue_patched: serde_json::Value = http
+        .patch(format!("{base_url}/api/v1/repos/alice/demo/issues/1"))
+        .bearer_auth(&rw_token)
+        .json(&serde_json::json!({ "state": "closed" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(issue_patched["state"], "closed");
+
+    // 2. Real `git clone` and `git push` over Smart HTTP with PAT.
+    let wt = tmp.path().join("wt_http");
+    let clone_url = format!("http://alice:{rw_token}@{addr}/alice/demo.git");
+    assert!(
+        Command::new("git")
+            .args(["clone", &clone_url, wt.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    configure_git_identity(&wt);
+    fs::write(wt.join("hello.txt"), "hello smart http\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["commit", "-m", "initial commit"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["push", "origin", "HEAD:refs/heads/main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Push a tag and verify `/api/v1/repos/alice/demo/tags` returns real commit SHA.
+    assert!(
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["tag", "-a", "v0.1.0", "-m", "first release"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["push", "origin", "refs/tags/v0.1.0"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let tags_resp: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/repos/alice/demo/tags"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tags_resp.as_array().unwrap().len(), 1);
+    assert_eq!(tags_resp[0]["name"], "v0.1.0");
+
+    // Verify read-only PAT is rejected on push.
+    fs::write(wt.join("second.txt"), "blocked\n").unwrap();
+    Command::new("git")
+        .current_dir(&wt)
+        .args(["add", "."])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&wt)
+        .args(["commit", "-m", "second"])
+        .status()
+        .unwrap();
+    let ro_url = format!("http://alice:{ro_token}@{addr}/alice/demo.git");
+    let ro_push = Command::new("git")
+        .current_dir(&wt)
+        .args(["push", &ro_url, "HEAD:refs/heads/dev"])
+        .status()
+        .unwrap();
+    assert!(
+        !ro_push.success(),
+        "read-only PAT must not be allowed to push"
+    );
+
+    // Verify protected branch force-push on `refs/heads/main` is rejected by `pre-receive`!
+    assert!(
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["reset", "--hard", "HEAD~1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["commit", "--amend", "-m", "rewritten initial commit"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let force_push = Command::new("git")
+        .current_dir(&wt)
+        .args(["push", "--force", "origin", "HEAD:refs/heads/main"])
+        .status()
+        .unwrap();
+    assert!(
+        !force_push.success(),
+        "non-admin force-push to main must be denied"
+    );
+
+    // Verify pushing to internal `refs/veco/hack` is rejected!
+    let internal_push = Command::new("git")
+        .current_dir(&wt)
+        .args(["push", "origin", "HEAD:refs/veco/hack"])
+        .status()
+        .unwrap();
+    assert!(
+        !internal_push.success(),
+        "internal refs/veco/* must be denied"
+    );
+
+    // Verify gzip Content-Encoding is handled on Smart HTTP POST.
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(b"0000").unwrap();
+    let gz_body = gz.finish().unwrap();
+    let gz_resp = http
+        .post(format!("{base_url}/alice/demo.git/git-upload-pack"))
+        .header("Content-Encoding", "gzip")
+        .header("Content-Type", "application/x-git-upload-pack-request")
+        .body(gz_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status(), 200);
+
+    // Verify archived repository rejects pushes with HTTP 423.
+    state
+        .repos
+        .set_archived(&RepoPath::parse("alice/demo").unwrap(), true)
+        .unwrap();
+    let archived_push = Command::new("git")
+        .current_dir(&wt)
+        .args(["push", "origin", "HEAD:refs/heads/feature-blocked"])
+        .status()
+        .unwrap();
+    assert!(!archived_push.success(), "archived repo must reject pushes");
+
+    // Verify RemoteClient works against `/api/v1/veco/*`.
+    let rc = RemoteClient::new(&base_url, Some(rw_token));
+    let listed = rc.list_repos(None).await.unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    let hits = rc
+        .search("smart http", Some("alice/demo"), false, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn russh_ssh_server_quick_commands_clone_push_and_archive() {
+    let tmp = tempdir().unwrap();
+    let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store
+        .create_user("bresilla", Some("Trim"), Some("t@example.com"), true, false)
+        .unwrap();
+
+    // Generate a real OpenSSH client keypair with ssh-keygen.
+    let client_key = tmp.path().join("id_ed25519");
+    assert!(
+        Command::new("ssh-keygen")
+            .args([
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                client_key.to_str().unwrap(),
+                "-q",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let pub_key_str = fs::read_to_string(tmp.path().join("id_ed25519.pub")).unwrap();
+    AuthService::new(store.clone())
+        .add_user_ssh_key("bresilla", "test-key", &pub_key_str)
+        .unwrap();
+
+    let veco_bin = env!("CARGO_BIN_EXE_veco");
+    // SAFETY: integration test sets hook binary path.
+    unsafe { std::env::set_var("VECO_HOOK_BIN", veco_bin) };
+
+    let bus = EventBus::default();
+    let _repos = RepoManager::new(cfg.clone(), store.clone(), bus.clone());
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let ssh_server = VecoSshServer::new(cfg.clone(), store.clone(), bus.clone());
+    let ssh_task = tokio::spawn(ssh_server.serve_on(ssh_listener));
+
+    let ssh_opts = format!(
+        "ssh -i {} -p {} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o BatchMode=yes",
+        client_key.display(),
+        ssh_addr.port()
+    );
+
+    // 1. SSH quick commands: whoami, create, ls, perm check.
+    let whoami = Command::new("ssh")
+        .args([
+            "-i",
+            client_key.to_str().unwrap(),
+            "-p",
+            &ssh_addr.port().to_string(),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "git@127.0.0.1",
+            "whoami",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        whoami.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&whoami.stderr)
+    );
+    assert!(String::from_utf8_lossy(&whoami.stdout).contains("user:bresilla"));
+
+    let create = Command::new("ssh")
+        .args([
+            "-i",
+            client_key.to_str().unwrap(),
+            "-p",
+            &ssh_addr.port().to_string(),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "git@127.0.0.1",
+            "create bresilla/tools/sshdemo --private",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        create.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+    assert!(String::from_utf8_lossy(&create.stdout).contains("created bresilla/tools/sshdemo"));
+
+    // 2. Real `git clone`, `git push`, and `git archive --remote` over built-in russh!
+    let wt = tmp.path().join("wt_ssh");
+    let ssh_url = format!(
+        "ssh://git@127.0.0.1:{}/bresilla/tools/sshdemo.git",
+        ssh_addr.port()
+    );
+    assert!(
+        Command::new("git")
+            .env("GIT_SSH_COMMAND", &ssh_opts)
+            .args(["clone", &ssh_url, wt.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    configure_git_identity(&wt);
+    fs::write(wt.join("ssh.txt"), "over russh\n").unwrap();
+    Command::new("git")
+        .current_dir(&wt)
+        .args(["add", "."])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&wt)
+        .args(["commit", "-m", "ssh commit"])
+        .status()
+        .unwrap();
+    assert!(
+        Command::new("git")
+            .env("GIT_SSH_COMMAND", &ssh_opts)
+            .current_dir(&wt)
+            .args(["push", "origin", "HEAD:refs/heads/main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let archive_out = Command::new("git")
+        .env("GIT_SSH_COMMAND", &ssh_opts)
+        .args(["archive", "--remote", &ssh_url, "--format=tar", "main"])
+        .output()
+        .unwrap();
+    assert!(
+        archive_out.status.success(),
+        "git archive --remote failed: {}",
+        String::from_utf8_lossy(&archive_out.stderr)
+    );
+    assert!(archive_out.stdout.len() > 50);
+
+    ssh_task.abort();
+}

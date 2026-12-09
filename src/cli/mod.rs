@@ -1,6 +1,7 @@
 //! Command-line interface for veco (`--json` and human-readable output).
 
 pub mod acl;
+pub mod client;
 pub mod git;
 pub mod radicle;
 
@@ -109,6 +110,25 @@ pub enum Command {
     Patch(radicle::PatchCmd),
     /// Manage Radicle P2P publication, sync, seeds, and delegates.
     Rad(radicle::RadCmd),
+    /// Run the unified veco daemon (SSH, Smart HTTP, JSON API, Unix socket, Radicle, Mirror, Webhooks, Maint).
+    Serve,
+    /// Emit OpenSSH `AuthorizedKeysCommand` entries for all registered user and deploy keys.
+    SshKeys {
+        /// Path to the `veco` binary embedded in forced commands.
+        #[arg(long)]
+        veco_bin: Option<String>,
+    },
+    /// Serve a single OpenSSH forced-command session over stdio (`SSH_ORIGINAL_COMMAND`).
+    SshServe {
+        /// Authenticated SSH key UUID or fingerprint.
+        #[arg(long)]
+        key_id: String,
+    },
+    /// Execute a Git server-side hook (`pre-receive` or `post-receive`).
+    Hook {
+        /// Hook phase (`pre-receive` or `post-receive`).
+        phase: String,
+    },
 }
 
 // -----------------------------------------------------------------------------
@@ -573,6 +593,16 @@ pub enum FolderAction {
 
 /// Executes a parsed CLI command against local storage (or remote server when configured).
 pub async fn run(cli: Cli) -> Result<()> {
+    // Route read/write CLI commands over HTTPS when `VECO_URL` is configured and `--local` is unset.
+    if !cli.local
+        && let Some(ref base_url) = cli.url
+        && try_run_remote(base_url, cli.token.clone(), &cli.command, cli.json)
+            .await?
+            .is_some()
+    {
+        return Ok(());
+    }
+
     let mut cfg = VecoConfig::load(cli.config.as_deref())?;
     if let Some(ref dir) = cli.repos_dir {
         cfg.repos_dir = dir.clone();
@@ -615,7 +645,141 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Issue(cmd) => radicle::handle_issue(cmd, &cfg, &store, &bus, &actor, cli.json),
         Command::Patch(cmd) => radicle::handle_patch(cmd, &cfg, &store, &bus, &actor, cli.json),
         Command::Rad(cmd) => radicle::handle_rad(cmd, &cfg, &store, cli.json),
+        Command::Serve => run_server(cfg, store, bus).await,
+        Command::SshKeys { veco_bin } => {
+            let bin = veco_bin.unwrap_or_else(|| {
+                std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "veco".to_string())
+            });
+            print!("{}", crate::ssh::format_authorized_keys(&store, &bin)?);
+            Ok(())
+        }
+        Command::SshServe { key_id } => {
+            let orig = std::env::var("SSH_ORIGINAL_COMMAND").unwrap_or_default();
+            let code = crate::ssh::serve_openssh_stdio(&cfg, &store, &bus, &key_id, &orig).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::Hook { phase } => match phase.as_str() {
+            "pre-receive" => crate::hooks::pre_receive::run_from_stdin(&cfg, &store),
+            "post-receive" => crate::hooks::post_receive::run_from_stdin(&cfg, &store).await,
+            other => Err(VecoError::InvalidInput(format!(
+                "unknown hook phase: {other}"
+            ))),
+        },
     }
+}
+
+async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result<()> {
+    let state = crate::http::AppState::new(cfg.clone(), store.clone(), bus.clone());
+
+    // Start background Radicle push/COB sync listener.
+    let _rad_task = state.radicle.clone().spawn_event_listener(bus.clone());
+
+    let http_listener = tokio::net::TcpListener::bind(&cfg.server.http_addr).await?;
+    let ssh_server = crate::ssh::VecoSshServer::new(cfg.clone(), store, bus);
+    let unix_sock = cfg.server.unix_socket.clone();
+    let unix_state = state.clone();
+
+    tracing::info!(
+        http = %cfg.server.http_addr,
+        ssh = %cfg.server.ssh_addr,
+        unix = %unix_sock.display(),
+        "veco server starting"
+    );
+
+    #[cfg(unix)]
+    {
+        tokio::try_join!(
+            crate::http::serve_tcp(state, http_listener),
+            crate::http::serve_unix(unix_state, &unix_sock),
+            ssh_server.serve(),
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (unix_sock, unix_state);
+        tokio::try_join!(
+            crate::http::serve_tcp(state, http_listener),
+            ssh_server.serve(),
+        )?;
+    }
+    Ok(())
+}
+
+async fn try_run_remote(
+    base_url: &str,
+    token: Option<String>,
+    command: &Command,
+    json: bool,
+) -> Result<Option<()>> {
+    let rc = client::RemoteClient::new(base_url, token);
+    match command {
+        Command::Repo(RepoCmd {
+            action: RepoAction::Ls { namespace },
+        }) => {
+            let val = rc.list_repos(namespace.as_deref()).await?;
+            emit_remote_value(&val, json)?;
+            Ok(Some(()))
+        }
+        Command::Repo(RepoCmd {
+            action:
+                RepoAction::Create {
+                    path,
+                    private,
+                    public,
+                    description,
+                    default_branch,
+                },
+        }) => {
+            let priv_opt = if *private {
+                Some(true)
+            } else if *public {
+                Some(false)
+            } else {
+                None
+            };
+            let val = rc
+                .create_repo(
+                    path,
+                    priv_opt,
+                    description.as_deref(),
+                    default_branch.as_deref(),
+                )
+                .await?;
+            emit_remote_value(&val, json)?;
+            Ok(Some(()))
+        }
+        Command::Repo(RepoCmd {
+            action: RepoAction::Info { path },
+        }) => {
+            let val = rc.repo_info(path).await?;
+            emit_remote_value(&val, json)?;
+            Ok(Some(()))
+        }
+        Command::Search(args) => {
+            let val = rc
+                .search(
+                    &args.query,
+                    args.repo.as_deref(),
+                    args.commits,
+                    args.regex,
+                    args.limit,
+                )
+                .await?;
+            emit_remote_value(&val, json)?;
+            Ok(Some(()))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn emit_remote_value(val: &serde_json::Value, _json: bool) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(val)?);
+    Ok(())
 }
 
 fn emit_json<T: Serialize>(value: &T) -> Result<()> {

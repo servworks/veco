@@ -15,18 +15,28 @@ name = "veco"
 path = "src/main.rs"
 
 [dependencies]
+async-compression = { version = "0.4", features = ["tokio", "gzip"] }
+axum = { version = "0.8", features = ["http2", "macros"] }
 base64 = "0.22"
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 fs2 = "0.4"
+futures-util = "0.3"
 gix = { version = "0.90", default-features = false, features = ["basic", "blame", "max-performance", "sha1"] }
 globset = "0.4"
 hex = "0.4"
+hmac = "0.12"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+ipnet = "2"
 memchr = "2"
 rand = "0.9"
 rayon = "1"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -35,7 +45,10 @@ tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "limit", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
