@@ -172,10 +172,10 @@ make.recipe{
 
 local EXAMPLE = os.getenv("EXAMPLE") or "main"
 
-make.recipe{ name = "build", desc = "the library",
+make.recipe{ name = "build", desc = "the binary",
              run = function()
-               sh.cargo("build", "--lib")
-               report_found("target", "*.rlib")
+               sh.cargo("build")
+               report("target/debug/" .. NAME)
              end }
 make.alias("b", "build")
 

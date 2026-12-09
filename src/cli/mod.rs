@@ -1,0 +1,1197 @@
+//! Command-line interface for veco (`--json` and human-readable output).
+
+use std::fs;
+use std::path::PathBuf;
+
+use chrono::{DateTime, Duration, Utc};
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
+
+use crate::auth::AuthService;
+use crate::config::VecoConfig;
+use crate::error::{Result, VecoError};
+use crate::events::EventBus;
+use crate::git::RepoManager;
+use crate::path::{NamespacePath, RepoPath};
+use crate::store::{OrgRole, OrgVisibility, SshKeyKind, StateStore, TeamPermission, TokenScope};
+
+/// Unified Git, Radicle & Forge Engine CLI.
+#[derive(Debug, Parser)]
+#[command(name = "veco", version, about = "Unified Git, Radicle & Forge Engine")]
+pub struct Cli {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Path to `config.toml`.
+    #[arg(long, global = true, env = "VECO_CONFIG")]
+    pub config: Option<PathBuf>,
+
+    /// Override bare repositories root directory.
+    #[arg(long, global = true, env = "VECO_REPOS_DIR")]
+    pub repos_dir: Option<PathBuf>,
+
+    /// Override isolated state directory.
+    #[arg(long, global = true, env = "VECO_STATE_DIR")]
+    pub state_dir: Option<PathBuf>,
+
+    /// Remote veco server base URL for HTTP API mode.
+    #[arg(long, global = true, env = "VECO_URL")]
+    pub url: Option<String>,
+
+    /// Personal access token for remote HTTP API mode.
+    #[arg(long, global = true, env = "VECO_TOKEN")]
+    pub token: Option<String>,
+
+    /// Force local direct-storage mode even if `VECO_URL` is set.
+    #[arg(long, global = true)]
+    pub local: bool,
+
+    /// Acting username for local administrative operations.
+    #[arg(long = "as", global = true)]
+    pub acting_user: Option<String>,
+
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Manage users, SSH keys, and GPG keys.
+    User(UserCmd),
+    /// Manage personal access tokens (PATs).
+    Token(TokenCmd),
+    /// Manage repository-scoped deploy keys.
+    DeployKey(DeployKeyCmd),
+    /// Manage organizations, members, and teams.
+    Org(OrgCmd),
+    /// Manage repositories and trash lifecycle.
+    Repo(RepoCmd),
+    /// Manage nested namespace folders.
+    Folder(FolderCmd),
+}
+
+// -----------------------------------------------------------------------------
+// User CLI
+// -----------------------------------------------------------------------------
+
+/// User management commands.
+#[derive(Debug, Args)]
+pub struct UserCmd {
+    /// User subcommand.
+    #[command(subcommand)]
+    pub action: UserAction,
+}
+
+/// User actions.
+#[derive(Debug, Subcommand)]
+pub enum UserAction {
+    /// List all users.
+    Ls,
+    /// Create a local user.
+    Add {
+        /// Username (validated root namespace segment).
+        username: String,
+        /// Optional display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional email address.
+        #[arg(long)]
+        email: Option<String>,
+        /// Grant global administrator privileges.
+        #[arg(long)]
+        admin: bool,
+    },
+    /// Delete a user and their keys/tokens.
+    Rm {
+        /// Username to remove.
+        username: String,
+    },
+    /// Show detailed information for a user.
+    Info {
+        /// Username to inspect.
+        username: String,
+    },
+    /// Manage user SSH public keys.
+    Key {
+        /// SSH key action.
+        #[command(subcommand)]
+        action: UserKeyAction,
+    },
+    /// Manage user GPG public keys.
+    Gpg {
+        /// GPG key action.
+        #[command(subcommand)]
+        action: UserGpgAction,
+    },
+}
+
+/// User SSH key actions.
+#[derive(Debug, Subcommand)]
+pub enum UserKeyAction {
+    /// List SSH keys (optionally filtered by user).
+    Ls {
+        /// Optional username filter.
+        username: Option<String>,
+    },
+    /// Add an OpenSSH public key to a user.
+    Add {
+        /// Owning username.
+        username: String,
+        /// Key label.
+        #[arg(long, default_value = "default")]
+        title: String,
+        /// Public key string or path to `.pub` file.
+        key: String,
+    },
+    /// Remove an SSH key by UUID or SHA-256 fingerprint.
+    Rm {
+        /// Key UUID or fingerprint.
+        id_or_fingerprint: String,
+    },
+}
+
+/// User GPG key actions.
+#[derive(Debug, Subcommand)]
+pub enum UserGpgAction {
+    /// List GPG keys for a user.
+    Ls {
+        /// Username.
+        username: String,
+    },
+    /// Add a GPG public key to a user.
+    Add {
+        /// Username.
+        username: String,
+        /// GPG key ID or fingerprint.
+        #[arg(long)]
+        key_id: String,
+        /// Armored public key string or file path.
+        key: String,
+    },
+    /// Remove a GPG key from a user.
+    Rm {
+        /// Username.
+        username: String,
+        /// Key UUID or GPG key ID.
+        id_or_key_id: String,
+    },
+}
+
+// -----------------------------------------------------------------------------
+// Token CLI
+// -----------------------------------------------------------------------------
+
+/// Personal access token management commands.
+#[derive(Debug, Args)]
+pub struct TokenCmd {
+    /// Token subcommand.
+    #[command(subcommand)]
+    pub action: TokenAction,
+}
+
+/// Token actions.
+#[derive(Debug, Subcommand)]
+pub enum TokenAction {
+    /// List personal access tokens (hashes/metadata only).
+    Ls {
+        /// Optional username filter.
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Create a scoped personal access token (prints plaintext once).
+    Create {
+        /// Owning username.
+        #[arg(long)]
+        user: String,
+        /// Token name.
+        #[arg(long)]
+        name: String,
+        /// Comma-separated scopes (e.g. `repo:read,repo:write`).
+        #[arg(long, default_value = "read")]
+        scopes: String,
+        /// Optional expiration in days from now.
+        #[arg(long)]
+        expires_days: Option<i64>,
+    },
+    /// Revoke a token by UUID or prefix.
+    Revoke {
+        /// Token UUID or prefix.
+        id_or_prefix: String,
+    },
+}
+
+// -----------------------------------------------------------------------------
+// Deploy Key CLI
+// -----------------------------------------------------------------------------
+
+/// Deploy key management commands.
+#[derive(Debug, Args)]
+pub struct DeployKeyCmd {
+    /// Deploy key subcommand.
+    #[command(subcommand)]
+    pub action: DeployKeyAction,
+}
+
+/// Deploy key actions.
+#[derive(Debug, Subcommand)]
+pub enum DeployKeyAction {
+    /// List deploy keys for a repository.
+    Ls {
+        /// Repository path (`owner/[folder/]repo`).
+        repo: String,
+    },
+    /// Add a deploy key bound to a repository.
+    Add {
+        /// Repository path.
+        repo: String,
+        /// Key title.
+        #[arg(long, default_value = "deploy")]
+        title: String,
+        /// Allow Git push access.
+        #[arg(long)]
+        writable: bool,
+        /// Public key string or file path.
+        key: String,
+    },
+    /// Remove a deploy key by UUID or fingerprint.
+    Rm {
+        /// Key UUID or fingerprint.
+        id_or_fingerprint: String,
+    },
+}
+
+// -----------------------------------------------------------------------------
+// Organization CLI
+// -----------------------------------------------------------------------------
+
+/// Organization and team management commands.
+#[derive(Debug, Args)]
+pub struct OrgCmd {
+    /// Organization subcommand.
+    #[command(subcommand)]
+    pub action: OrgAction,
+}
+
+/// Organization actions.
+#[derive(Debug, Subcommand)]
+pub enum OrgAction {
+    /// List organizations.
+    Ls,
+    /// Create a new organization.
+    Create {
+        /// Organization namespace name.
+        name: String,
+        /// Optional display name.
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Optional description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Visibility (`public`, `limited`, `private`).
+        #[arg(long, default_value = "public")]
+        visibility: String,
+        /// Initial owner username.
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// Show organization details, members, and teams.
+    Info {
+        /// Organization name.
+        name: String,
+    },
+    /// Delete an organization.
+    Rm {
+        /// Organization name.
+        name: String,
+    },
+    /// Manage organization members.
+    Member {
+        /// Member action.
+        #[command(subcommand)]
+        action: OrgMemberAction,
+    },
+    /// Manage organization teams.
+    Team {
+        /// Team action.
+        #[command(subcommand)]
+        action: OrgTeamAction,
+    },
+}
+
+/// Organization member actions.
+#[derive(Debug, Subcommand)]
+pub enum OrgMemberAction {
+    /// Add or update an organization member.
+    Add {
+        /// Organization name.
+        org: String,
+        /// Username.
+        username: String,
+        /// Role (`owner` or `member`).
+        #[arg(long, default_value = "member")]
+        role: String,
+    },
+    /// Remove an organization member (also removes from all org teams).
+    Rm {
+        /// Organization name.
+        org: String,
+        /// Username.
+        username: String,
+    },
+}
+
+/// Organization team actions.
+#[derive(Debug, Subcommand)]
+pub enum OrgTeamAction {
+    /// Create a team inside an organization.
+    Create {
+        /// Organization name.
+        org: String,
+        /// Team name.
+        team: String,
+        /// Optional description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Default permission (`read`, `write`, `admin`).
+        #[arg(long, default_value = "read")]
+        permission: String,
+    },
+    /// Delete a team from an organization.
+    Rm {
+        /// Organization name.
+        org: String,
+        /// Team name.
+        team: String,
+    },
+    /// Add a user to a team.
+    Add {
+        /// Organization name.
+        org: String,
+        /// Team name.
+        team: String,
+        /// Username.
+        username: String,
+    },
+    /// Remove a user from a team.
+    Remove {
+        /// Organization name.
+        org: String,
+        /// Team name.
+        team: String,
+        /// Username.
+        username: String,
+    },
+}
+
+// -----------------------------------------------------------------------------
+// Repository CLI
+// -----------------------------------------------------------------------------
+
+/// Repository lifecycle commands.
+#[derive(Debug, Args)]
+pub struct RepoCmd {
+    /// Repository subcommand.
+    #[command(subcommand)]
+    pub action: RepoAction,
+}
+
+/// Repository actions.
+#[derive(Debug, Subcommand)]
+pub enum RepoAction {
+    /// List repositories (optionally scoped to a namespace prefix).
+    Ls {
+        /// Optional namespace prefix (`owner` or `owner/folder`).
+        namespace: Option<String>,
+    },
+    /// Create an empty bare repository.
+    Create {
+        /// Repository path (`owner/[folder/]repo`).
+        path: String,
+        /// Mark repository as private.
+        #[arg(long)]
+        private: bool,
+        /// Mark repository as public.
+        #[arg(long, conflicts_with = "private")]
+        public: bool,
+        /// Repository description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Default branch name.
+        #[arg(long)]
+        default_branch: Option<String>,
+    },
+    /// Show repository metadata.
+    Info {
+        /// Repository path.
+        path: String,
+    },
+    /// Move or rename a repository.
+    Mv {
+        /// Source repository path.
+        src: String,
+        /// Destination repository path.
+        dst: String,
+    },
+    /// Soft-delete a repository into the trash can.
+    Trash {
+        /// Repository path.
+        path: String,
+    },
+    /// List repositories currently in trash.
+    TrashLs,
+    /// Restore a repository from trash.
+    Restore {
+        /// Trash ID, repo UUID, or unique ID prefix.
+        id: String,
+        /// Optional alternate destination path.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Permanently purge a trashed repository (requires `--confirm`).
+    Purge {
+        /// Trash ID, repo UUID, or unique ID prefix.
+        id: String,
+        /// Confirm permanent irreversible deletion.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Archive or unarchive a repository.
+    Archive {
+        /// Repository path.
+        path: String,
+        /// Unarchive instead of archiving.
+        #[arg(long)]
+        unarchive: bool,
+    },
+    /// Star or unstar a repository.
+    Star {
+        /// Repository path.
+        path: String,
+        /// Remove star instead of adding.
+        #[arg(long)]
+        unstar: bool,
+    },
+    /// Watch or unwatch a repository.
+    Watch {
+        /// Repository path.
+        path: String,
+        /// Stop watching instead of watching.
+        #[arg(long)]
+        unwatch: bool,
+    },
+    /// Fork a repository to a new path.
+    Fork {
+        /// Source repository path.
+        src: String,
+        /// Destination repository path.
+        dst: String,
+        /// Mark forked repository as private.
+        #[arg(long)]
+        private: bool,
+    },
+}
+
+// -----------------------------------------------------------------------------
+// Folder CLI
+// -----------------------------------------------------------------------------
+
+/// Nested folder commands.
+#[derive(Debug, Args)]
+pub struct FolderCmd {
+    /// Folder subcommand.
+    #[command(subcommand)]
+    pub action: FolderAction,
+}
+
+/// Folder actions.
+#[derive(Debug, Subcommand)]
+pub enum FolderAction {
+    /// List immediate child folders and repositories.
+    Ls {
+        /// Namespace path (`owner` or `owner/folder`).
+        path: Option<String>,
+    },
+    /// Create a nested folder.
+    Mkdir {
+        /// Namespace folder path (`owner/folder/...`).
+        path: String,
+    },
+    /// Move a nested folder and all repositories beneath it.
+    Mv {
+        /// Source folder path.
+        src: String,
+        /// Destination folder path.
+        dst: String,
+    },
+    /// Remove an empty nested folder.
+    Rm {
+        /// Folder path.
+        path: String,
+    },
+}
+
+/// Executes a parsed CLI command against local storage (or remote server when configured).
+pub async fn run(cli: Cli) -> Result<()> {
+    let mut cfg = VecoConfig::load(cli.config.as_deref())?;
+    if let Some(ref dir) = cli.repos_dir {
+        cfg.repos_dir = dir.clone();
+    }
+    if let Some(ref dir) = cli.state_dir {
+        cfg.state_dir = dir.clone();
+    }
+
+    let store = StateStore::open(&cfg.state_dir)?;
+    let auth = AuthService::new(store.clone());
+    let bus = EventBus::default();
+    let repos = RepoManager::new(cfg.clone(), store.clone(), bus);
+    let actor = cli
+        .acting_user
+        .clone()
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "root".to_string());
+
+    match cli.command {
+        Command::User(cmd) => handle_user(cmd, &store, &auth, cli.json),
+        Command::Token(cmd) => handle_token(cmd, &store, &auth, cli.json),
+        Command::DeployKey(cmd) => handle_deploy_key(cmd, &store, &auth, cli.json),
+        Command::Org(cmd) => handle_org(cmd, &store, cli.json),
+        Command::Repo(cmd) => handle_repo(cmd, &store, &repos, &actor, cli.json),
+        Command::Folder(cmd) => handle_folder(cmd, &repos, cli.json),
+    }
+}
+
+fn emit_json<T: Serialize>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn read_key_material(raw_or_path: &str) -> Result<String> {
+    let p = PathBuf::from(raw_or_path);
+    if p.exists() && p.is_file() {
+        Ok(fs::read_to_string(p)?)
+    } else {
+        Ok(raw_or_path.to_string())
+    }
+}
+
+fn handle_user(cmd: UserCmd, store: &StateStore, auth: &AuthService, json: bool) -> Result<()> {
+    match cmd.action {
+        UserAction::Ls => {
+            let users = store.list_users()?;
+            if json {
+                return emit_json(&users);
+            }
+            for u in users {
+                println!(
+                    "{:<20} admin={:<5} ext={:<5} {}",
+                    u.username, u.is_admin, u.external, u.email
+                );
+            }
+            Ok(())
+        }
+        UserAction::Add {
+            username,
+            name,
+            email,
+            admin,
+        } => {
+            let u =
+                store.create_user(&username, name.as_deref(), email.as_deref(), admin, false)?;
+            if json {
+                return emit_json(&u);
+            }
+            println!("created user {}", u.username);
+            Ok(())
+        }
+        UserAction::Rm { username } => {
+            let u = store.delete_user(&username)?;
+            if json {
+                return emit_json(&u);
+            }
+            println!("deleted user {}", u.username);
+            Ok(())
+        }
+        UserAction::Info { username } => {
+            let u = store
+                .get_user(&username)?
+                .ok_or_else(|| VecoError::NotFound(format!("user not found: {username}")))?;
+            if json {
+                return emit_json(&u);
+            }
+            println!("username: {}", u.username);
+            println!("display:  {}", u.display_name);
+            println!("email:    {}", u.email);
+            println!("admin:    {}", u.is_admin);
+            println!("external: {}", u.external);
+            println!("gpg_keys: {}", u.gpg_keys.len());
+            Ok(())
+        }
+        UserAction::Key { action } => match action {
+            UserKeyAction::Ls { username } => {
+                let keys: Vec<_> = store
+                    .list_ssh_keys()?
+                    .into_iter()
+                    .filter(|k| match (&k.kind, &username) {
+                        (SshKeyKind::User { username: u }, Some(filter)) => {
+                            u.eq_ignore_ascii_case(filter)
+                        }
+                        (SshKeyKind::User { .. }, None) => true,
+                        _ => false,
+                    })
+                    .collect();
+                if json {
+                    return emit_json(&keys);
+                }
+                for k in keys {
+                    if let SshKeyKind::User { username: u } = k.kind {
+                        println!("{}  {:<16}  {:<16}  {}", k.id, u, k.title, k.fingerprint);
+                    }
+                }
+                Ok(())
+            }
+            UserKeyAction::Add {
+                username,
+                title,
+                key,
+            } => {
+                let material = read_key_material(&key)?;
+                let rec = auth.add_user_ssh_key(&username, &title, &material)?;
+                if json {
+                    return emit_json(&rec);
+                }
+                println!("added ssh key {} ({})", rec.id, rec.fingerprint);
+                Ok(())
+            }
+            UserKeyAction::Rm { id_or_fingerprint } => {
+                let rec = store.delete_ssh_key(&id_or_fingerprint)?;
+                if json {
+                    return emit_json(&rec);
+                }
+                println!("removed ssh key {} ({})", rec.id, rec.fingerprint);
+                Ok(())
+            }
+        },
+        UserAction::Gpg { action } => match action {
+            UserGpgAction::Ls { username } => {
+                let u = store
+                    .get_user(&username)?
+                    .ok_or_else(|| VecoError::NotFound(format!("user not found: {username}")))?;
+                if json {
+                    return emit_json(&u.gpg_keys);
+                }
+                for k in u.gpg_keys {
+                    println!("{}  {}", k.id, k.key_id);
+                }
+                Ok(())
+            }
+            UserGpgAction::Add {
+                username,
+                key_id,
+                key,
+            } => {
+                let material = read_key_material(&key)?;
+                let rec = store.add_user_gpg_key(&username, &key_id, &material)?;
+                if json {
+                    return emit_json(&rec);
+                }
+                println!("added gpg key {} ({})", rec.id, rec.key_id);
+                Ok(())
+            }
+            UserGpgAction::Rm {
+                username,
+                id_or_key_id,
+            } => {
+                let rec = store.remove_user_gpg_key(&username, &id_or_key_id)?;
+                if json {
+                    return emit_json(&rec);
+                }
+                println!("removed gpg key {} ({})", rec.id, rec.key_id);
+                Ok(())
+            }
+        },
+    }
+}
+
+#[derive(Serialize)]
+struct CreatedTokenOutput {
+    token: String,
+    record: crate::store::TokenRecord,
+}
+
+fn handle_token(cmd: TokenCmd, store: &StateStore, auth: &AuthService, json: bool) -> Result<()> {
+    match cmd.action {
+        TokenAction::Ls { user } => {
+            let tokens: Vec<_> = store
+                .list_tokens()?
+                .into_iter()
+                .filter(|t| {
+                    user.as_deref()
+                        .is_none_or(|u| t.username.eq_ignore_ascii_case(u))
+                })
+                .collect();
+            if json {
+                return emit_json(&tokens);
+            }
+            for t in tokens {
+                println!(
+                    "{}  {:<14}  {:<16}  {:<14}  scopes={:?}",
+                    t.id, t.prefix, t.username, t.name, t.scopes
+                );
+            }
+            Ok(())
+        }
+        TokenAction::Create {
+            user,
+            name,
+            scopes,
+            expires_days,
+        } => {
+            let parsed_scopes: Result<Vec<TokenScope>> =
+                scopes.split(',').map(TokenScope::parse).collect();
+            let expires_at: Option<DateTime<Utc>> =
+                expires_days.map(|d| Utc::now() + Duration::days(d));
+            let (raw, record) = auth.create_token(&user, &name, parsed_scopes?, expires_at)?;
+            if json {
+                return emit_json(&CreatedTokenOutput { token: raw, record });
+            }
+            println!("token: {raw}");
+            println!("id:    {}", record.id);
+            Ok(())
+        }
+        TokenAction::Revoke { id_or_prefix } => {
+            let rec = store.revoke_token(&id_or_prefix)?;
+            if json {
+                return emit_json(&rec);
+            }
+            println!("revoked token {} ({})", rec.id, rec.name);
+            Ok(())
+        }
+    }
+}
+
+fn handle_deploy_key(
+    cmd: DeployKeyCmd,
+    store: &StateStore,
+    auth: &AuthService,
+    json: bool,
+) -> Result<()> {
+    match cmd.action {
+        DeployKeyAction::Ls { repo } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let keys: Vec<_> = store
+                .list_ssh_keys()?
+                .into_iter()
+                .filter(
+                    |k| matches!(k.kind, SshKeyKind::Deploy { repo_uuid, .. } if repo_uuid == rec.uuid),
+                )
+                .collect();
+            if json {
+                return emit_json(&keys);
+            }
+            for k in keys {
+                if let SshKeyKind::Deploy { writable, .. } = k.kind {
+                    println!(
+                        "{}  rw={:<5}  {:<16}  {}",
+                        k.id, writable, k.title, k.fingerprint
+                    );
+                }
+            }
+            Ok(())
+        }
+        DeployKeyAction::Add {
+            repo,
+            title,
+            writable,
+            key,
+        } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let material = read_key_material(&key)?;
+            let dk = auth.add_deploy_key(rec.uuid, &title, &material, writable)?;
+            if json {
+                return emit_json(&dk);
+            }
+            println!("added deploy key {} ({})", dk.id, dk.fingerprint);
+            Ok(())
+        }
+        DeployKeyAction::Rm { id_or_fingerprint } => {
+            let rec = store.delete_ssh_key(&id_or_fingerprint)?;
+            if json {
+                return emit_json(&rec);
+            }
+            println!("removed deploy key {} ({})", rec.id, rec.fingerprint);
+            Ok(())
+        }
+    }
+}
+
+fn handle_org(cmd: OrgCmd, store: &StateStore, json: bool) -> Result<()> {
+    match cmd.action {
+        OrgAction::Ls => {
+            let orgs = store.list_orgs()?;
+            if json {
+                return emit_json(&orgs);
+            }
+            for o in orgs {
+                println!(
+                    "{:<20} members={:<3} teams={:<3} {}",
+                    o.name,
+                    o.members.len(),
+                    o.teams.len(),
+                    o.description
+                );
+            }
+            Ok(())
+        }
+        OrgAction::Create {
+            name,
+            display_name,
+            description,
+            visibility,
+            owner,
+        } => {
+            let vis = match visibility.to_ascii_lowercase().as_str() {
+                "public" => OrgVisibility::Public,
+                "limited" => OrgVisibility::Limited,
+                "private" => OrgVisibility::Private,
+                other => {
+                    return Err(VecoError::InvalidInput(format!(
+                        "invalid visibility: {other}"
+                    )));
+                }
+            };
+            let org = store.create_org(
+                &name,
+                display_name.as_deref(),
+                description.as_deref(),
+                vis,
+                owner.as_deref(),
+            )?;
+            if json {
+                return emit_json(&org);
+            }
+            println!("created organization {}", org.name);
+            Ok(())
+        }
+        OrgAction::Info { name } => {
+            let org = store
+                .get_org(&name)?
+                .ok_or_else(|| VecoError::NotFound(format!("organization not found: {name}")))?;
+            if json {
+                return emit_json(&org);
+            }
+            println!("org:     {}", org.name);
+            println!("display: {}", org.display_name);
+            println!("members: {}", org.members.len());
+            println!("teams:   {}", org.teams.len());
+            Ok(())
+        }
+        OrgAction::Rm { name } => {
+            let org = store.delete_org(&name)?;
+            if json {
+                return emit_json(&org);
+            }
+            println!("deleted organization {}", org.name);
+            Ok(())
+        }
+        OrgAction::Member { action } => match action {
+            OrgMemberAction::Add {
+                org,
+                username,
+                role,
+            } => {
+                let role = match role.to_ascii_lowercase().as_str() {
+                    "owner" => OrgRole::Owner,
+                    "member" => OrgRole::Member,
+                    other => return Err(VecoError::InvalidInput(format!("invalid role: {other}"))),
+                };
+                let updated = store.add_org_member(&org, &username, role)?;
+                if json {
+                    return emit_json(&updated);
+                }
+                println!("added {username} to {}", updated.name);
+                Ok(())
+            }
+            OrgMemberAction::Rm { org, username } => {
+                let updated = store.remove_org_member(&org, &username)?;
+                if json {
+                    return emit_json(&updated);
+                }
+                println!("removed {username} from {}", updated.name);
+                Ok(())
+            }
+        },
+        OrgAction::Team { action } => match action {
+            OrgTeamAction::Create {
+                org,
+                team,
+                description,
+                permission,
+            } => {
+                let perm = match permission.to_ascii_lowercase().as_str() {
+                    "read" => TeamPermission::Read,
+                    "write" => TeamPermission::Write,
+                    "admin" => TeamPermission::Admin,
+                    other => {
+                        return Err(VecoError::InvalidInput(format!(
+                            "invalid permission: {other}"
+                        )));
+                    }
+                };
+                let created = store.create_org_team(&org, &team, description.as_deref(), perm)?;
+                if json {
+                    return emit_json(&created);
+                }
+                println!("created team {org}/{}", created.name);
+                Ok(())
+            }
+            OrgTeamAction::Rm { org, team } => {
+                let removed = store.delete_org_team(&org, &team)?;
+                if json {
+                    return emit_json(&removed);
+                }
+                println!("deleted team {org}/{}", removed.name);
+                Ok(())
+            }
+            OrgTeamAction::Add {
+                org,
+                team,
+                username,
+            } => {
+                let updated = store.add_team_member(&org, &team, &username)?;
+                if json {
+                    return emit_json(&updated);
+                }
+                println!("added {username} to team {org}/{}", updated.name);
+                Ok(())
+            }
+            OrgTeamAction::Remove {
+                org,
+                team,
+                username,
+            } => {
+                let updated = store.remove_team_member(&org, &team, &username)?;
+                if json {
+                    return emit_json(&updated);
+                }
+                println!("removed {username} from team {org}/{}", updated.name);
+                Ok(())
+            }
+        },
+    }
+}
+
+fn handle_repo(
+    cmd: RepoCmd,
+    store: &StateStore,
+    repos: &RepoManager,
+    actor: &str,
+    json: bool,
+) -> Result<()> {
+    match cmd.action {
+        RepoAction::Ls { namespace } => {
+            let list = match namespace {
+                Some(ns) => store.list_repos_under(&NamespacePath::parse(&ns)?)?,
+                None => store.list_repos()?,
+            };
+            if json {
+                return emit_json(&list);
+            }
+            for r in list {
+                println!(
+                    "{:<36} private={:<5} archived={:<5} {}",
+                    r.path, r.private, r.archived, r.description
+                );
+            }
+            Ok(())
+        }
+        RepoAction::Create {
+            path,
+            private,
+            public,
+            description,
+            default_branch,
+        } => {
+            let rp = RepoPath::parse(&path)?;
+            let priv_opt = if private {
+                Some(true)
+            } else if public {
+                Some(false)
+            } else {
+                None
+            };
+            let rec = repos.create_repo(
+                &rp,
+                priv_opt,
+                description.as_deref(),
+                default_branch.as_deref(),
+            )?;
+            if json {
+                return emit_json(&rec);
+            }
+            println!("created repo {} ({})", rec.path, rec.uuid);
+            Ok(())
+        }
+        RepoAction::Info { path } => {
+            let rp = RepoPath::parse(&path)?;
+            let rec = store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            if json {
+                return emit_json(&rec);
+            }
+            println!("path:     {}", rec.path);
+            println!("uuid:     {}", rec.uuid);
+            println!("private:  {}", rec.private);
+            println!("archived: {}", rec.archived);
+            println!("branch:   {}", rec.default_branch);
+            println!("stars:    {}", rec.stars.len());
+            Ok(())
+        }
+        RepoAction::Mv { src, dst } => {
+            let rec = repos.move_repo(&RepoPath::parse(&src)?, &RepoPath::parse(&dst)?)?;
+            if json {
+                return emit_json(&rec);
+            }
+            println!("moved repo to {}", rec.path);
+            Ok(())
+        }
+        RepoAction::Trash { path } => {
+            let entry = repos.trash_repo(&RepoPath::parse(&path)?, actor)?;
+            if json {
+                return emit_json(&entry);
+            }
+            println!("trashed {} -> {}", entry.original_path, entry.id);
+            Ok(())
+        }
+        RepoAction::TrashLs => {
+            let entries = store.list_trash()?;
+            if json {
+                return emit_json(&entries);
+            }
+            for e in entries {
+                println!("{}  {:<32}  by={}", e.id, e.original_path, e.deleted_by);
+            }
+            Ok(())
+        }
+        RepoAction::Restore { id, to } => {
+            let target = to.as_deref().map(RepoPath::parse).transpose()?;
+            let rec = repos.restore_repo(&id, target.as_ref())?;
+            if json {
+                return emit_json(&rec);
+            }
+            println!("restored repo {}", rec.path);
+            Ok(())
+        }
+        RepoAction::Purge { id, confirm } => {
+            if !confirm {
+                return Err(VecoError::InvalidInput(
+                    "permanent purge requires --confirm".to_string(),
+                ));
+            }
+            let entry = repos.purge_trash(&id)?;
+            if json {
+                return emit_json(&entry);
+            }
+            println!("purged trash entry {}", entry.id);
+            Ok(())
+        }
+        RepoAction::Archive { path, unarchive } => {
+            let rec = repos.set_archived(&RepoPath::parse(&path)?, !unarchive)?;
+            if json {
+                return emit_json(&rec);
+            }
+            println!("repo {} archived={}", rec.path, rec.archived);
+            Ok(())
+        }
+        RepoAction::Star { path, unstar } => {
+            let rec = repos.set_star(&RepoPath::parse(&path)?, actor, !unstar)?;
+            if json {
+                return emit_json(&rec);
+            }
+            println!("repo {} stars={}", rec.path, rec.stars.len());
+            Ok(())
+        }
+        RepoAction::Watch { path, unwatch } => {
+            let rec = repos.set_watch(&RepoPath::parse(&path)?, actor, !unwatch)?;
+            if json {
+                return emit_json(&rec);
+            }
+            println!("repo {} watchers={}", rec.path, rec.watchers.len());
+            Ok(())
+        }
+        RepoAction::Fork { src, dst, private } => {
+            let priv_opt = if private { Some(true) } else { None };
+            let rec =
+                repos.fork_repo(&RepoPath::parse(&src)?, &RepoPath::parse(&dst)?, priv_opt)?;
+            if json {
+                return emit_json(&rec);
+            }
+            println!("forked {} -> {}", src, rec.path);
+            Ok(())
+        }
+    }
+}
+
+fn handle_folder(cmd: FolderCmd, repos: &RepoManager, json: bool) -> Result<()> {
+    match cmd.action {
+        FolderAction::Ls { path } => {
+            let ns = path.as_deref().map(NamespacePath::parse).transpose()?;
+            let entries = repos.folder_ls(ns.as_ref())?;
+            if json {
+                return emit_json(&entries);
+            }
+            for e in entries {
+                println!("{:<8} {}", e.kind, e.path);
+            }
+            Ok(())
+        }
+        FolderAction::Mkdir { path } => {
+            let ns = NamespacePath::parse(&path)?;
+            let dir = repos.folder_mkdir(&ns)?;
+            if json {
+                return emit_json(&serde_json::json!({
+                    "path": ns.canonical(),
+                    "disk_path": dir,
+                }));
+            }
+            println!("created folder {}", ns.canonical());
+            Ok(())
+        }
+        FolderAction::Mv { src, dst } => {
+            let from = NamespacePath::parse(&src)?;
+            let to = NamespacePath::parse(&dst)?;
+            let moved_repos = repos.folder_mv(&from, &to)?;
+            if json {
+                return emit_json(&serde_json::json!({
+                    "from": from.canonical(),
+                    "to": to.canonical(),
+                    "moved_repos": moved_repos,
+                }));
+            }
+            println!(
+                "moved folder {} -> {} ({moved_repos} repos updated)",
+                from.canonical(),
+                to.canonical()
+            );
+            Ok(())
+        }
+        FolderAction::Rm { path } => {
+            let ns = NamespacePath::parse(&path)?;
+            repos.folder_rm(&ns)?;
+            if json {
+                return emit_json(&serde_json::json!({ "removed": ns.canonical() }));
+            }
+            println!("removed folder {}", ns.canonical());
+            Ok(())
+        }
+    }
+}

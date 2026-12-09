@@ -1,4 +1,13 @@
-//! veco.
+//! Unified Git, Radicle & Forge Engine (`veco`).
+
+pub mod auth;
+pub mod cli;
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod git;
+pub mod path;
+pub mod store;
 
 /// Returns this crate's display name.
 pub fn name() -> &'static str {

@@ -1,0 +1,806 @@
+//! Bare Git repository lifecycle, nested folder management, and trash-can operations.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::config::VecoConfig;
+use crate::error::{Result, VecoError};
+use crate::events::{EventBus, VecoEvent};
+use crate::path::{NamespacePath, RepoPath};
+use crate::store::{RadicleRepoConfig, RepoRecord, StateStore, TrashEntry};
+
+/// Entry returned by `folder ls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderEntry {
+    /// Entry name (without `.git` suffix for repos).
+    pub name: String,
+    /// Full canonical path.
+    pub path: String,
+    /// Kind: `"folder"` or `"repo"`.
+    pub kind: String,
+}
+
+/// Manages bare repositories and nested folder trees on disk in sync with `StateStore`.
+#[derive(Debug, Clone)]
+pub struct RepoManager {
+    config: VecoConfig,
+    store: StateStore,
+    bus: EventBus,
+}
+
+impl RepoManager {
+    /// Creates a new repository manager.
+    pub fn new(config: VecoConfig, store: StateStore, bus: EventBus) -> Self {
+        Self { config, store, bus }
+    }
+
+    /// Returns the underlying repository root directory.
+    pub fn repos_dir(&self) -> &Path {
+        &self.config.repos_dir
+    }
+
+    /// Returns the underlying state store.
+    pub fn store(&self) -> &StateStore {
+        &self.store
+    }
+
+    /// Returns the event bus.
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    /// Initializes a new empty bare Git repository with hidden internal refs (no auto README).
+    pub fn create_repo(
+        &self,
+        repo_path: &RepoPath,
+        private: Option<bool>,
+        description: Option<&str>,
+        default_branch: Option<&str>,
+    ) -> Result<RepoRecord> {
+        if repo_path.is_wiki() {
+            return Err(VecoError::InvalidPath(
+                "cannot create a standalone wiki repository".to_string(),
+            ));
+        }
+
+        let owner = repo_path.owner().to_lower();
+        if !self.store.root_namespace_exists(&owner)? {
+            return Err(VecoError::NotFound(format!(
+                "owner namespace does not exist: {owner}"
+            )));
+        }
+
+        let disk_path = repo_path.bare_disk_path(&self.config.repos_dir);
+        if disk_path.exists() {
+            return Err(VecoError::Conflict(format!(
+                "repository directory already exists on disk: {}",
+                repo_path.canonical()
+            )));
+        }
+        if self.store.get_repo_by_path(repo_path)?.is_some() {
+            return Err(VecoError::Conflict(format!(
+                "repository already exists: {}",
+                repo_path.canonical()
+            )));
+        }
+
+        let branch = default_branch
+            .filter(|b| !b.is_empty())
+            .unwrap_or(&self.config.default_branch)
+            .to_string();
+
+        init_bare_git_dir(&disk_path, &branch)?;
+
+        let now = Utc::now();
+        let record = RepoRecord {
+            uuid: Uuid::new_v4(),
+            path: repo_path.canonical(),
+            rid: None,
+            private: private.unwrap_or(self.config.private_by_default),
+            archived: false,
+            description: description.unwrap_or("").to_string(),
+            default_branch: branch,
+            topics: Vec::new(),
+            stars: Vec::new(),
+            watchers: Vec::new(),
+            forked_from: None,
+            has_wiki: false,
+            webhooks: Vec::new(),
+            mirrors: Vec::new(),
+            radicle: RadicleRepoConfig::default(),
+            ci_statuses: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        if let Err(err) = self.store.insert_repo(record.clone()) {
+            let _ = fs::remove_dir_all(&disk_path);
+            return Err(err);
+        }
+
+        self.bus.publish(VecoEvent::RepoCreated {
+            repo_uuid: record.uuid,
+            repo_path: record.path.clone(),
+        });
+        Ok(record)
+    }
+
+    /// Ensures the sibling `.wiki.git` bare repository exists for an active repository.
+    pub fn ensure_wiki_repo(&self, repo_path: &RepoPath) -> Result<PathBuf> {
+        let parent = repo_path.parent_repo();
+        let rec = self
+            .store
+            .get_repo_by_path(&parent)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
+        let wiki_disk = parent.wiki_repo().bare_disk_path(&self.config.repos_dir);
+        if !wiki_disk.exists() {
+            init_bare_git_dir(&wiki_disk, &rec.default_branch)?;
+        }
+        if !rec.has_wiki {
+            self.store.update_repo(rec.uuid, |r| {
+                r.has_wiki = true;
+                Ok(())
+            })?;
+        }
+        Ok(wiki_disk)
+    }
+
+    /// Moves or renames a repository across folders or owners (revoking deploy keys on transfer).
+    pub fn move_repo(&self, src: &RepoPath, dst: &RepoPath) -> Result<RepoRecord> {
+        if src.is_wiki() || dst.is_wiki() {
+            return Err(VecoError::InvalidPath(
+                "move the parent repository rather than the wiki".to_string(),
+            ));
+        }
+
+        let rec = self
+            .store
+            .get_repo_by_path(src)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {src}")))?;
+        let dst_owner = dst.owner().to_lower();
+        if !self.store.root_namespace_exists(&dst_owner)? {
+            return Err(VecoError::NotFound(format!(
+                "destination owner namespace does not exist: {dst_owner}"
+            )));
+        }
+        if self.store.get_repo_by_path(dst)?.is_some() {
+            return Err(VecoError::Conflict(format!(
+                "destination repository already exists: {dst}"
+            )));
+        }
+
+        let src_disk = src.bare_disk_path(&self.config.repos_dir);
+        let dst_disk = dst.bare_disk_path(&self.config.repos_dir);
+        if dst_disk.exists() {
+            return Err(VecoError::Conflict(format!(
+                "destination directory already exists on disk: {dst}"
+            )));
+        }
+        if let Some(parent) = dst_disk.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        move_dir(&src_disk, &dst_disk)?;
+
+        // Move sibling wiki repository if present.
+        let src_wiki = src.wiki_repo().bare_disk_path(&self.config.repos_dir);
+        if src_wiki.exists() {
+            let dst_wiki = dst.wiki_repo().bare_disk_path(&self.config.repos_dir);
+            move_dir(&src_wiki, &dst_wiki)?;
+        }
+
+        // Revoke deploy keys if ownership changed.
+        if src.owner().to_lower() != dst_owner {
+            self.store.revoke_repo_deploy_keys(rec.uuid)?;
+        }
+
+        let old_path = rec.path.clone();
+        let updated = self.store.update_repo(rec.uuid, |r| {
+            r.path = dst.canonical();
+            Ok(())
+        })?;
+
+        self.bus.publish(VecoEvent::RepoMoved {
+            repo_uuid: updated.uuid,
+            old_path,
+            new_path: updated.path.clone(),
+        });
+        Ok(updated)
+    }
+
+    /// Forks an existing bare repository to a new target path.
+    pub fn fork_repo(
+        &self,
+        src: &RepoPath,
+        dst: &RepoPath,
+        private: Option<bool>,
+    ) -> Result<RepoRecord> {
+        let src_rec = self
+            .store
+            .get_repo_by_path(src)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {src}")))?;
+        let dst_owner = dst.owner().to_lower();
+        if !self.store.root_namespace_exists(&dst_owner)? {
+            return Err(VecoError::NotFound(format!(
+                "destination owner namespace does not exist: {dst_owner}"
+            )));
+        }
+        if self.store.get_repo_by_path(dst)?.is_some() {
+            return Err(VecoError::Conflict(format!(
+                "destination repository already exists: {dst}"
+            )));
+        }
+
+        let src_disk = src.bare_disk_path(&self.config.repos_dir);
+        let dst_disk = dst.bare_disk_path(&self.config.repos_dir);
+        if let Some(parent) = dst_disk.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let out = Command::new("git")
+            .arg("clone")
+            .arg("--bare")
+            .arg("--no-hardlinks")
+            .arg(&src_disk)
+            .arg(&dst_disk)
+            .output()?;
+        if !out.status.success() {
+            return Err(VecoError::Git(format!(
+                "git clone --bare failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        configure_bare_repo(&dst_disk)?;
+
+        let now = Utc::now();
+        let record = RepoRecord {
+            uuid: Uuid::new_v4(),
+            path: dst.canonical(),
+            rid: None,
+            private: private.unwrap_or(src_rec.private),
+            archived: false,
+            description: src_rec.description,
+            default_branch: src_rec.default_branch,
+            topics: src_rec.topics,
+            stars: Vec::new(),
+            watchers: Vec::new(),
+            forked_from: Some(src_rec.uuid),
+            has_wiki: false,
+            webhooks: Vec::new(),
+            mirrors: Vec::new(),
+            radicle: RadicleRepoConfig::default(),
+            ci_statuses: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        let saved = self.store.insert_repo(record)?;
+        self.bus.publish(VecoEvent::RepoCreated {
+            repo_uuid: saved.uuid,
+            repo_path: saved.path.clone(),
+        });
+        Ok(saved)
+    }
+
+    /// Soft-deletes a repository into `state_dir/trash/`, revoking its deploy keys.
+    pub fn trash_repo(&self, repo_path: &RepoPath, deleted_by: &str) -> Result<TrashEntry> {
+        let parent = repo_path.parent_repo();
+        let rec = self
+            .store
+            .get_repo_by_path(&parent)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
+
+        let now = Utc::now();
+        let ts = now.format("%Y%m%dT%H%M%SZ");
+        let slug = parent.canonical().replace('/', "_");
+        let trash_id = format!("{ts}_{}_{slug}", rec.uuid);
+        let git_dir_name = format!("{trash_id}.git");
+
+        let src_disk = parent.bare_disk_path(&self.config.repos_dir);
+        let dst_disk = self.store.trash_dir().join(&git_dir_name);
+        if src_disk.exists() {
+            move_dir(&src_disk, &dst_disk)?;
+        }
+
+        let src_wiki = parent.wiki_repo().bare_disk_path(&self.config.repos_dir);
+        let wiki_dir_name = if src_wiki.exists() {
+            let name = format!("{trash_id}.wiki.git");
+            move_dir(&src_wiki, &self.store.trash_dir().join(&name))?;
+            Some(name)
+        } else {
+            None
+        };
+
+        self.store.revoke_repo_deploy_keys(rec.uuid)?;
+
+        let entry = TrashEntry {
+            id: trash_id,
+            original_path: rec.path.clone(),
+            repo: rec.clone(),
+            deleted_at: now,
+            deleted_by: deleted_by.to_string(),
+            git_dir_name,
+            wiki_dir_name,
+        };
+        self.store.insert_trash(&entry)?;
+        self.store.delete_repo_meta(rec.uuid)?;
+
+        self.bus.publish(VecoEvent::RepoTrashed {
+            repo_uuid: rec.uuid,
+            repo_path: rec.path,
+        });
+        Ok(entry)
+    }
+
+    /// Restores a soft-deleted repository back to its original (or alternate) path.
+    pub fn restore_repo(
+        &self,
+        trash_id: &str,
+        target_path: Option<&RepoPath>,
+    ) -> Result<RepoRecord> {
+        let entry = self
+            .store
+            .find_trash(trash_id)?
+            .ok_or_else(|| VecoError::NotFound(format!("trash entry not found: {trash_id}")))?;
+
+        let dest = match target_path {
+            Some(p) => p.parent_repo(),
+            None => RepoPath::parse(&entry.original_path)?,
+        };
+
+        if self.store.get_repo_by_path(&dest)?.is_some() {
+            return Err(VecoError::Conflict(format!(
+                "cannot restore: repository already exists at {dest}"
+            )));
+        }
+
+        let dst_disk = dest.bare_disk_path(&self.config.repos_dir);
+        if dst_disk.exists() {
+            return Err(VecoError::Conflict(format!(
+                "cannot restore: directory already exists on disk for {dest}"
+            )));
+        }
+        if let Some(parent) = dst_disk.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let src_disk = self.store.trash_dir().join(&entry.git_dir_name);
+        if src_disk.exists() {
+            move_dir(&src_disk, &dst_disk)?;
+        }
+
+        if let Some(wiki_name) = &entry.wiki_dir_name {
+            let src_wiki = self.store.trash_dir().join(wiki_name);
+            if src_wiki.exists() {
+                let dst_wiki = dest.wiki_repo().bare_disk_path(&self.config.repos_dir);
+                move_dir(&src_wiki, &dst_wiki)?;
+            }
+        }
+
+        let mut restored = entry.repo;
+        restored.path = dest.canonical();
+        restored.updated_at = Utc::now();
+        let saved = self.store.insert_repo(restored)?;
+        self.store.delete_trash_meta(&entry.id)?;
+
+        self.bus.publish(VecoEvent::RepoRestored {
+            repo_uuid: saved.uuid,
+            repo_path: saved.path.clone(),
+        });
+        Ok(saved)
+    }
+
+    /// Permanently deletes a trashed repository and its metadata.
+    pub fn purge_trash(&self, trash_id: &str) -> Result<TrashEntry> {
+        let entry = self
+            .store
+            .find_trash(trash_id)?
+            .ok_or_else(|| VecoError::NotFound(format!("trash entry not found: {trash_id}")))?;
+
+        let git_path = self.store.trash_dir().join(&entry.git_dir_name);
+        if git_path.exists() {
+            fs::remove_dir_all(&git_path)?;
+        }
+        if let Some(wiki_name) = &entry.wiki_dir_name {
+            let wiki_path = self.store.trash_dir().join(wiki_name);
+            if wiki_path.exists() {
+                fs::remove_dir_all(&wiki_path)?;
+            }
+        }
+        self.store.delete_trash_meta(&entry.id)?;
+        Ok(entry)
+    }
+
+    /// Archives or unarchives a repository.
+    pub fn set_archived(&self, repo_path: &RepoPath, archived: bool) -> Result<RepoRecord> {
+        let rec = self
+            .store
+            .get_repo_by_path(repo_path)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo_path}")))?;
+        self.store.update_repo(rec.uuid, |r| {
+            r.archived = archived;
+            Ok(())
+        })
+    }
+
+    /// Toggles or sets a user star on a repository.
+    pub fn set_star(
+        &self,
+        repo_path: &RepoPath,
+        username: &str,
+        starred: bool,
+    ) -> Result<RepoRecord> {
+        let user_lower = username.to_ascii_lowercase();
+        let rec = self
+            .store
+            .get_repo_by_path(repo_path)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo_path}")))?;
+        self.store.update_repo(rec.uuid, |r| {
+            r.stars.retain(|u| u != &user_lower);
+            if starred {
+                r.stars.push(user_lower);
+                r.stars.sort();
+            }
+            Ok(())
+        })
+    }
+
+    /// Toggles or sets a user watch subscription on a repository.
+    pub fn set_watch(
+        &self,
+        repo_path: &RepoPath,
+        username: &str,
+        watching: bool,
+    ) -> Result<RepoRecord> {
+        let user_lower = username.to_ascii_lowercase();
+        let rec = self
+            .store
+            .get_repo_by_path(repo_path)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo_path}")))?;
+        self.store.update_repo(rec.uuid, |r| {
+            r.watchers.retain(|u| u != &user_lower);
+            if watching {
+                r.watchers.push(user_lower);
+                r.watchers.sort();
+            }
+            Ok(())
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Nested Folders
+    // -------------------------------------------------------------------------
+
+    /// Creates a nested folder under an existing owner namespace.
+    pub fn folder_mkdir(&self, ns: &NamespacePath) -> Result<PathBuf> {
+        let owner = ns.owner().to_lower();
+        if !self.store.root_namespace_exists(&owner)? {
+            return Err(VecoError::NotFound(format!(
+                "owner namespace does not exist: {owner}"
+            )));
+        }
+        let dir = ns.disk_path(&self.config.repos_dir);
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Lists immediate child folders and repositories within a namespace (or root owners if `None`).
+    pub fn folder_ls(&self, ns: Option<&NamespacePath>) -> Result<Vec<FolderEntry>> {
+        let (dir, prefix) = match ns {
+            Some(p) => (p.disk_path(&self.config.repos_dir), Some(p.canonical())),
+            None => (self.config.repos_dir.clone(), None),
+        };
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        let mut entries = Vec::new();
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            if !item.file_type()?.is_dir() {
+                continue;
+            }
+            let raw_name = item.file_name().to_string_lossy().to_string();
+            if raw_name.starts_with('.') || raw_name.ends_with(".wiki.git") {
+                continue;
+            }
+            if let Some(repo_name) = raw_name.strip_suffix(".git") {
+                let full = match &prefix {
+                    Some(p) => format!("{p}/{repo_name}"),
+                    None => repo_name.to_string(),
+                };
+                entries.push(FolderEntry {
+                    name: repo_name.to_string(),
+                    path: full,
+                    kind: "repo".to_string(),
+                });
+            } else {
+                let full = match &prefix {
+                    Some(p) => format!("{p}/{raw_name}"),
+                    None => raw_name.clone(),
+                };
+                entries.push(FolderEntry {
+                    name: raw_name,
+                    path: full,
+                    kind: "folder".to_string(),
+                });
+            }
+        }
+        entries.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
+        Ok(entries)
+    }
+
+    /// Moves a nested folder subtree and updates all repository metadata paths underneath it.
+    pub fn folder_mv(&self, src: &NamespacePath, dst: &NamespacePath) -> Result<usize> {
+        if src.segments().len() < 2 || dst.segments().len() < 2 {
+            return Err(VecoError::InvalidPath(
+                "cannot move a root owner namespace directly; specify a subfolder".to_string(),
+            ));
+        }
+        if !self.store.root_namespace_exists(&dst.owner().to_lower())? {
+            return Err(VecoError::NotFound(format!(
+                "destination owner namespace does not exist: {}",
+                dst.owner()
+            )));
+        }
+
+        let src_disk = src.disk_path(&self.config.repos_dir);
+        let dst_disk = dst.disk_path(&self.config.repos_dir);
+        if !src_disk.exists() {
+            return Err(VecoError::NotFound(format!(
+                "source folder does not exist: {src}"
+            )));
+        }
+        if dst_disk.exists() {
+            return Err(VecoError::Conflict(format!(
+                "destination folder already exists: {dst}"
+            )));
+        }
+        if let Some(parent) = dst_disk.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let affected = self.store.list_repos_under(src)?;
+        let owner_changed = src.owner().to_lower() != dst.owner().to_lower();
+
+        move_dir(&src_disk, &dst_disk)?;
+
+        for repo in &affected {
+            let old_rp = RepoPath::parse(&repo.path)?;
+            let new_rp = old_rp.rebase_namespace(src, dst)?;
+            if owner_changed {
+                self.store.revoke_repo_deploy_keys(repo.uuid)?;
+            }
+            self.store.update_repo(repo.uuid, |r| {
+                r.path = new_rp.canonical();
+                Ok(())
+            })?;
+            self.bus.publish(VecoEvent::RepoMoved {
+                repo_uuid: repo.uuid,
+                old_path: repo.path.clone(),
+                new_path: new_rp.canonical(),
+            });
+        }
+        Ok(affected.len())
+    }
+
+    /// Removes an empty nested folder.
+    pub fn folder_rm(&self, ns: &NamespacePath) -> Result<()> {
+        if ns.segments().len() < 2 {
+            return Err(VecoError::InvalidPath(
+                "cannot remove a root owner namespace via folder rm".to_string(),
+            ));
+        }
+        let dir = ns.disk_path(&self.config.repos_dir);
+        if !dir.exists() {
+            return Err(VecoError::NotFound(format!("folder not found: {ns}")));
+        }
+        if fs::read_dir(&dir)?.next().is_some() {
+            return Err(VecoError::Conflict(format!("folder is not empty: {ns}")));
+        }
+        fs::remove_dir(&dir)?;
+        Ok(())
+    }
+}
+
+/// Initializes a plain bare Git directory with `transfer.hideRefs` protecting internal namespaces.
+pub fn init_bare_git_dir(disk_path: &Path, default_branch: &str) -> Result<()> {
+    if let Some(parent) = disk_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let out = Command::new("git")
+        .arg("init")
+        .arg("--bare")
+        .arg("--initial-branch")
+        .arg(default_branch)
+        .arg(disk_path)
+        .output()?;
+    if !out.status.success() {
+        return Err(VecoError::Git(format!(
+            "git init --bare failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    configure_bare_repo(disk_path)
+}
+
+/// Applies required security and transport Git config keys to a bare repository.
+pub fn configure_bare_repo(disk_path: &Path) -> Result<()> {
+    let config_pairs = [
+        ("transfer.hideRefs", "refs/veco"),
+        ("transfer.hideRefs", "refs/forge"),
+        ("transfer.hideRefs", "refs/cobs"),
+    ];
+    for (key, val) in config_pairs {
+        let status = Command::new("git")
+            .arg("--git-dir")
+            .arg(disk_path)
+            .arg("config")
+            .arg("--add")
+            .arg(key)
+            .arg(val)
+            .status()?;
+        if !status.success() {
+            return Err(VecoError::Git(format!(
+                "failed to set git config {key}={val}"
+            )));
+        }
+    }
+    for (key, val) in [
+        ("uploadpack.allowFilter", "true"),
+        ("uploadpack.allowAnySHA1InWant", "true"),
+        ("http.receivepack", "true"),
+    ] {
+        let status = Command::new("git")
+            .arg("--git-dir")
+            .arg(disk_path)
+            .arg("config")
+            .arg(key)
+            .arg(val)
+            .status()?;
+        if !status.success() {
+            return Err(VecoError::Git(format!(
+                "failed to set git config {key}={val}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Moves a directory, falling back to recursive copy + remove across filesystems.
+fn move_dir(src: &Path, dst: &Path) -> Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_dir_recursive(src, dst)?;
+            fs::remove_dir_all(src)?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ty.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&from)?;
+                std::os::unix::fs::symlink(target, &to)?;
+            }
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthService;
+    use ssh_key::PublicKey;
+    use tempfile::tempdir;
+
+    #[test]
+    fn empty_bare_init_trash_restore_purge_and_deploy_key_revocation() {
+        let tmp = tempdir().unwrap();
+        let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+        let store = StateStore::open(&cfg.state_dir).unwrap();
+        store
+            .create_user("bresilla", None, None, true, false)
+            .unwrap();
+        let mgr = RepoManager::new(cfg.clone(), store.clone(), EventBus::default());
+
+        let rp = RepoPath::parse("bresilla/tools/veco").unwrap();
+        let rec = mgr
+            .create_repo(&rp, Some(true), Some("engine"), None)
+            .unwrap();
+        let disk = rp.bare_disk_path(&cfg.repos_dir);
+        assert!(disk.join("HEAD").exists());
+
+        // Verify empty repo has no commits and hides internal refs.
+        let head_out = Command::new("git")
+            .arg("--git-dir")
+            .arg(&disk)
+            .arg("rev-list")
+            .arg("--all")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&head_out.stdout).trim().is_empty());
+
+        let cfg_text = fs::read_to_string(disk.join("config")).unwrap();
+        assert!(cfg_text.contains("hideRefs = refs/veco"));
+        assert!(cfg_text.contains("hideRefs = refs/forge"));
+        assert!(cfg_text.contains("hideRefs = refs/cobs"));
+
+        // Attach a deploy key and verify trashing revokes it.
+        let kp = ssh_key::private::Ed25519Keypair::from_seed(&[9u8; 32]);
+        let pub_key = PublicKey::from(kp.public).to_openssh().unwrap();
+        let auth = AuthService::new(store.clone());
+        let dk = auth
+            .add_deploy_key(rec.uuid, "ci", &pub_key, false)
+            .unwrap();
+        assert!(
+            store
+                .find_ssh_key_by_fingerprint(&dk.fingerprint)
+                .unwrap()
+                .is_some()
+        );
+
+        let trashed = mgr.trash_repo(&rp, "bresilla").unwrap();
+        assert!(!disk.exists());
+        assert!(store.get_repo_by_path(&rp).unwrap().is_none());
+        assert!(
+            store
+                .find_ssh_key_by_fingerprint(&dk.fingerprint)
+                .unwrap()
+                .is_none()
+        );
+
+        // Restore brings it back intact.
+        let restored = mgr.restore_repo(&trashed.id, None).unwrap();
+        assert_eq!(restored.uuid, rec.uuid);
+        assert!(disk.exists());
+
+        // Trash again and permanently purge.
+        let trashed2 = mgr.trash_repo(&rp, "bresilla").unwrap();
+        mgr.purge_trash(&trashed2.id).unwrap();
+        assert!(store.list_trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nested_folder_move_updates_repo_records() {
+        let tmp = tempdir().unwrap();
+        let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+        let store = StateStore::open(&cfg.state_dir).unwrap();
+        store
+            .create_user("bresilla", None, None, true, false)
+            .unwrap();
+        let mgr = RepoManager::new(cfg.clone(), store.clone(), EventBus::default());
+
+        let rp = RepoPath::parse("bresilla/old/sub/demo").unwrap();
+        mgr.create_repo(&rp, None, None, None).unwrap();
+
+        let from = NamespacePath::parse("bresilla/old").unwrap();
+        let to = NamespacePath::parse("bresilla/new").unwrap();
+        let moved_count = mgr.folder_mv(&from, &to).unwrap();
+        assert_eq!(moved_count, 1);
+
+        let moved_rp = RepoPath::parse("bresilla/new/sub/demo").unwrap();
+        assert!(store.get_repo_by_path(&moved_rp).unwrap().is_some());
+        assert!(moved_rp.bare_disk_path(&cfg.repos_dir).exists());
+    }
+}
