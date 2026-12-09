@@ -186,13 +186,12 @@ pub fn check_pre_receive(
                     upd.ref_name
                 )));
             }
-            let repo = crate::git::read::open_gix(bare_dir)?;
             for cid in String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
             {
-                let sig = crate::git::verify::verify_commit_signature(&repo, cid, store)?;
+                let sig = crate::git::verify::verify_commit_signature_in_dir(bare_dir, cid, store)?;
                 if !sig.verified {
                     return Err(VecoError::Forbidden(format!(
                         "push rejected on '{}': commit {cid} failed signature verification ({})",

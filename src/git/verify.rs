@@ -110,6 +110,33 @@ pub fn verify_commit_signature(
     verify_commit_inner(repo, oid_hex, Some(store))
 }
 
+/// Verifies a commit's cryptographic SSH signature inside a repository directory,
+/// falling back to `git cat-file commit` when objects live in a `pre-receive` quarantine.
+pub fn verify_commit_signature_in_dir(
+    bare_dir: &Path,
+    oid_hex: &str,
+    store: &StateStore,
+) -> Result<CommitSignature> {
+    if std::env::var_os("GIT_OBJECT_DIRECTORY").is_none()
+        && let Ok(repo) = open_gix(bare_dir)
+        && let Ok(sig) = verify_commit_inner(&repo, oid_hex, Some(store))
+    {
+        return Ok(sig);
+    }
+    let out = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(bare_dir)
+        .args(["cat-file", "commit", oid_hex])
+        .output()?;
+    if !out.status.success() {
+        return Err(VecoError::Git(format!(
+            "git cat-file commit '{oid_hex}' failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    verify_raw_commit_bytes(&out.stdout, Some(store))
+}
+
 /// Resolves `rev` in a bare repository and verifies its commit signature against `StateStore`.
 pub fn verify_commit_at_rev(
     bare_dir: &Path,
@@ -137,8 +164,15 @@ fn verify_commit_inner(
             "object '{oid_hex}' is not a commit"
         )));
     }
+    verify_raw_commit_bytes(&obj.data, store)
+}
 
-    let Some((pem, payload)) = extract_commit_signature_and_payload(&obj.data) else {
+/// Verifies raw Git commit object bytes against optional registered user keys in `StateStore`.
+pub fn verify_raw_commit_bytes(
+    raw_commit: &[u8],
+    store: Option<&StateStore>,
+) -> Result<CommitSignature> {
+    let Some((pem, payload)) = extract_commit_signature_and_payload(raw_commit) else {
         return Ok(CommitSignature {
             verified: false,
             format: "unsigned".to_string(),
