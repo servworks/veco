@@ -29,6 +29,12 @@ pub enum VecoEvent {
         actor: String,
         /// Individual reference transitions.
         updates: Vec<RefUpdate>,
+        /// Whether `-o ci.skip` was supplied on push.
+        #[serde(default)]
+        ci_skip: bool,
+        /// Raw Git push options received with the push.
+        #[serde(default)]
+        push_options: Vec<String>,
     },
     /// A new repository was created.
     RepoCreated {

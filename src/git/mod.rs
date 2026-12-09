@@ -672,6 +672,7 @@ pub fn configure_bare_repo(disk_path: &Path) -> Result<()> {
         ("uploadpack.allowFilter", "true"),
         ("uploadpack.allowAnySHA1InWant", "true"),
         ("http.receivepack", "true"),
+        ("receive.advertisePushOptions", "true"),
     ] {
         let status = Command::new("git")
             .arg("--git-dir")

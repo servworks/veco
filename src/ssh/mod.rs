@@ -212,6 +212,7 @@ impl Handler for SshSessionHandler {
                     &self.principal,
                     &self.config,
                     &self.store,
+                    &self.bus,
                     self.git_protocol.as_deref(),
                 ) {
                     Ok((bare_dir, envs)) => match spawn_git_piped(&git_cmd, &bare_dir, &envs) {
@@ -435,7 +436,7 @@ pub async fn serve_openssh_stdio(
     let git_proto = std::env::var("GIT_PROTOCOL").ok();
     if let Some(git_cmd) = GitSshCommand::try_parse(original_cmd)? {
         let (bare_dir, envs) =
-            prepare_git_command(&git_cmd, &principal, cfg, store, git_proto.as_deref())?;
+            prepare_git_command(&git_cmd, &principal, cfg, store, bus, git_proto.as_deref())?;
         return run_git_stdio(&git_cmd, &bare_dir, &envs).await;
     }
 

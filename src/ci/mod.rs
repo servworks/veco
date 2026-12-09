@@ -197,8 +197,10 @@ impl CiEngine {
                     repo_path,
                     actor,
                     updates,
+                    ci_skip,
                     ..
                 } = ev
+                    && !ci_skip
                     && let Ok(rp) = RepoPath::parse(&repo_path)
                 {
                     for upd in updates {

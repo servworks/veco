@@ -368,6 +368,7 @@ impl WebhookEngine {
                         repo_path,
                         actor,
                         updates,
+                        ..
                     } => (
                         *repo_uuid,
                         "push",

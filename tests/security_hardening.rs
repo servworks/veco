@@ -403,6 +403,8 @@ async fn unix_socket_permissions_external_login_and_internal_event_bus() {
             new_oid: "1".repeat(40),
             ref_name: "refs/heads/main".into(),
         }],
+        ci_skip: false,
+        push_options: Vec::new(),
     };
     let body = serde_json::to_vec(&ev).unwrap();
     let mut stream2 = tokio::net::UnixStream::connect(&sock).await.unwrap();

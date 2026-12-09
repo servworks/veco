@@ -120,7 +120,48 @@ pub async fn handle_smart_git(
 
     let bare_dir = rp.bare_disk_path(&state.config.repos_dir);
     if !bare_dir.exists() {
-        return (StatusCode::NOT_FOUND, "repository not found").into_response();
+        if service == "git-receive-pack" && state.config.server.push_to_create && !rp.is_wiki() {
+            let create_dec = match acl.evaluate(&AuthzRequest {
+                principal: principal.clone(),
+                action: "repo:create".to_string(),
+                path: rp.clone(),
+                ref_name: None,
+                repo: None,
+            }) {
+                Ok(d) => d,
+                Err(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+                }
+            };
+            let _ = AuditLog::new(&state.config.state_dir).record(
+                &principal.label(),
+                "repo:create",
+                None,
+                &create_dec,
+            );
+            if !create_dec.allowed {
+                if matches!(principal, Principal::Anonymous) {
+                    return unauthorized_challenge();
+                }
+                return (
+                    StatusCode::FORBIDDEN,
+                    format!("push-to-create denied: {:?}", create_dec.reason),
+                )
+                    .into_response();
+            }
+            match state.repos.create_repo(&rp, None, None, None) {
+                Ok(_) => {}
+                Err(VecoError::Conflict(_)) if bare_dir.exists() => {}
+                Err(VecoError::NotFound(msg)) => {
+                    return (StatusCode::NOT_FOUND, msg).into_response();
+                }
+                Err(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+                }
+            }
+        } else {
+            return (StatusCode::NOT_FOUND, "repository not found").into_response();
+        }
     }
 
     let git_protocol = headers

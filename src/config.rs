@@ -54,6 +54,8 @@ pub struct ServerConfig {
     pub max_upload_bytes: u64,
     /// Timeout in seconds for Smart HTTP git subprocesses.
     pub git_http_timeout_secs: u64,
+    /// Automatically create empty bare repositories on `git push` when ACL `repo:create` permits.
+    pub push_to_create: bool,
 }
 
 /// Authentication configuration supporting standalone and optional external OIDC/Kanidm login.
@@ -149,6 +151,7 @@ impl Default for ServerConfig {
             ssh_host_key: PathBuf::from("/var/lib/veco/ssh_host_ed25519_key"),
             max_upload_bytes: 2 * 1024 * 1024 * 1024,
             git_http_timeout_secs: 600,
+            push_to_create: true,
         }
     }
 }

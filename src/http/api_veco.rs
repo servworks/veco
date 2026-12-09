@@ -2176,6 +2176,8 @@ fn publish_api_push(state: &AppState, rp: &RepoPath, actor: &str, full_ref: &str
                 new_oid: new_oid.to_string(),
                 ref_name: full_ref.to_string(),
             }],
+            ci_skip: false,
+            push_options: Vec::new(),
         });
     }
 }

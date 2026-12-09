@@ -14,6 +14,24 @@ use crate::store::{StateStore, TokenScope};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
+/// Reads Git push options exported by `git-receive-pack` (`GIT_PUSH_OPTION_COUNT` / `GIT_PUSH_OPTION_<i>`).
+pub fn read_push_options_from_env() -> Vec<String> {
+    let count = std::env::var("GIT_PUSH_OPTION_COUNT")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(count.min(64));
+    for idx in 0..count.min(64) {
+        if let Ok(val) = std::env::var(format!("GIT_PUSH_OPTION_{idx}")) {
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                out.push(trimmed);
+            }
+        }
+    }
+    out
+}
+
 /// Parses `<old_oid> <new_oid> <ref_name>` lines from Git hook stdin.
 pub fn parse_hook_lines(input: &str) -> Result<Vec<RefUpdate>> {
     let mut updates = Vec::new();
@@ -183,6 +201,46 @@ pub fn check_pre_receive(
             }
         }
     }
+
+    for opt in read_push_options_from_env() {
+        if let Some(val) = opt.strip_prefix("repo.private=") {
+            if !matches!(val, "true" | "false") {
+                return Err(VecoError::InvalidInput(format!(
+                    "invalid push option repo.private={val} (expected true or false)"
+                )));
+            }
+            let dec = engine.evaluate(&AuthzRequest {
+                principal: principal.clone(),
+                action: "repo:admin".to_string(),
+                path: repo_path.clone(),
+                ref_name: None,
+                repo: repo_rec.clone(),
+            })?;
+            let _ = audit.record(&principal.label(), "repo:admin", None, &dec);
+            if !dec.allowed {
+                return Err(VecoError::Forbidden(format!(
+                    "push option '{opt}' denied: {:?}",
+                    dec.reason
+                )));
+            }
+        } else if opt == "patch.create" {
+            let dec = engine.evaluate(&AuthzRequest {
+                principal: principal.clone(),
+                action: "patch:write".to_string(),
+                path: repo_path.clone(),
+                ref_name: None,
+                repo: repo_rec.clone(),
+            })?;
+            let _ = audit.record(&principal.label(), "patch:write", None, &dec);
+            if !dec.allowed {
+                return Err(VecoError::Forbidden(format!(
+                    "push option 'patch.create' denied: {:?}",
+                    dec.reason
+                )));
+            }
+        }
+    }
+
     Ok(())
 }
 

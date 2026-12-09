@@ -9,6 +9,8 @@ use crate::acl::{AclEngine, AuditLog, AuthzRequest, Policy};
 use crate::auth::Principal;
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
+use crate::events::EventBus;
+use crate::git::RepoManager;
 use crate::hooks::{hook_env_vars, install_repo_hooks};
 use crate::path::RepoPath;
 use crate::ssh::commands::split_shell_words;
@@ -88,6 +90,7 @@ pub fn prepare_git_command(
     principal: &Principal,
     cfg: &VecoConfig,
     store: &StateStore,
+    bus: &EventBus,
     git_protocol: Option<&str>,
 ) -> Result<(PathBuf, Vec<(String, String)>)> {
     let rp = cmd.repo_path();
@@ -115,10 +118,37 @@ pub fn prepare_git_command(
 
     let bare_dir = rp.bare_disk_path(&cfg.repos_dir);
     if !bare_dir.exists() {
-        return Err(VecoError::NotFound(format!(
-            "repository not found: {}",
-            rp.canonical()
-        )));
+        if matches!(cmd, GitSshCommand::ReceivePack(_))
+            && cfg.server.push_to_create
+            && !rp.is_wiki()
+        {
+            let create_dec = acl.evaluate(&AuthzRequest {
+                principal: principal.clone(),
+                action: "repo:create".to_string(),
+                path: rp.clone(),
+                ref_name: None,
+                repo: None,
+            })?;
+            let _ = audit.record(&principal.label(), "repo:create", None, &create_dec);
+            if !create_dec.allowed {
+                return Err(VecoError::Forbidden(format!(
+                    "push-to-create denied on '{}' ({:?})",
+                    rp.canonical(),
+                    create_dec.reason
+                )));
+            }
+            let mgr = RepoManager::new(cfg.clone(), store.clone(), bus.clone());
+            match mgr.create_repo(rp, None, None, None) {
+                Ok(_) => {}
+                Err(VecoError::Conflict(_)) if bare_dir.exists() => {}
+                Err(e) => return Err(e),
+            }
+        } else {
+            return Err(VecoError::NotFound(format!(
+                "repository not found: {}",
+                rp.canonical()
+            )));
+        }
     }
 
     let mut envs = hook_env_vars(cfg, rp, principal);
