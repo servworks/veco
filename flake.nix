@@ -41,9 +41,15 @@
           version = "0.1.0";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = [ pkgs.pkg-config ];
+          nativeBuildInputs = [ pkgs.pkg-config pkgs.installShellFiles ];
           nativeCheckInputs = [ pkgs.git pkgs.openssh ];
           doCheck = false;
+          postInstall = ''
+            installShellCompletion --cmd veco \
+              --bash <($out/bin/veco completions bash) \
+              --zsh <($out/bin/veco completions zsh) \
+              --fish <($out/bin/veco completions fish)
+          '';
           meta = with pkgs.lib; {
             description = "Unified standalone Git, Radicle & Forge engine";
             license = licenses.mit;

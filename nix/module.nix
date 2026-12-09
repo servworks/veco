@@ -22,6 +22,9 @@ let
         ssh_host_key = "${cfg.stateDir}/ssh_host_ed25519_key";
         max_upload_bytes = cfg.maxUploadBytes;
         git_http_timeout_secs = cfg.gitHttpTimeoutSecs;
+        push_to_create = cfg.pushToCreate;
+        rate_limit_rpm = cfg.rateLimitRpm;
+        auth_max_failures_per_min = cfg.authMaxFailuresPerMin;
       };
 
       auth = {
@@ -47,9 +50,16 @@ let
         ssh_auth_sock = cfg.mirror.sshAuthSock;
       };
 
-      ci = lib.optionalAttrs (cfg.ci.murosUrl != null) {
-        muros_url = cfg.ci.murosUrl;
-      };
+      ci =
+        lib.optionalAttrs (cfg.ci.castUrl != null) {
+          cast_url = cfg.ci.castUrl;
+        }
+        // lib.optionalAttrs (cfg.ci.murosUrl != null) {
+          muros_url = cfg.ci.murosUrl;
+        }
+        // lib.optionalAttrs (cfg.ci.bankUrl != null) {
+          bank_url = cfg.ci.bankUrl;
+        };
 
       maint = {
         gc_interval_hours = cfg.maint.gcIntervalHours;
@@ -152,6 +162,24 @@ in
       description = "Timeout in seconds for Smart HTTP Git subprocesses.";
     };
 
+    pushToCreate = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Automatically create empty bare repositories on git push when ACL repo:create allows.";
+    };
+
+    rateLimitRpm = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 600;
+      description = "Per-IP HTTP request rate limit per minute (0 disables rate limiting).";
+    };
+
+    authMaxFailuresPerMin = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 20;
+      description = "Maximum failed HTTP/SSH auth attempts per minute per IP (0 disables backoff).";
+    };
+
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
@@ -237,11 +265,45 @@ in
     };
 
     ci = {
+      castUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional cast (Nix + non-Nix) build server base URL.";
+      };
+
       murosUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional muros CI base URL.";
+        description = "Legacy alias for ci.castUrl (muros).";
       };
+
+      bankUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional bank binary cache / artifact store base URL for release links.";
+      };
+    };
+
+    grammars = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          grammarSo = lib.mkOption {
+            type = lib.types.path;
+            description = "Path to compiled Tree-sitter shared library (libtree-sitter-<id>.so).";
+          };
+          highlightsScm = lib.mkOption {
+            type = lib.types.path;
+            description = "Path to Tree-sitter highlights.scm query file.";
+          };
+          localsScm = lib.mkOption {
+            type = lib.types.nullOr lib.types.path;
+            default = null;
+            description = "Optional path to Tree-sitter locals.scm query file.";
+          };
+        };
+      });
+      default = { };
+      description = "Dynamic Tree-sitter grammars symlinked into stateDir/grammars/<id>/ (e.g. fol).";
     };
 
     maint = {
@@ -277,9 +339,16 @@ in
 
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0750 ${cfg.user} ${cfg.group} -"
+      "d ${cfg.stateDir}/grammars 0750 ${cfg.user} ${cfg.group} -"
       "d ${cfg.reposDir} 0750 ${cfg.user} ${cfg.group} -"
     ] ++ lib.optional cfg.radicle.enable
-      "d ${cfg.radicle.home} 0750 ${cfg.user} ${cfg.group} -";
+      "d ${cfg.radicle.home} 0750 ${cfg.user} ${cfg.group} -"
+      ++ lib.concatLists (lib.mapAttrsToList (id: g: [
+        "d ${cfg.stateDir}/grammars/${id} 0750 ${cfg.user} ${cfg.group} -"
+        "L+ ${cfg.stateDir}/grammars/${id}/libtree-sitter-${id}.so - - - - ${g.grammarSo}"
+        "L+ ${cfg.stateDir}/grammars/${id}/highlights.scm - - - - ${g.highlightsScm}"
+      ] ++ lib.optional (g.localsScm != null)
+        "L+ ${cfg.stateDir}/grammars/${id}/locals.scm - - - - ${g.localsScm}") cfg.grammars);
 
     systemd.services.veco = {
       description = "veco unified Git, Radicle & Forge engine";

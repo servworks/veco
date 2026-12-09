@@ -19,6 +19,14 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({ "get": { "summary": "OpenAPI 3.1 schema document" } }),
         ),
         (
+            "/api/v1/veco/languages",
+            json!({ "get": { "summary": "List registered languages and loaded Tree-sitter grammars" } }),
+        ),
+        (
+            "/{repo_path}/raw/{rev}/{path}",
+            json!({ "get": { "summary": "Raw file download with ETag/304 support" } }),
+        ),
+        (
             "/api/v1/veco/events",
             json!({
                 "get": {
@@ -195,15 +203,15 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({
                 "get": {
                     "summary": "Repository GET operations",
-                    "description": "info, summary, deploy-keys, branches, tags, commits, commit, verify, tree, blob, blame, diff, compare, archive, releases, wiki, issues, patches, patches/diff, rad, mirrors, webhooks, webhooks/deliveries, ci"
+                    "description": "info, summary, deploy-keys, branches, tags, commits, commit, verify, tree, blob (?highlight=tokens|html), raw, blame, diff, compare, archive, releases, releases/links, wiki, issues, patches, patches/diff, patches/mergeable, rad, mirrors, webhooks, webhooks/deliveries, ci, badge/ci.svg, badge/release.svg, badge/issues.svg, feed/commits.atom, feed/releases.atom, feed/issues.atom"
                 },
                 "post": {
                     "summary": "Repository POST operations",
-                    "description": "file, branch, tag, release, wiki, deploy-keys, settings, mv, fork, star, watch, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/review, patches/merge, patches/state, rad/publish, rad/unpublish, rad/sync, rad/delegates, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status"
+                    "description": "file, branch, tag, release, releases/links, wiki, deploy-keys, settings, mv, fork, sync-fork, star, watch, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, rad/publish, rad/unpublish, rad/sync, rad/delegates, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status"
                 },
                 "delete": {
                     "summary": "Repository DELETE operations",
-                    "description": "file, branch, tag, release, wiki, deploy-keys, webhooks, mirrors"
+                    "description": "file, branch, tag, release, releases/links, wiki, deploy-keys, webhooks, mirrors"
                 }
             }),
         ),
