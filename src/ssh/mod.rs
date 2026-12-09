@@ -126,7 +126,8 @@ impl Handler for SshSessionHandler {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> std::result::Result<Auth, Self::Error> {
-        if user != self.config.server.ssh_user {
+        let allowed_user = user == self.config.server.ssh_user || user == "veco" || user == "git";
+        if !allowed_user {
             return Ok(Auth::reject());
         }
         let fp = key.public_key.fingerprint(HashAlg::Sha256).to_string();

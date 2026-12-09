@@ -398,6 +398,29 @@ async fn russh_ssh_server_quick_commands_clone_push_and_archive() {
     );
     assert!(String::from_utf8_lossy(&whoami.stdout).contains("user:bresilla"));
 
+    // `git@` alias is also accepted alongside `veco@`.
+    let git_alias = Command::new("ssh")
+        .args([
+            "-i",
+            client_key.to_str().unwrap(),
+            "-p",
+            &ssh_addr.port().to_string(),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "git@127.0.0.1",
+            "whoami",
+        ])
+        .output()
+        .unwrap();
+    assert!(git_alias.status.success());
+    assert!(String::from_utf8_lossy(&git_alias.stdout).contains("user:bresilla"));
+
     // Wrong SSH username (e.g. root@) is rejected even with a valid key.
     let bad_user = Command::new("ssh")
         .args([
