@@ -719,7 +719,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Tag(cmd) => git::handle_tag(cmd, &cfg, &actor, cli.json),
         Command::Archive(args) => git::handle_archive(args, &cfg, cli.json),
         Command::Search(args) => git::handle_search(args, &cfg, &store, cli.json),
-        Command::Release(cmd) => git::handle_release(cmd, &cfg, &actor, cli.json),
+        Command::Release(cmd) => git::handle_release(cmd, &cfg, &store, &actor, cli.json),
         Command::Wiki(cmd) => git::handle_wiki(cmd, &cfg, &repos, &actor, cli.json),
         Command::Issue(cmd) => radicle::handle_issue(cmd, &cfg, &store, &bus, &actor, cli.json),
         Command::Patch(cmd) => radicle::handle_patch(cmd, &cfg, &store, &bus, &actor, cli.json),

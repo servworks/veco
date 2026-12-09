@@ -168,6 +168,7 @@ pub fn import_legacy(
                 last_sync_at: None,
             },
             ci_statuses: Vec::new(),
+            release_links: Vec::new(),
             created_at: now,
             updated_at: now,
         };

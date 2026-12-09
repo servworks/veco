@@ -1380,6 +1380,10 @@ struct RepoOpQuery {
     skip: Option<usize>,
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 fn split_repo_op(rest: &str) -> Result<(RepoPath, &str)> {
@@ -1517,7 +1521,25 @@ async fn repo_ops_get(
             );
             Ok(resp)
         }
-        "releases" => Ok(Json(list_releases(&bare)?).into_response()),
+        "releases" => {
+            let mut releases = list_releases(&bare)?;
+            if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                crate::git::write::hydrate_release_links(&mut releases, &rec.release_links);
+            }
+            Ok(Json(releases).into_response())
+        }
+        "releases/links" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let links: Vec<_> = rec
+                .release_links
+                .into_iter()
+                .filter(|l| q.tag.as_deref().is_none_or(|t| l.tag == t))
+                .collect();
+            Ok(Json(links).into_response())
+        }
         "wiki" => {
             let wiki_dir = rp
                 .parent_repo()
@@ -1687,6 +1709,47 @@ async fn repo_ops_post(
                 &author,
             )?;
             Ok(Json(serde_json::to_value(rel)?))
+        }
+        "releases/links" => {
+            authorize(&state, &principal, "release:write", &rp, None)?;
+            let tag = str_field(&body, "tag")?;
+            let name = str_field(&body, "name")?;
+            let url = str_field(&body, "url")?;
+            crate::git::write::validate_release_link_url(&url)?;
+            if !list_releases(&bare)?.iter().any(|r| r.tag == tag) {
+                return Err(VecoError::NotFound(format!("release not found: {tag}")).into());
+            }
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let link = crate::store::ReleaseAssetLink {
+                tag: tag.clone(),
+                name: name.trim().to_string(),
+                url: url.trim().to_string(),
+                sha256: body
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty()),
+                size: body.get("size").and_then(Value::as_u64),
+                content_type: body
+                    .get("content_type")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                platform: body
+                    .get("platform")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                created_at: chrono::Utc::now(),
+            };
+            state.store.update_repo(rec.uuid, |r| {
+                r.release_links
+                    .retain(|l| !(l.tag == link.tag && l.name == link.name));
+                r.release_links.push(link.clone());
+                Ok(())
+            })?;
+            Ok(Json(serde_json::to_value(link)?))
         }
         "wiki" => {
             authorize(&state, &principal, "wiki:write", &rp, None)?;
@@ -2226,7 +2289,41 @@ async fn repo_ops_delete(
                 .ok_or_else(|| VecoError::InvalidInput("missing ?rev=<tag>".into()))?;
             authorize(&state, &principal, "release:write", &rp, None)?;
             delete_release(&bare, tag)?;
+            if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                let _ = state.store.update_repo(rec.uuid, |r| {
+                    r.release_links.retain(|l| l.tag != tag);
+                    Ok(())
+                });
+            }
             Ok(Json(json!({ "deleted": tag })))
+        }
+        "releases/links" => {
+            let tag = q
+                .tag
+                .as_deref()
+                .ok_or_else(|| VecoError::InvalidInput("missing ?tag=<tag>".into()))?;
+            let name = q
+                .name
+                .as_deref()
+                .ok_or_else(|| VecoError::InvalidInput("missing ?name=<asset>".into()))?;
+            authorize(&state, &principal, "release:write", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let mut removed = None;
+            state.store.update_repo(rec.uuid, |r| {
+                let pos = r
+                    .release_links
+                    .iter()
+                    .position(|l| l.tag == tag && l.name == name)
+                    .ok_or_else(|| {
+                        VecoError::NotFound(format!("release link not found: {tag}/{name}"))
+                    })?;
+                removed = Some(r.release_links.remove(pos));
+                Ok(())
+            })?;
+            Ok(Json(serde_json::to_value(removed)?))
         }
         "wiki" => {
             let slug = q

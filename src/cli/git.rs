@@ -257,6 +257,58 @@ pub enum ReleaseAction {
         /// Release tag name.
         tag: String,
     },
+    /// Manage external binary/artifact links attached to a release (e.g. hosted in `bank`).
+    Link {
+        /// Release link action.
+        #[command(subcommand)]
+        action: ReleaseLinkAction,
+    },
+}
+
+/// Release artifact link actions.
+#[derive(Debug, Subcommand)]
+pub enum ReleaseLinkAction {
+    /// List external artifact links for a release tag (or all tags if omitted).
+    Ls {
+        /// Repository path.
+        repo: String,
+        /// Optional release tag filter.
+        tag: Option<String>,
+    },
+    /// Attach or update an external artifact link on a release tag.
+    Add {
+        /// Repository path.
+        repo: String,
+        /// Release tag name.
+        tag: String,
+        /// Asset filename or label.
+        #[arg(long)]
+        name: String,
+        /// External download URL (e.g. in `bank`).
+        #[arg(long)]
+        url: String,
+        /// Optional hex SHA-256 digest.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Optional size in bytes.
+        #[arg(long)]
+        size: Option<u64>,
+        /// Optional MIME content type.
+        #[arg(long)]
+        content_type: Option<String>,
+        /// Optional target platform (e.g. `x86_64-linux`).
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Remove an external artifact link from a release tag.
+    Rm {
+        /// Repository path.
+        repo: String,
+        /// Release tag name.
+        tag: String,
+        /// Asset name to remove.
+        name: String,
+    },
 }
 
 /// Wiki management command.
@@ -689,17 +741,33 @@ pub fn handle_search(
 }
 
 /// Handles `veco release`.
-pub fn handle_release(cmd: ReleaseCmd, cfg: &VecoConfig, actor: &str, json: bool) -> Result<()> {
+pub fn handle_release(
+    cmd: ReleaseCmd,
+    cfg: &VecoConfig,
+    store: &StateStore,
+    actor: &str,
+    json: bool,
+) -> Result<()> {
     match cmd.action {
         ReleaseAction::Ls { repo } => {
+            let rp = RepoPath::parse(&repo)?;
             let disk = bare_path(cfg, &repo)?;
-            let releases = list_releases(&disk)?;
+            let mut releases = list_releases(&disk)?;
+            if let Some(rec) = store.get_repo_by_path(&rp)? {
+                crate::git::write::hydrate_release_links(&mut releases, &rec.release_links);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&releases)?);
                 return Ok(());
             }
             for r in releases {
-                println!("{:<16} {}  {}", r.tag, &r.target_commit_oid[..7], r.title);
+                println!(
+                    "{:<16} {}  {}  (links={})",
+                    r.tag,
+                    &r.target_commit_oid[..7],
+                    r.title,
+                    r.links.len()
+                );
             }
             Ok(())
         }
@@ -739,8 +807,15 @@ pub fn handle_release(cmd: ReleaseCmd, cfg: &VecoConfig, actor: &str, json: bool
             Ok(())
         }
         ReleaseAction::Rm { repo, tag } => {
+            let rp = RepoPath::parse(&repo)?;
             let disk = bare_path(cfg, &repo)?;
             delete_release(&disk, &tag)?;
+            if let Some(rec) = store.get_repo_by_path(&rp)? {
+                let _ = store.update_repo(rec.uuid, |r| {
+                    r.release_links.retain(|l| l.tag != tag);
+                    Ok(())
+                });
+            }
             if json {
                 println!(
                     "{}",
@@ -751,6 +826,99 @@ pub fn handle_release(cmd: ReleaseCmd, cfg: &VecoConfig, actor: &str, json: bool
             }
             Ok(())
         }
+        ReleaseAction::Link { action } => match action {
+            ReleaseLinkAction::Ls { repo, tag } => {
+                let rp = RepoPath::parse(&repo)?;
+                let rec = store
+                    .get_repo_by_path(&rp)?
+                    .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+                let links: Vec<_> = rec
+                    .release_links
+                    .into_iter()
+                    .filter(|l| tag.as_deref().is_none_or(|t| l.tag == t))
+                    .collect();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&links)?);
+                    return Ok(());
+                }
+                for l in links {
+                    println!(
+                        "{:<14} {:<28} {}  {}",
+                        l.tag,
+                        l.name,
+                        l.platform.as_deref().unwrap_or("-"),
+                        l.url
+                    );
+                }
+                Ok(())
+            }
+            ReleaseLinkAction::Add {
+                repo,
+                tag,
+                name,
+                url,
+                sha256,
+                size,
+                content_type,
+                platform,
+            } => {
+                let rp = RepoPath::parse(&repo)?;
+                let disk = bare_path(cfg, &repo)?;
+                crate::git::write::validate_release_link_url(&url)?;
+                if !list_releases(&disk)?.iter().any(|r| r.tag == tag) {
+                    return Err(VecoError::NotFound(format!("release not found: {tag}")));
+                }
+                let rec = store
+                    .get_repo_by_path(&rp)?
+                    .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+                let link = crate::store::ReleaseAssetLink {
+                    tag: tag.clone(),
+                    name: name.trim().to_string(),
+                    url: url.trim().to_string(),
+                    sha256: sha256.map(|s| s.trim().to_ascii_lowercase()),
+                    size,
+                    content_type,
+                    platform,
+                    created_at: chrono::Utc::now(),
+                };
+                store.update_repo(rec.uuid, |r| {
+                    r.release_links
+                        .retain(|l| !(l.tag == link.tag && l.name == link.name));
+                    r.release_links.push(link.clone());
+                    Ok(())
+                })?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&link)?);
+                } else {
+                    println!("linked {} -> {} on {}", link.name, link.url, link.tag);
+                }
+                Ok(())
+            }
+            ReleaseLinkAction::Rm { repo, tag, name } => {
+                let rp = RepoPath::parse(&repo)?;
+                let rec = store
+                    .get_repo_by_path(&rp)?
+                    .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+                let mut removed = None;
+                store.update_repo(rec.uuid, |r| {
+                    let pos = r
+                        .release_links
+                        .iter()
+                        .position(|l| l.tag == tag && l.name == name)
+                        .ok_or_else(|| {
+                            VecoError::NotFound(format!("release link not found: {tag}/{name}"))
+                        })?;
+                    removed = Some(r.release_links.remove(pos));
+                    Ok(())
+                })?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&removed)?);
+                } else {
+                    println!("removed release link {tag}/{name}");
+                }
+                Ok(())
+            }
+        },
     }
 }
 

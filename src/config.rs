@@ -106,14 +106,32 @@ pub struct MirrorConfig {
     pub allow_private_push: bool,
 }
 
-/// External CI (`muros`) integration settings.
+/// External CI (`cast` / `muros`) and binary cache (`bank`) integration settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CiConfig {
-    /// Base URL for the `muros` CI trigger and status API.
+    /// Base URL for the `cast` build server trigger and status API.
+    pub cast_url: Option<String>,
+    /// Optional bearer token sent to `cast`.
+    pub cast_token: Option<String>,
+    /// Legacy alias for `cast_url` (`muros`).
     pub muros_url: Option<String>,
-    /// Optional bearer token sent to `muros`.
+    /// Legacy alias for `cast_token` (`muros`).
     pub muros_token: Option<String>,
+    /// Optional `bank` binary cache / artifact store base URL for release artifact links.
+    pub bank_url: Option<String>,
+}
+
+impl CiConfig {
+    /// Returns the configured build server base URL (`cast_url` preferred, falling back to `muros_url`).
+    pub fn effective_url(&self) -> Option<&str> {
+        self.cast_url.as_deref().or(self.muros_url.as_deref())
+    }
+
+    /// Returns the configured build server bearer token (`cast_token` preferred, falling back to `muros_token`).
+    pub fn effective_token(&self) -> Option<&str> {
+        self.cast_token.as_deref().or(self.muros_token.as_deref())
+    }
 }
 
 /// Maintenance scheduler configuration.

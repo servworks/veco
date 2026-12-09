@@ -66,7 +66,8 @@ pub struct RepoSummary {
 pub fn build_repo_summary(bare_dir: &Path, repo_record: RepoRecord) -> Result<RepoSummary> {
     let branches = list_branches(bare_dir).unwrap_or_default();
     let tags = list_tags(bare_dir).unwrap_or_default();
-    let releases = list_releases(bare_dir).unwrap_or_default();
+    let mut releases = list_releases(bare_dir).unwrap_or_default();
+    crate::git::write::hydrate_release_links(&mut releases, &repo_record.release_links);
     let open_issues = CobStore::list_issues(bare_dir, Some(IssueState::Open))
         .map(|v| v.len())
         .unwrap_or(0);

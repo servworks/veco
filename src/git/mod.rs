@@ -132,6 +132,7 @@ impl RepoManager {
             mirrors: Vec::new(),
             radicle: RadicleRepoConfig::default(),
             ci_statuses: Vec::new(),
+            release_links: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -293,6 +294,7 @@ impl RepoManager {
             mirrors: Vec::new(),
             radicle: RadicleRepoConfig::default(),
             ci_statuses: Vec::new(),
+            release_links: Vec::new(),
             created_at: now,
             updated_at: now,
         };

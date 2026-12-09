@@ -401,6 +401,31 @@ pub struct CiStatusRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// External binary/artifact link attached to a release tag (e.g. hosted in `bank`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAssetLink {
+    /// Release Git tag name (e.g. `v1.0.0`).
+    pub tag: String,
+    /// Human-readable asset filename or label (e.g. `veco-linux-x86_64.tar.gz`).
+    pub name: String,
+    /// External download URL (e.g. `https://bank.example.com/...`).
+    pub url: String,
+    /// Optional lowercase hex SHA-256 digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Optional artifact size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Optional MIME content type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Optional target platform/architecture label (e.g. `x86_64-linux`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// Timestamp when this link was attached.
+    pub created_at: DateTime<Utc>,
+}
+
 /// Persistent repository metadata record stored in `state_dir/repos/<uuid>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRecord {
@@ -449,6 +474,9 @@ pub struct RepoRecord {
     /// Recorded CI check statuses.
     #[serde(default)]
     pub ci_statuses: Vec<CiStatusRecord>,
+    /// External release artifact links (e.g. static binaries hosted in `bank`).
+    #[serde(default)]
+    pub release_links: Vec<ReleaseAssetLink>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Last update timestamp.

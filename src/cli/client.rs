@@ -6,7 +6,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 
 use crate::cli::acl::{AclAction, PolicyFileAction};
-use crate::cli::git::{BranchAction, ReleaseAction, TagAction, WikiAction};
+use crate::cli::git::{BranchAction, ReleaseAction, ReleaseLinkAction, TagAction, WikiAction};
 use crate::cli::ops::{CiAction, MaintAction, MirrorAction, WebhookAction};
 use crate::cli::radicle::{IssueAction, PatchAction, RadAction};
 use crate::cli::{
@@ -358,6 +358,47 @@ impl RemoteClient {
                     .await?,
                 )),
                 ReleaseAction::Edit { .. } => Ok(None),
+                ReleaseAction::Link { action } => match action {
+                    ReleaseLinkAction::Ls { repo, tag } => {
+                        let mut qs = format!("/api/v1/veco/repo/{repo}/-/releases/links");
+                        if let Some(t) = tag {
+                            qs.push_str(&format!("?tag={}", url_encode(t)));
+                        }
+                        Ok(Some(self.get_json(&qs).await?))
+                    }
+                    ReleaseLinkAction::Add {
+                        repo,
+                        tag,
+                        name,
+                        url,
+                        sha256,
+                        size,
+                        content_type,
+                        platform,
+                    } => Ok(Some(
+                        self.post_json(
+                            &format!("/api/v1/veco/repo/{repo}/-/releases/links"),
+                            &json!({
+                                "tag": tag,
+                                "name": name,
+                                "url": url,
+                                "sha256": sha256,
+                                "size": size,
+                                "content_type": content_type,
+                                "platform": platform,
+                            }),
+                        )
+                        .await?,
+                    )),
+                    ReleaseLinkAction::Rm { repo, tag, name } => Ok(Some(
+                        self.delete_json(&format!(
+                            "/api/v1/veco/repo/{repo}/-/releases/links?tag={}&name={}",
+                            url_encode(tag),
+                            url_encode(name)
+                        ))
+                        .await?,
+                    )),
+                },
             },
             Command::Wiki(cmd) => match &cmd.action {
                 WikiAction::Ls { repo } => Ok(Some(

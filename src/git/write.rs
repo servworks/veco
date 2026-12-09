@@ -77,6 +77,9 @@ pub struct ReleaseInfo {
     pub author: String,
     /// Release timestamp.
     pub created_at: DateTime<Utc>,
+    /// External binary/artifact links attached to this release (e.g. hosted in `bank`).
+    #[serde(default)]
+    pub links: Vec<crate::store::ReleaseAssetLink>,
 }
 
 /// Wiki page summary.
@@ -389,9 +392,32 @@ pub fn list_releases(bare_dir: &Path) -> Result<Vec<ReleaseInfo>> {
             target_commit_oid: t.target_commit_oid,
             author: t.tagger,
             created_at: t.timestamp,
+            links: Vec::new(),
         });
     }
     Ok(releases)
+}
+
+/// Attaches matching `ReleaseAssetLink` metadata entries onto each `ReleaseInfo`.
+pub fn hydrate_release_links(
+    releases: &mut [ReleaseInfo],
+    links: &[crate::store::ReleaseAssetLink],
+) {
+    for rel in releases {
+        rel.links = links.iter().filter(|l| l.tag == rel.tag).cloned().collect();
+    }
+}
+
+/// Validates an external release artifact link URL (`http` or `https` required).
+pub fn validate_release_link_url(raw: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| VecoError::InvalidInput(format!("invalid release link URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(VecoError::InvalidInput(
+            "release link URL must use http or https".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Creates a release as an annotated Git tag.

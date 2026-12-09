@@ -368,33 +368,60 @@ impl WebhookEngine {
                         repo_path,
                         actor,
                         updates,
-                        ..
-                    } => (
-                        *repo_uuid,
-                        "push",
-                        json!({
-                            "event": "push",
-                            "repository": { "uuid": repo_uuid, "full_name": repo_path },
-                            "pusher": { "username": actor },
-                            "updates": updates,
-                        }),
-                    ),
+                        ci_skip,
+                        push_options,
+                    } => {
+                        let primary = updates.first();
+                        (
+                            *repo_uuid,
+                            "push",
+                            json!({
+                                "event": "push",
+                                "ref": primary.map(|u| u.ref_name.as_str()).unwrap_or(""),
+                                "before": primary.map(|u| u.old_oid.as_str()).unwrap_or(""),
+                                "after": primary.map(|u| u.new_oid.as_str()).unwrap_or(""),
+                                "repository": {
+                                    "uuid": repo_uuid,
+                                    "full_name": repo_path,
+                                    "html_url": format!("https://{}/{repo_path}", self.config.domain),
+                                },
+                                "pusher": { "username": actor },
+                                "updates": updates,
+                                "ci_skip": ci_skip,
+                                "push_options": push_options,
+                            }),
+                        )
+                    }
                     VecoEvent::CobChanged {
                         repo_uuid,
                         kind,
                         object_id,
                         action,
                         actor,
-                    } => (
-                        *repo_uuid,
-                        kind.as_str(),
-                        json!({
-                            "event": kind,
-                            "action": action,
-                            "object_id": object_id,
-                            "actor": actor,
-                        }),
-                    ),
+                    } => {
+                        let repo_path = self
+                            .store
+                            .get_repo_by_uuid(*repo_uuid)
+                            .ok()
+                            .flatten()
+                            .map(|r| r.path)
+                            .unwrap_or_default();
+                        (
+                            *repo_uuid,
+                            kind.as_str(),
+                            json!({
+                                "event": kind,
+                                "action": action,
+                                "object_id": object_id,
+                                "actor": actor,
+                                "repository": {
+                                    "uuid": repo_uuid,
+                                    "full_name": repo_path,
+                                    "html_url": format!("https://{}/{repo_path}", self.config.domain),
+                                },
+                            }),
+                        )
+                    }
                     _ => continue,
                 };
                 let _ = self.dispatch_event(repo_uuid, event_name, &payload).await;
@@ -457,6 +484,7 @@ impl WebhookEngine {
                 .header("X-Veco-Event", event_name)
                 .header("X-Gitea-Event", event_name)
                 .header("X-Veco-Delivery", delivery_id.to_string())
+                .header("X-Gitea-Delivery", delivery_id.to_string())
                 .body(payload.to_string());
 
             if let Some(ref sig) = sig_hex {

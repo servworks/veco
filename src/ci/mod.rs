@@ -126,7 +126,7 @@ impl CiEngine {
         Ok(statuses)
     }
 
-    /// Triggers a `muros` build for a repository commit and records an initial `pending` status.
+    /// Triggers a `cast` (or legacy `muros`) build for a repository commit and records an initial `pending` status.
     pub async fn trigger(
         &self,
         repo_path: &RepoPath,
@@ -134,17 +134,17 @@ impl CiEngine {
         ref_name: &str,
         actor: &str,
     ) -> Result<CiTriggerReport> {
-        let Some(ref muros_url) = self.config.ci.muros_url else {
+        let Some(build_url) = self.config.ci.effective_url() else {
             return Ok(CiTriggerReport {
                 repo_path: repo_path.canonical(),
                 commit: commit.to_string(),
                 ref_name: ref_name.to_string(),
                 triggered: false,
-                detail: "ci.muros_url not configured".to_string(),
+                detail: "ci.cast_url not configured".to_string(),
             });
         };
 
-        let endpoint = format!("{}/api/v1/trigger", muros_url.trim_end_matches('/'));
+        let endpoint = format!("{}/api/v1/trigger", build_url.trim_end_matches('/'));
         let mut req = self.http.post(&endpoint).json(&json!({
             "repo": repo_path.canonical(),
             "commit": commit,
@@ -152,25 +152,30 @@ impl CiEngine {
             "actor": actor,
             "clone_url": format!("https://{}/{}.git", self.config.domain, repo_path.canonical()),
         }));
-        if let Some(ref tok) = self.config.ci.muros_token {
+        if let Some(tok) = self.config.ci.effective_token() {
             req = req.bearer_auth(tok);
         }
 
         let resp = req
             .send()
             .await
-            .map_err(|e| VecoError::Internal(format!("muros trigger failed: {e}")))?;
+            .map_err(|e| VecoError::Internal(format!("cast trigger failed: {e}")))?;
         let status = resp.status();
         let ok = status.is_success();
         if ok {
+            let context = if self.config.ci.cast_url.is_some() {
+                "cast"
+            } else {
+                "muros"
+            };
             let _ = self.record_status(
                 repo_path,
                 commit,
-                "muros",
+                context,
                 "pending",
                 Some(format!(
                     "{}/runs/{}",
-                    muros_url.trim_end_matches('/'),
+                    build_url.trim_end_matches('/'),
                     commit
                 )),
                 "triggered by veco",
@@ -185,29 +190,52 @@ impl CiEngine {
         })
     }
 
-    /// Spawns the in-process event listener that triggers `muros` on every push.
+    /// Spawns the in-process event listener that triggers `cast` on pushes and patch updates.
     pub fn spawn_event_listener(self, bus: EventBus) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut rx = bus.subscribe();
             while let Ok(ev) = rx.recv().await {
-                if self.config.ci.muros_url.is_none() {
+                if self.config.ci.effective_url().is_none() {
                     continue;
                 }
-                if let VecoEvent::Push {
-                    repo_path,
-                    actor,
-                    updates,
-                    ci_skip,
-                    ..
-                } = ev
-                    && !ci_skip
-                    && let Ok(rp) = RepoPath::parse(&repo_path)
-                {
-                    for upd in updates {
-                        if upd.new_oid != "0000000000000000000000000000000000000000" {
-                            let _ = self.trigger(&rp, &upd.new_oid, &upd.ref_name, &actor).await;
+                match ev {
+                    VecoEvent::Push {
+                        repo_path,
+                        actor,
+                        updates,
+                        ci_skip,
+                        ..
+                    } if !ci_skip => {
+                        if let Ok(rp) = RepoPath::parse(&repo_path) {
+                            for upd in updates {
+                                if upd.new_oid != "0000000000000000000000000000000000000000" {
+                                    let _ = self
+                                        .trigger(&rp, &upd.new_oid, &upd.ref_name, &actor)
+                                        .await;
+                                }
+                            }
                         }
                     }
+                    VecoEvent::CobChanged {
+                        repo_uuid,
+                        kind,
+                        object_id,
+                        action,
+                        actor,
+                    } if kind == "patch" && matches!(action.as_str(), "create" | "synchronize") => {
+                        if let Ok(Some(rec)) = self.store.get_repo_by_uuid(repo_uuid)
+                            && let Ok(rp) = RepoPath::parse(&rec.path)
+                        {
+                            let bare = rp.bare_disk_path(&self.config.repos_dir);
+                            if let Ok(patch) =
+                                crate::radicle::CobStore::get_patch(&bare, &object_id)
+                            {
+                                let pull_ref = format!("refs/pull/{}/head", patch.number);
+                                let _ = self.trigger(&rp, &patch.head_oid, &pull_ref, &actor).await;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
