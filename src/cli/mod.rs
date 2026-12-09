@@ -831,63 +831,12 @@ async fn try_run_remote(
     json: bool,
 ) -> Result<Option<()>> {
     let rc = client::RemoteClient::new(base_url, token);
-    match command {
-        Command::Repo(RepoCmd {
-            action: RepoAction::Ls { namespace },
-        }) => {
-            let val = rc.list_repos(namespace.as_deref()).await?;
+    match rc.execute_remote(command).await? {
+        Some(val) => {
             emit_remote_value(&val, json)?;
             Ok(Some(()))
         }
-        Command::Repo(RepoCmd {
-            action:
-                RepoAction::Create {
-                    path,
-                    private,
-                    public,
-                    description,
-                    default_branch,
-                },
-        }) => {
-            let priv_opt = if *private {
-                Some(true)
-            } else if *public {
-                Some(false)
-            } else {
-                None
-            };
-            let val = rc
-                .create_repo(
-                    path,
-                    priv_opt,
-                    description.as_deref(),
-                    default_branch.as_deref(),
-                )
-                .await?;
-            emit_remote_value(&val, json)?;
-            Ok(Some(()))
-        }
-        Command::Repo(RepoCmd {
-            action: RepoAction::Info { path },
-        }) => {
-            let val = rc.repo_info(path).await?;
-            emit_remote_value(&val, json)?;
-            Ok(Some(()))
-        }
-        Command::Search(args) => {
-            let val = rc
-                .search(
-                    &args.query,
-                    args.repo.as_deref(),
-                    args.commits,
-                    args.regex,
-                    args.limit,
-                )
-                .await?;
-            emit_remote_value(&val, json)?;
-            Ok(Some(()))
-        }
-        _ => Ok(None),
+        None => Ok(None),
     }
 }
 
@@ -901,7 +850,7 @@ fn emit_json<T: Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
-fn read_key_material(raw_or_path: &str) -> Result<String> {
+pub(crate) fn read_key_material(raw_or_path: &str) -> Result<String> {
     let p = PathBuf::from(raw_or_path);
     if p.exists() && p.is_file() {
         Ok(fs::read_to_string(p)?)
