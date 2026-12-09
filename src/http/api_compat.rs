@@ -92,7 +92,7 @@ struct CompatRepo {
     owner: Value,
 }
 
-fn to_compat_repo(rec: &RepoRecord, domain: &str) -> CompatRepo {
+fn to_compat_repo(rec: &RepoRecord, domain: &str, ssh_user: &str) -> CompatRepo {
     let parts: Vec<&str> = rec.path.split('/').collect();
     let owner = parts.first().copied().unwrap_or("");
     let name = parts.last().copied().unwrap_or(&rec.path);
@@ -105,7 +105,7 @@ fn to_compat_repo(rec: &RepoRecord, domain: &str) -> CompatRepo {
         archived: rec.archived,
         default_branch: rec.default_branch.clone(),
         clone_url: format!("https://{domain}/{}.git", rec.path),
-        ssh_url: format!("ssh://git@{domain}/{}.git", rec.path),
+        ssh_url: format!("ssh://{ssh_user}@{domain}/{}.git", rec.path),
         html_url: format!("https://{domain}/{}", rec.path),
         stars_count: rec.stars.len(),
         watchers_count: rec.watchers.len(),
@@ -178,7 +178,11 @@ async fn create_user_repo(
     )?;
     Ok((
         StatusCode::CREATED,
-        Json(to_compat_repo(&rec, &state.config.domain)),
+        Json(to_compat_repo(
+            &rec,
+            &state.config.domain,
+            &state.config.server.ssh_user,
+        )),
     ))
 }
 
@@ -200,7 +204,11 @@ async fn create_org_repo(
     )?;
     Ok((
         StatusCode::CREATED,
-        Json(to_compat_repo(&rec, &state.config.domain)),
+        Json(to_compat_repo(
+            &rec,
+            &state.config.domain,
+            &state.config.server.ssh_user,
+        )),
     ))
 }
 
@@ -238,7 +246,11 @@ async fn search_repos_compat(
                 })?
                 .allowed
         {
-            visible.push(to_compat_repo(&rec, &state.config.domain));
+            visible.push(to_compat_repo(
+                &rec,
+                &state.config.domain,
+                &state.config.server.ssh_user,
+            ));
         }
     }
 
@@ -293,6 +305,7 @@ async fn repo_wildcard_get(
     Ok(Json(serde_json::to_value(to_compat_repo(
         &rec,
         &state.config.domain,
+        &state.config.server.ssh_user,
     ))?))
 }
 

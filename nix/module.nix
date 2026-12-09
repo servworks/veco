@@ -18,6 +18,7 @@ let
         http_addr = cfg.httpAddr;
         unix_socket = cfg.unixSocket;
         ssh_addr = cfg.sshAddr;
+        ssh_user = cfg.sshUser;
         ssh_host_key = "${cfg.stateDir}/ssh_host_ed25519_key";
         max_upload_bytes = cfg.maxUploadBytes;
         git_http_timeout_secs = cfg.gitHttpTimeoutSecs;
@@ -125,6 +126,12 @@ in
       type = lib.types.str;
       default = "0.0.0.0:2222";
       description = "TCP bind address for the built-in russh SSH server.";
+    };
+
+    sshUser = lib.mkOption {
+      type = lib.types.str;
+      default = cfg.user;
+      description = "SSH login username accepted by veco and advertised in clone URLs.";
     };
 
     unixSocket = lib.mkOption {

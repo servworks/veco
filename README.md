@@ -26,6 +26,10 @@ veco doctor --json
 
 # Run the unified server (SSH + Smart HTTP + JSON API + Unix socket + workers)
 veco serve
+
+# SSH quick commands & Git clone/push use `veco@` by default (configurable via `server.ssh_user`)
+ssh veco@git.bresilla.com whoami
+git clone veco@git.bresilla.com:alice/tools/demo.git
 ```
 
 ## NixOS Module

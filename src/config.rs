@@ -46,6 +46,8 @@ pub struct ServerConfig {
     pub unix_socket: PathBuf,
     /// TCP bind address for the built-in russh SSH server.
     pub ssh_addr: String,
+    /// SSH login username accepted by the server and advertised in clone URLs (default `veco`).
+    pub ssh_user: String,
     /// Path to the persistent SSH server host key (generated if absent).
     pub ssh_host_key: PathBuf,
     /// Maximum allowed Smart HTTP request body size in bytes (default 2 GiB).
@@ -143,6 +145,7 @@ impl Default for ServerConfig {
             http_addr: "127.0.0.1:3000".to_string(),
             unix_socket: PathBuf::from("/var/lib/veco/veco.sock"),
             ssh_addr: "0.0.0.0:2222".to_string(),
+            ssh_user: "veco".to_string(),
             ssh_host_key: PathBuf::from("/var/lib/veco/ssh_host_ed25519_key"),
             max_upload_bytes: 2 * 1024 * 1024 * 1024,
             git_http_timeout_secs: 600,
@@ -266,6 +269,11 @@ impl VecoConfig {
             && !v.is_empty()
         {
             self.server.ssh_addr = v;
+        }
+        if let Ok(v) = std::env::var("VECO_SSH_USER")
+            && !v.is_empty()
+        {
+            self.server.ssh_user = v;
         }
         if let Ok(v) = std::env::var("VECO_UNIX_SOCKET")
             && !v.is_empty()

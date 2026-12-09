@@ -129,6 +129,7 @@ async fn smart_http_git_clone_push_hooks_pat_scopes_and_compat_api() {
         .await
         .unwrap();
     assert_eq!(info_resp["full_name"], "alice/demo");
+    assert_eq!(info_resp["ssh_url"], "ssh://veco@localhost/alice/demo.git");
 
     // Create & patch an issue via Gitea-compat shim (backed by native Radicle COB!).
     let issue_created: serde_json::Value = http
@@ -385,7 +386,7 @@ async fn russh_ssh_server_quick_commands_clone_push_and_archive() {
             "IdentitiesOnly=yes",
             "-o",
             "BatchMode=yes",
-            "git@127.0.0.1",
+            "veco@127.0.0.1",
             "whoami",
         ])
         .output()
@@ -396,6 +397,31 @@ async fn russh_ssh_server_quick_commands_clone_push_and_archive() {
         String::from_utf8_lossy(&whoami.stderr)
     );
     assert!(String::from_utf8_lossy(&whoami.stdout).contains("user:bresilla"));
+
+    // Wrong SSH username (e.g. root@) is rejected even with a valid key.
+    let bad_user = Command::new("ssh")
+        .args([
+            "-i",
+            client_key.to_str().unwrap(),
+            "-p",
+            &ssh_addr.port().to_string(),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "root@127.0.0.1",
+            "whoami",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_user.status.success(),
+        "wrong SSH user must be rejected"
+    );
 
     let create = Command::new("ssh")
         .args([
@@ -411,7 +437,7 @@ async fn russh_ssh_server_quick_commands_clone_push_and_archive() {
             "IdentitiesOnly=yes",
             "-o",
             "BatchMode=yes",
-            "git@127.0.0.1",
+            "veco@127.0.0.1",
             "create bresilla/tools/sshdemo --private",
         ])
         .output()
@@ -426,7 +452,7 @@ async fn russh_ssh_server_quick_commands_clone_push_and_archive() {
     // 2. Real `git clone`, `git push`, and `git archive --remote` over built-in russh!
     let wt = tmp.path().join("wt_ssh");
     let ssh_url = format!(
-        "ssh://git@127.0.0.1:{}/bresilla/tools/sshdemo.git",
+        "ssh://veco@127.0.0.1:{}/bresilla/tools/sshdemo.git",
         ssh_addr.port()
     );
     assert!(

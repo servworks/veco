@@ -1,4 +1,4 @@
-//! SSH quick commands (`ssh git@host whoami|ls|info|create|mv|perm|trash|restore|list-trash|mirror|rad`).
+//! SSH quick commands (`ssh veco@host whoami|ls|info|create|mv|perm|trash|restore|list-trash|mirror|rad`).
 
 use crate::acl::{AclEngine, AuditLog, AuthzRequest, Policy};
 use crate::auth::Principal;

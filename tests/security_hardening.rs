@@ -529,7 +529,7 @@ async fn deploy_key_ssh_isolation_and_transfer_revocation() {
             .env("GIT_SSH_COMMAND", ssh_cmd(&ro_key))
             .args([
                 "clone",
-                &format!("ssh://git@127.0.0.1:{port}/alice/r1.git"),
+                &format!("ssh://veco@127.0.0.1:{port}/alice/r1.git"),
                 wt1.to_str().unwrap(),
             ])
             .status()
@@ -542,7 +542,7 @@ async fn deploy_key_ssh_isolation_and_transfer_revocation() {
             .env("GIT_SSH_COMMAND", ssh_cmd(&ro_key))
             .args([
                 "clone",
-                &format!("ssh://git@127.0.0.1:{port}/alice/r2.git"),
+                &format!("ssh://veco@127.0.0.1:{port}/alice/r2.git"),
                 wt2.to_str().unwrap(),
             ])
             .status()
@@ -607,7 +607,7 @@ async fn deploy_key_ssh_isolation_and_transfer_revocation() {
             .env("GIT_SSH_COMMAND", ssh_cmd(&rw_key))
             .args([
                 "ls-remote",
-                &format!("ssh://git@127.0.0.1:{port}/bob/r1.git"),
+                &format!("ssh://veco@127.0.0.1:{port}/bob/r1.git"),
             ])
             .status()
             .unwrap()
