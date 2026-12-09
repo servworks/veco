@@ -140,6 +140,8 @@ pub enum Command {
     Doctor,
     /// Run maintenance tasks (`gc`, `fsck`, `commit-graph`, `stats`, `trash-prune`, `backup`, `import-legacy`).
     Maint(ops::MaintCmd),
+    /// Stream real-time ACL-filtered server events (`veco events tail`).
+    Events(ops::EventsCmd),
 }
 
 // -----------------------------------------------------------------------------
@@ -639,11 +641,16 @@ pub async fn run(cli: Cli) -> Result<()> {
     // Route read/write CLI commands over HTTPS when `VECO_URL` is configured and `--local` is unset.
     if !cli.local
         && let Some(ref base_url) = cli.url
-        && try_run_remote(base_url, cli.token.clone(), &cli.command, cli.json)
+    {
+        if let Command::Events(ref cmd) = cli.command {
+            return ops::handle_events_remote(base_url, cli.token.as_deref(), cmd, cli.json).await;
+        }
+        if try_run_remote(base_url, cli.token.clone(), &cli.command, cli.json)
             .await?
             .is_some()
-    {
-        return Ok(());
+        {
+            return Ok(());
+        }
     }
 
     let mut cfg = VecoConfig::load(cli.config.as_deref())?;
@@ -718,6 +725,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Ci(cmd) => ops::handle_ci(cmd, &cfg, &store, &bus, &actor, cli.json).await,
         Command::Doctor => ops::handle_doctor(&cfg, &store, cli.json),
         Command::Maint(cmd) => ops::handle_maint(cmd, &cfg, &store, cli.json),
+        Command::Events(cmd) => ops::handle_events_local(&cmd, &cfg, cli.json),
     }
 }
 

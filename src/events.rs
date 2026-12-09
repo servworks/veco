@@ -92,6 +92,46 @@ pub enum VecoEvent {
     },
 }
 
+impl VecoEvent {
+    /// Returns the snake_case event type identifier.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Push { .. } => "push",
+            Self::RepoCreated { .. } => "repo_created",
+            Self::RepoTrashed { .. } => "repo_trashed",
+            Self::RepoRestored { .. } => "repo_restored",
+            Self::RepoMoved { .. } => "repo_moved",
+            Self::CobChanged { .. } => "cob_changed",
+            Self::CiStatusUpdated { .. } => "ci_status_updated",
+        }
+    }
+
+    /// Returns the repository UUID associated with this event.
+    pub fn repo_uuid(&self) -> Uuid {
+        match self {
+            Self::Push { repo_uuid, .. }
+            | Self::RepoCreated { repo_uuid, .. }
+            | Self::RepoTrashed { repo_uuid, .. }
+            | Self::RepoRestored { repo_uuid, .. }
+            | Self::RepoMoved { repo_uuid, .. }
+            | Self::CobChanged { repo_uuid, .. }
+            | Self::CiStatusUpdated { repo_uuid, .. } => *repo_uuid,
+        }
+    }
+
+    /// Returns the canonical repository path embedded in the event, if present.
+    pub fn repo_path(&self) -> Option<&str> {
+        match self {
+            Self::Push { repo_path, .. }
+            | Self::RepoCreated { repo_path, .. }
+            | Self::RepoTrashed { repo_path, .. }
+            | Self::RepoRestored { repo_path, .. } => Some(repo_path.as_str()),
+            Self::RepoMoved { new_path, .. } => Some(new_path.as_str()),
+            Self::CobChanged { .. } | Self::CiStatusUpdated { .. } => None,
+        }
+    }
+}
+
 /// Cloneable broadcast hub for in-process veco events.
 #[derive(Debug, Clone)]
 pub struct EventBus {

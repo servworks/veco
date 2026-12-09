@@ -1,14 +1,21 @@
 //! Full native `/api/v1/veco/*` JSON API mirroring all veco CLI subsystems 1:1.
 
+use std::convert::Infallible;
+use std::time::Duration;
+
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use futures_util::stream::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::BroadcastStream;
 
 use crate::acl::{AclEngine, AuditFilter, AuditLog, AuthzRequest, Policy};
 use crate::auth::Principal;
@@ -39,6 +46,7 @@ use uuid::Uuid;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/veco/health", get(health))
+        .route("/api/v1/veco/events", get(sse_events))
         .route("/api/v1/veco/internal/event", post(ingest_internal_event))
         .route("/api/v1/veco/whoami", get(whoami))
         .route("/api/v1/veco/users", get(list_users).post(create_user))
@@ -140,6 +148,91 @@ async fn whoami(
     headers: HeaderMap,
 ) -> std::result::Result<Json<Principal>, ApiError> {
     Ok(Json(extract_principal(&headers, via_unix.0, &state)?))
+}
+
+#[derive(Deserialize, Default)]
+struct SseEventQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default, rename = "type")]
+    event_type: Option<String>,
+}
+
+async fn sse_events(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Query(q): Query<SseEventQuery>,
+) -> std::result::Result<Sse<impl Stream<Item = std::result::Result<SseEvent, Infallible>>>, ApiError>
+{
+    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let repo_filter = q
+        .repo
+        .map(|s| s.trim().trim_matches('/').to_ascii_lowercase());
+    let type_filters: Vec<String> = q
+        .event_type
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let rx = state.bus.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(move |item| {
+        let ev = item.ok()?;
+        let kind = ev.kind_name();
+        if !type_filters.is_empty() && !type_filters.iter().any(|t| t == kind) {
+            return None;
+        }
+
+        let resolved_path = match ev.repo_path() {
+            Some(p) => p.to_string(),
+            None => {
+                state
+                    .store
+                    .get_repo_by_uuid(ev.repo_uuid())
+                    .ok()
+                    .flatten()?
+                    .path
+            }
+        };
+
+        if let Some(ref rf) = repo_filter {
+            let lower = resolved_path.to_ascii_lowercase();
+            let prefix = format!("{rf}/");
+            if lower != *rf && !lower.starts_with(&prefix) {
+                return None;
+            }
+        }
+
+        let rp = RepoPath::parse(&resolved_path).ok()?;
+        let policy = Policy::load_or_default(&state.config.policy_path()).ok()?;
+        let acl = AclEngine::new(policy, state.store.clone());
+        let repo_rec = state.store.get_repo_by_uuid(ev.repo_uuid()).ok().flatten();
+        let allowed = acl
+            .evaluate(&AuthzRequest {
+                principal: principal.clone(),
+                action: "repo:read".to_string(),
+                path: rp,
+                ref_name: None,
+                repo: repo_rec,
+            })
+            .is_ok_and(|d| d.allowed);
+        if !allowed {
+            return None;
+        }
+
+        let data = serde_json::to_string(&ev).ok()?;
+        Some(Ok(SseEvent::default().event(kind).data(data)))
+    });
+
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    ))
 }
 
 // -----------------------------------------------------------------------------

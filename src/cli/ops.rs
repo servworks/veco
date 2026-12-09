@@ -660,3 +660,130 @@ fn emit_maint(results: &[crate::maint::MaintTaskResult], json: bool) -> Result<(
     }
     Ok(())
 }
+
+// -----------------------------------------------------------------------------
+// Live Event Stream CLI (`veco events tail`)
+// -----------------------------------------------------------------------------
+
+/// Real-time event stream command (`veco events`).
+#[derive(Debug, Args)]
+pub struct EventsCmd {
+    /// Events subcommand.
+    #[command(subcommand)]
+    pub action: EventsAction,
+}
+
+/// Event stream actions.
+#[derive(Debug, Subcommand)]
+pub enum EventsAction {
+    /// Tail live ACL-filtered server events over SSE (or local push log when `--local`).
+    Tail {
+        /// Optional repository or namespace filter.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Optional comma-separated event types (`push,cob_changed,ci_status_updated,...`).
+        #[arg(long = "type")]
+        event_type: Option<String>,
+        /// Stop after receiving N events (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        count: usize,
+    },
+}
+
+/// Streams SSE events from a remote veco server.
+pub async fn handle_events_remote(
+    base_url: &str,
+    token: Option<&str>,
+    cmd: &EventsCmd,
+    json: bool,
+) -> Result<()> {
+    let EventsAction::Tail {
+        repo,
+        event_type,
+        count,
+    } = &cmd.action;
+    let mut url = format!("{}/api/v1/veco/events?", base_url.trim_end_matches('/'));
+    if let Some(r) = repo {
+        url.push_str(&format!("repo={}&", crate::cli::client::url_encode(r)));
+    }
+    if let Some(t) = event_type {
+        url.push_str(&format!("type={}&", crate::cli::client::url_encode(t)));
+    }
+    let url = url.trim_end_matches(['?', '&']).to_string();
+
+    let client = reqwest::Client::new();
+    let mut req = client.get(&url).header("accept", "text/event-stream");
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| VecoError::Internal(format!("SSE connection failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(VecoError::Internal(format!("HTTP {status}: {text}")));
+    }
+
+    let mut buf = String::new();
+    let mut received = 0usize;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| VecoError::Internal(format!("SSE stream read error: {e}")))?
+    {
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim_end_matches('\r').to_string();
+            buf.drain(..=pos);
+            if let Some(data) = line.strip_prefix("data:") {
+                let payload = data.trim();
+                if payload.is_empty() {
+                    continue;
+                }
+                if json {
+                    println!("{payload}");
+                } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+                    let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("event");
+                    println!("[{kind}] {payload}");
+                } else {
+                    println!("{payload}");
+                }
+                received += 1;
+                if *count > 0 && received >= *count {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Prints recent local push log entries when `veco events tail` runs in `--local` mode.
+pub fn handle_events_local(cmd: &EventsCmd, cfg: &VecoConfig, json: bool) -> Result<()> {
+    let EventsAction::Tail { repo, count, .. } = &cmd.action;
+    let log_path = cfg.state_dir.join("logs").join("push.jsonl");
+    if !log_path.exists() {
+        if json {
+            println!("[]");
+        }
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&log_path)?;
+    let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if let Some(rf) = repo {
+        let lower = rf.to_ascii_lowercase();
+        lines.retain(|l| l.to_ascii_lowercase().contains(&lower));
+    }
+    let limit = if *count > 0 { *count } else { 20 };
+    let start = lines.len().saturating_sub(limit);
+    for line in &lines[start..] {
+        if json {
+            println!("{line}");
+        } else {
+            println!("[push] {line}");
+        }
+    }
+    Ok(())
+}
