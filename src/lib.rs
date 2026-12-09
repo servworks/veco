@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod git;
 pub mod path;
+pub mod radicle;
 pub mod store;
 
 /// Returns this crate's display name.

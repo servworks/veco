@@ -1,0 +1,1180 @@
+//! Native Git-backed Radicle Collaborative Objects (`xyz.radicle.issue` and `xyz.radicle.patch`).
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use chrono::{DateTime, Utc};
+use gix::bstr::ByteSlice;
+use serde::{Deserialize, Serialize};
+
+use crate::acl::BranchRequirements;
+use crate::error::{Result, VecoError};
+use crate::git::merge::{MergeRequest, MergeResult, MergeStrategy, merge_branches};
+use crate::git::read::{CompareResult, compare_revs, open_gix, resolve_commit_oid};
+use crate::git::write::{CommitAuthor, commit_tree, resolve_exact_ref, update_ref_cas};
+use crate::store::CiStatusRecord;
+
+/// Radicle COB type name for issues.
+pub const ISSUE_TYPE_NAME: &str = "xyz.radicle.issue";
+/// Radicle COB type name for patches.
+pub const PATCH_TYPE_NAME: &str = "xyz.radicle.patch";
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Radicle COB manifest stored in each COB commit tree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CobManifest {
+    #[serde(rename = "typeName")]
+    type_name: String,
+    version: u32,
+}
+
+/// Comment attached to an issue or patch thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CobComment {
+    /// Commit OID of the COB operation that created this comment.
+    pub id: String,
+    /// Comment author username or DID.
+    pub author: String,
+    /// Comment markdown body.
+    pub body: String,
+    /// Optional reply-to comment ID.
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Issue lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueState {
+    /// Issue is open.
+    #[default]
+    Open,
+    /// Issue is closed.
+    Closed,
+}
+
+/// Action envelope stored inside an `xyz.radicle.issue` COB commit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum IssueOp {
+    Create {
+        title: String,
+        description: String,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        assignees: Vec<String>,
+    },
+    Edit {
+        title: Option<String>,
+        description: Option<String>,
+    },
+    Comment {
+        body: String,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
+    Label {
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
+    Assign {
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
+    Lifecycle {
+        state: IssueState,
+    },
+}
+
+/// Materialized Radicle issue (`xyz.radicle.issue`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issue {
+    /// Root COB commit OID (stable Radicle object ID).
+    pub id: String,
+    /// Short 7-character object ID prefix.
+    pub short_id: String,
+    /// Deterministic 1-based ordinal number within the repository.
+    pub number: u64,
+    /// Issue title.
+    pub title: String,
+    /// Issue description markdown.
+    pub description: String,
+    /// Lifecycle state (`open` or `closed`).
+    pub state: IssueState,
+    /// Author username or DID.
+    pub author: String,
+    /// Sorted unique labels.
+    pub labels: Vec<String>,
+    /// Sorted unique assignees.
+    pub assignees: Vec<String>,
+    /// Ordered thread comments.
+    pub comments: Vec<CobComment>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last activity timestamp.
+    pub updated_at: DateTime<Utc>,
+    /// Current tip commit OID of this COB ref.
+    pub cob_head_oid: String,
+}
+
+/// Patch lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchState {
+    /// Open and ready for review.
+    #[default]
+    Open,
+    /// Work-in-progress draft.
+    Draft,
+    /// Merged into target branch.
+    Merged,
+    /// Closed/archived without merging.
+    Archived,
+}
+
+/// Patch review verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    /// Approve the revision.
+    Accept,
+    /// Request changes / reject the revision.
+    Reject,
+    /// Informational review without verdict.
+    Comment,
+}
+
+impl ReviewVerdict {
+    /// Parses a verdict string (`accept`, `approve`, `reject`, `comment`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "accept" | "approve" | "approved" | "lgtm" => Ok(Self::Accept),
+            "reject" | "changes" | "request-changes" => Ok(Self::Reject),
+            "comment" => Ok(Self::Comment),
+            other => Err(VecoError::InvalidInput(format!(
+                "invalid review verdict: {other}"
+            ))),
+        }
+    }
+}
+
+/// Single patch revision pointing to a base and head commit SHA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchRevision {
+    /// Revision ID (COB operation commit OID).
+    pub id: String,
+    /// Revision author.
+    pub author: String,
+    /// Base commit OID at revision creation time.
+    pub base_oid: String,
+    /// Head commit OID proposed by this revision.
+    pub head_oid: String,
+    /// Revision description.
+    pub description: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Code review recorded against a patch revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchReview {
+    /// Review COB commit OID.
+    pub id: String,
+    /// Target revision ID.
+    pub revision_id: String,
+    /// Reviewer username or DID.
+    pub reviewer: String,
+    /// Review verdict.
+    pub verdict: ReviewVerdict,
+    /// Review summary comment.
+    pub summary: String,
+    /// Review timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Merge event recorded on a patch COB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchMergeRecord {
+    /// Resulting commit OID on target branch.
+    pub commit_oid: String,
+    /// Merge strategy applied.
+    pub strategy: MergeStrategy,
+    /// User who executed the merge.
+    pub merged_by: String,
+    /// Merge timestamp.
+    pub merged_at: DateTime<Utc>,
+}
+
+/// Action envelope stored inside an `xyz.radicle.patch` COB commit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PatchOp {
+    Create {
+        title: String,
+        description: String,
+        base_branch: String,
+        head_branch: String,
+        base_oid: String,
+        head_oid: String,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        draft: bool,
+    },
+    Revision {
+        base_oid: String,
+        head_oid: String,
+        description: String,
+    },
+    Comment {
+        body: String,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
+    Review {
+        revision_id: String,
+        verdict: ReviewVerdict,
+        summary: String,
+    },
+    Merge {
+        commit_oid: String,
+        strategy: MergeStrategy,
+    },
+    Lifecycle {
+        state: PatchState,
+    },
+}
+
+/// Materialized Radicle patch (`xyz.radicle.patch`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Patch {
+    /// Root COB commit OID.
+    pub id: String,
+    /// Short 7-character object ID prefix.
+    pub short_id: String,
+    /// Deterministic 1-based ordinal number within the repository.
+    pub number: u64,
+    /// Patch title.
+    pub title: String,
+    /// Patch description markdown.
+    pub description: String,
+    /// Lifecycle state.
+    pub state: PatchState,
+    /// Patch author username or DID.
+    pub author: String,
+    /// Target base branch short name.
+    pub base_branch: String,
+    /// Source head branch short name.
+    pub head_branch: String,
+    /// Latest revision base commit OID.
+    pub base_oid: String,
+    /// Latest revision head commit OID.
+    pub head_oid: String,
+    /// Sorted unique labels.
+    pub labels: Vec<String>,
+    /// Ordered patch revisions.
+    pub revisions: Vec<PatchRevision>,
+    /// Recorded reviews.
+    pub reviews: Vec<PatchReview>,
+    /// Discussion comments.
+    pub comments: Vec<CobComment>,
+    /// Merge records.
+    pub merges: Vec<PatchMergeRecord>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last activity timestamp.
+    pub updated_at: DateTime<Utc>,
+    /// Current tip commit OID of this COB ref.
+    pub cob_head_oid: String,
+}
+
+impl Patch {
+    /// Counts distinct reviewers whose latest review on the latest revision is `Accept`.
+    pub fn approval_count(&self) -> u32 {
+        let Some(latest_rev) = self.revisions.last() else {
+            return 0;
+        };
+        let mut latest_by_reviewer = std::collections::BTreeMap::new();
+        for rev in &self.reviews {
+            if rev.revision_id == latest_rev.id {
+                latest_by_reviewer.insert(rev.reviewer.to_ascii_lowercase(), rev.verdict);
+            }
+        }
+        latest_by_reviewer
+            .values()
+            .filter(|v| **v == ReviewVerdict::Accept)
+            .count() as u32
+    }
+}
+
+/// Request to create a new Radicle patch COB.
+#[derive(Debug, Clone)]
+pub struct NewPatchRequest {
+    /// Patch title.
+    pub title: String,
+    /// Patch description markdown.
+    pub description: String,
+    /// Target base branch short name.
+    pub base_branch: String,
+    /// Source head branch short name or revision.
+    pub head_branch: String,
+    /// Initial labels.
+    pub labels: Vec<String>,
+    /// Create in draft state.
+    pub draft: bool,
+    /// Author identity.
+    pub author: CommitAuthor,
+}
+
+/// Git-backed Radicle COB storage engine operating directly on `refs/cobs/<typeName>/<oid>`.
+#[derive(Debug, Clone, Default)]
+pub struct CobStore;
+
+impl CobStore {
+    // -------------------------------------------------------------------------
+    // Issues (`xyz.radicle.issue`)
+    // -------------------------------------------------------------------------
+
+    /// Creates a new `xyz.radicle.issue` COB in `bare_dir`.
+    pub fn create_issue(
+        bare_dir: &Path,
+        title: &str,
+        description: &str,
+        labels: Vec<String>,
+        assignees: Vec<String>,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        if title.trim().is_empty() {
+            return Err(VecoError::InvalidInput(
+                "issue title must not be empty".into(),
+            ));
+        }
+        let op = IssueOp::Create {
+            title: title.trim().to_string(),
+            description: description.to_string(),
+            labels: normalize_tags(labels),
+            assignees: normalize_tags(assignees),
+        };
+        let root_oid = write_cob_commit(bare_dir, ISSUE_TYPE_NAME, None, &op, author)?;
+        let full_ref = format!("refs/cobs/{ISSUE_TYPE_NAME}/{root_oid}");
+        update_ref_cas(bare_dir, &full_ref, &root_oid, ZERO_OID)?;
+        Self::get_issue(bare_dir, &root_oid)
+    }
+
+    /// Lists all `xyz.radicle.issue` COBs sorted by deterministic ordinal number.
+    pub fn list_issues(bare_dir: &Path, state_filter: Option<IssueState>) -> Result<Vec<Issue>> {
+        let mut issues = load_all_issues(bare_dir)?;
+        if let Some(st) = state_filter {
+            issues.retain(|i| i.state == st);
+        }
+        Ok(issues)
+    }
+
+    /// Resolves an issue by full OID, short OID prefix, or ordinal `#number` / `number`.
+    pub fn get_issue(bare_dir: &Path, id_or_num: &str) -> Result<Issue> {
+        let all = load_all_issues(bare_dir)?;
+        let needle = id_or_num.trim().trim_start_matches('#');
+        if let Ok(num) = needle.parse::<u64>()
+            && let Some(found) = all.iter().find(|i| i.number == num)
+        {
+            return Ok(found.clone());
+        }
+        let matches: Vec<_> = all
+            .into_iter()
+            .filter(|i| i.id == needle || i.id.starts_with(needle))
+            .collect();
+        match matches.len() {
+            1 => Ok(matches.into_iter().next().expect("single issue")),
+            0 => Err(VecoError::NotFound(format!("issue not found: {id_or_num}"))),
+            _ => Err(VecoError::Conflict(format!(
+                "ambiguous issue id prefix: {id_or_num}"
+            ))),
+        }
+    }
+
+    /// Edits an issue's title and/or description by appending an `edit` COB op.
+    pub fn edit_issue(
+        bare_dir: &Path,
+        id_or_num: &str,
+        title: Option<String>,
+        description: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        let issue = Self::get_issue(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            ISSUE_TYPE_NAME,
+            &issue.id,
+            &IssueOp::Edit { title, description },
+            author,
+        )?;
+        Self::get_issue(bare_dir, &issue.id)
+    }
+
+    /// Appends a comment to an issue COB thread.
+    pub fn comment_issue(
+        bare_dir: &Path,
+        id_or_num: &str,
+        body: &str,
+        reply_to: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        if body.trim().is_empty() {
+            return Err(VecoError::InvalidInput(
+                "comment body must not be empty".into(),
+            ));
+        }
+        let issue = Self::get_issue(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            ISSUE_TYPE_NAME,
+            &issue.id,
+            &IssueOp::Comment {
+                body: body.to_string(),
+                reply_to,
+            },
+            author,
+        )?;
+        Self::get_issue(bare_dir, &issue.id)
+    }
+
+    /// Adds or removes labels on an issue COB.
+    pub fn label_issue(
+        bare_dir: &Path,
+        id_or_num: &str,
+        add: Vec<String>,
+        remove: Vec<String>,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        let issue = Self::get_issue(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            ISSUE_TYPE_NAME,
+            &issue.id,
+            &IssueOp::Label {
+                add: normalize_tags(add),
+                remove: normalize_tags(remove),
+            },
+            author,
+        )?;
+        Self::get_issue(bare_dir, &issue.id)
+    }
+
+    /// Adds or removes assignees on an issue COB.
+    pub fn assign_issue(
+        bare_dir: &Path,
+        id_or_num: &str,
+        add: Vec<String>,
+        remove: Vec<String>,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        let issue = Self::get_issue(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            ISSUE_TYPE_NAME,
+            &issue.id,
+            &IssueOp::Assign {
+                add: normalize_tags(add),
+                remove: normalize_tags(remove),
+            },
+            author,
+        )?;
+        Self::get_issue(bare_dir, &issue.id)
+    }
+
+    /// Closes or reopens an issue COB.
+    pub fn set_issue_state(
+        bare_dir: &Path,
+        id_or_num: &str,
+        state: IssueState,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        let issue = Self::get_issue(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            ISSUE_TYPE_NAME,
+            &issue.id,
+            &IssueOp::Lifecycle { state },
+            author,
+        )?;
+        Self::get_issue(bare_dir, &issue.id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Patches (`xyz.radicle.patch`)
+    // -------------------------------------------------------------------------
+
+    /// Creates a new `xyz.radicle.patch` COB referencing `base_branch` and `head_branch`.
+    pub fn create_patch(bare_dir: &Path, req: &NewPatchRequest) -> Result<Patch> {
+        if req.title.trim().is_empty() {
+            return Err(VecoError::InvalidInput(
+                "patch title must not be empty".into(),
+            ));
+        }
+        let repo = open_gix(bare_dir)?;
+        let base_oid = resolve_commit_oid(&repo, Some(&req.base_branch))?
+            .ok_or_else(|| {
+                VecoError::NotFound(format!("base branch not found: {}", req.base_branch))
+            })?
+            .to_string();
+        let head_oid = resolve_commit_oid(&repo, Some(&req.head_branch))?
+            .ok_or_else(|| {
+                VecoError::NotFound(format!("head revision not found: {}", req.head_branch))
+            })?
+            .to_string();
+
+        let op = PatchOp::Create {
+            title: req.title.trim().to_string(),
+            description: req.description.clone(),
+            base_branch: req.base_branch.clone(),
+            head_branch: req.head_branch.clone(),
+            base_oid,
+            head_oid,
+            labels: normalize_tags(req.labels.clone()),
+            draft: req.draft,
+        };
+        let root_oid = write_cob_commit(bare_dir, PATCH_TYPE_NAME, None, &op, &req.author)?;
+        let full_ref = format!("refs/cobs/{PATCH_TYPE_NAME}/{root_oid}");
+        update_ref_cas(bare_dir, &full_ref, &root_oid, ZERO_OID)?;
+        Self::get_patch(bare_dir, &root_oid)
+    }
+
+    /// Lists all `xyz.radicle.patch` COBs sorted by deterministic ordinal number.
+    pub fn list_patches(bare_dir: &Path, state_filter: Option<PatchState>) -> Result<Vec<Patch>> {
+        let mut patches = load_all_patches(bare_dir)?;
+        if let Some(st) = state_filter {
+            patches.retain(|p| p.state == st);
+        }
+        Ok(patches)
+    }
+
+    /// Resolves a patch by full OID, short OID prefix, or ordinal `#number` / `number`.
+    pub fn get_patch(bare_dir: &Path, id_or_num: &str) -> Result<Patch> {
+        let all = load_all_patches(bare_dir)?;
+        let needle = id_or_num.trim().trim_start_matches('#');
+        if let Ok(num) = needle.parse::<u64>()
+            && let Some(found) = all.iter().find(|p| p.number == num)
+        {
+            return Ok(found.clone());
+        }
+        let matches: Vec<_> = all
+            .into_iter()
+            .filter(|p| p.id == needle || p.id.starts_with(needle))
+            .collect();
+        match matches.len() {
+            1 => Ok(matches.into_iter().next().expect("single patch")),
+            0 => Err(VecoError::NotFound(format!("patch not found: {id_or_num}"))),
+            _ => Err(VecoError::Conflict(format!(
+                "ambiguous patch id prefix: {id_or_num}"
+            ))),
+        }
+    }
+
+    /// Computes commit list and unified file diff for a patch's latest revision.
+    pub fn diff_patch(bare_dir: &Path, id_or_num: &str) -> Result<CompareResult> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        compare_revs(bare_dir, &patch.base_oid, &patch.head_oid)
+    }
+
+    /// Appends a discussion comment to a patch COB.
+    pub fn comment_patch(
+        bare_dir: &Path,
+        id_or_num: &str,
+        body: &str,
+        reply_to: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        if body.trim().is_empty() {
+            return Err(VecoError::InvalidInput(
+                "comment body must not be empty".into(),
+            ));
+        }
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::Comment {
+                body: body.to_string(),
+                reply_to,
+            },
+            author,
+        )?;
+        Self::get_patch(bare_dir, &patch.id)
+    }
+
+    /// Records a review verdict (`accept`, `reject`, or `comment`) on the patch's latest revision.
+    pub fn review_patch(
+        bare_dir: &Path,
+        id_or_num: &str,
+        verdict: ReviewVerdict,
+        summary: &str,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        let rev_id = patch
+            .revisions
+            .last()
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| patch.id.clone());
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::Review {
+                revision_id: rev_id,
+                verdict,
+                summary: summary.to_string(),
+            },
+            author,
+        )?;
+        Self::get_patch(bare_dir, &patch.id)
+    }
+
+    /// Adds a new revision to an existing patch COB.
+    pub fn add_patch_revision(
+        bare_dir: &Path,
+        id_or_num: &str,
+        head_rev: &str,
+        description: &str,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        let repo = open_gix(bare_dir)?;
+        let base_oid = resolve_commit_oid(&repo, Some(&patch.base_branch))?
+            .ok_or_else(|| {
+                VecoError::NotFound(format!("base branch not found: {}", patch.base_branch))
+            })?
+            .to_string();
+        let head_oid = resolve_commit_oid(&repo, Some(head_rev))?
+            .ok_or_else(|| VecoError::NotFound(format!("head revision not found: {head_rev}")))?
+            .to_string();
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::Revision {
+                base_oid,
+                head_oid,
+                description: description.to_string(),
+            },
+            author,
+        )?;
+        Self::get_patch(bare_dir, &patch.id)
+    }
+
+    /// Merges a patch into its target base branch (merge, squash, or rebase) and records COB merge op.
+    pub fn merge_patch(
+        bare_dir: &Path,
+        id_or_num: &str,
+        strategy: MergeStrategy,
+        author: &CommitAuthor,
+        requirements: BranchRequirements,
+        ci_statuses: Vec<CiStatusRecord>,
+    ) -> Result<(Patch, MergeResult)> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        if patch.state == PatchState::Merged {
+            return Err(VecoError::Conflict("patch is already merged".into()));
+        }
+        if patch.state == PatchState::Archived {
+            return Err(VecoError::Conflict(
+                "cannot merge a closed/archived patch".into(),
+            ));
+        }
+
+        let approvals = patch.approval_count();
+        let message = format!("Merge patch #{}: {}", patch.number, patch.title);
+        let merge_res = merge_branches(
+            bare_dir,
+            &MergeRequest {
+                base_branch: patch.base_branch.clone(),
+                head_rev: patch.head_oid.clone(),
+                strategy,
+                message,
+                author: author.clone(),
+                expected_base_oid: None,
+                requirements,
+                approvals,
+                ci_statuses,
+            },
+        )?;
+
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::Merge {
+                commit_oid: merge_res.commit_oid.clone(),
+                strategy,
+            },
+            author,
+        )?;
+        let updated = Self::get_patch(bare_dir, &patch.id)?;
+        Ok((updated, merge_res))
+    }
+
+    /// Transitions a patch lifecycle state (`open`, `draft`, `archived`).
+    pub fn set_patch_state(
+        bare_dir: &Path,
+        id_or_num: &str,
+        state: PatchState,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::Lifecycle { state },
+            author,
+        )?;
+        Self::get_patch(bare_dir, &patch.id)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Git COB DAG materialization & atomic ref appends
+// -----------------------------------------------------------------------------
+
+fn normalize_tags(items: Vec<String>) -> Vec<String> {
+    let set: BTreeSet<String> = items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    set.into_iter().collect()
+}
+
+fn load_all_issues(bare_dir: &Path) -> Result<Vec<Issue>> {
+    let prefix = format!("refs/cobs/{ISSUE_TYPE_NAME}/");
+    let refs = list_cob_refs(bare_dir, &prefix)?;
+    let mut issues = Vec::new();
+    for (root_id, tip_oid) in refs {
+        if let Ok(issue) = materialize_issue(bare_dir, &root_id, tip_oid) {
+            issues.push(issue);
+        }
+    }
+    issues.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    for (idx, issue) in issues.iter_mut().enumerate() {
+        issue.number = (idx + 1) as u64;
+    }
+    Ok(issues)
+}
+
+fn load_all_patches(bare_dir: &Path) -> Result<Vec<Patch>> {
+    let prefix = format!("refs/cobs/{PATCH_TYPE_NAME}/");
+    let refs = list_cob_refs(bare_dir, &prefix)?;
+    let mut patches = Vec::new();
+    for (root_id, tip_oid) in refs {
+        if let Ok(patch) = materialize_patch(bare_dir, &root_id, tip_oid) {
+            patches.push(patch);
+        }
+    }
+    patches.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    for (idx, patch) in patches.iter_mut().enumerate() {
+        patch.number = (idx + 1) as u64;
+    }
+    Ok(patches)
+}
+
+fn list_cob_refs(bare_dir: &Path, prefix: &str) -> Result<Vec<(String, gix::ObjectId)>> {
+    let repo = open_gix(bare_dir)?;
+    let refs = repo
+        .references()
+        .map_err(|e| VecoError::Radicle(format!("failed to list COB refs: {e}")))?;
+    let iter = refs
+        .prefixed(prefix)
+        .map_err(|e| VecoError::Radicle(format!("failed to scan prefix {prefix}: {e}")))?;
+
+    let mut out = Vec::new();
+    for item in iter {
+        let Ok(mut r) = item else { continue };
+        let full = r.name().as_bstr().to_str_lossy().into_owned();
+        let Some(root_id) = full.strip_prefix(prefix) else {
+            continue;
+        };
+        let Ok(commit) = r.peel_to_commit() else {
+            continue;
+        };
+        out.push((root_id.to_string(), commit.id));
+    }
+    Ok(out)
+}
+
+struct CobCommitEvent<T> {
+    oid: String,
+    author: String,
+    timestamp: DateTime<Utc>,
+    op: T,
+}
+
+fn read_cob_dag<T: for<'de> Deserialize<'de>>(
+    bare_dir: &Path,
+    tip_oid: gix::ObjectId,
+) -> Result<Vec<CobCommitEvent<T>>> {
+    let repo = open_gix(bare_dir)?;
+    let walk = repo
+        .rev_walk([tip_oid])
+        .all()
+        .map_err(|e| VecoError::Radicle(format!("COB rev_walk failed: {e}")))?;
+
+    let mut events = Vec::new();
+    for item in walk {
+        let info = item.map_err(|e| VecoError::Radicle(e.to_string()))?;
+        let commit = info
+            .object()
+            .map_err(|e| VecoError::Radicle(e.to_string()))?;
+        let ci = crate::git::read::commit_to_info(&commit)?;
+        let tree = commit
+            .tree()
+            .map_err(|e| VecoError::Radicle(e.to_string()))?;
+        let Some(entry) = tree
+            .lookup_entry_by_path("0")
+            .map_err(|e| VecoError::Radicle(e.to_string()))?
+        else {
+            continue;
+        };
+        let blob = entry
+            .object()
+            .map_err(|e| VecoError::Radicle(e.to_string()))?
+            .into_blob();
+        let op: T = serde_json::from_slice(&blob.data)?;
+        events.push(CobCommitEvent {
+            oid: ci.oid,
+            author: ci.author_name,
+            timestamp: ci.authored_at,
+            op,
+        });
+    }
+    // Replay oldest-first (CRDT topological order).
+    events.reverse();
+    Ok(events)
+}
+
+fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> Result<Issue> {
+    let events: Vec<CobCommitEvent<IssueOp>> = read_cob_dag(bare_dir, tip_oid)?;
+    let first = events
+        .first()
+        .ok_or_else(|| VecoError::Radicle(format!("empty issue COB DAG: {root_id}")))?;
+
+    let mut title = String::new();
+    let mut description = String::new();
+    let mut state = IssueState::Open;
+    let mut labels = BTreeSet::new();
+    let mut assignees = BTreeSet::new();
+    let mut comments = Vec::new();
+    let created_at = first.timestamp;
+    let author = first.author.clone();
+    let mut updated_at = created_at;
+
+    for ev in events {
+        updated_at = ev.timestamp.max(updated_at);
+        match ev.op {
+            IssueOp::Create {
+                title: t,
+                description: d,
+                labels: ls,
+                assignees: asg,
+            } => {
+                title = t;
+                description = d;
+                labels.extend(ls);
+                assignees.extend(asg);
+            }
+            IssueOp::Edit {
+                title: t,
+                description: d,
+            } => {
+                if let Some(t) = t {
+                    title = t;
+                }
+                if let Some(d) = d {
+                    description = d;
+                }
+            }
+            IssueOp::Comment { body, reply_to } => {
+                comments.push(CobComment {
+                    id: ev.oid,
+                    author: ev.author,
+                    body,
+                    reply_to,
+                    created_at: ev.timestamp,
+                });
+            }
+            IssueOp::Label { add, remove } => {
+                for l in add {
+                    labels.insert(l);
+                }
+                for l in remove {
+                    labels.remove(&l);
+                }
+            }
+            IssueOp::Assign { add, remove } => {
+                for a in add {
+                    assignees.insert(a);
+                }
+                for a in remove {
+                    assignees.remove(&a);
+                }
+            }
+            IssueOp::Lifecycle { state: st } => {
+                state = st;
+            }
+        }
+    }
+
+    Ok(Issue {
+        id: root_id.to_string(),
+        short_id: root_id.chars().take(7).collect(),
+        number: 0,
+        title,
+        description,
+        state,
+        author,
+        labels: labels.into_iter().collect(),
+        assignees: assignees.into_iter().collect(),
+        comments,
+        created_at,
+        updated_at,
+        cob_head_oid: tip_oid.to_string(),
+    })
+}
+
+fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> Result<Patch> {
+    let events: Vec<CobCommitEvent<PatchOp>> = read_cob_dag(bare_dir, tip_oid)?;
+    let first = events
+        .first()
+        .ok_or_else(|| VecoError::Radicle(format!("empty patch COB DAG: {root_id}")))?;
+
+    let mut title = String::new();
+    let mut description = String::new();
+    let mut state = PatchState::Open;
+    let mut base_branch = String::new();
+    let mut head_branch = String::new();
+    let mut base_oid = String::new();
+    let mut head_oid = String::new();
+    let mut labels = BTreeSet::new();
+    let mut revisions = Vec::new();
+    let mut reviews = Vec::new();
+    let mut comments = Vec::new();
+    let mut merges = Vec::new();
+    let created_at = first.timestamp;
+    let author = first.author.clone();
+    let mut updated_at = created_at;
+
+    for ev in events {
+        updated_at = ev.timestamp.max(updated_at);
+        match ev.op {
+            PatchOp::Create {
+                title: t,
+                description: d,
+                base_branch: bb,
+                head_branch: hb,
+                base_oid: bo,
+                head_oid: ho,
+                labels: ls,
+                draft,
+            } => {
+                title = t;
+                description = d.clone();
+                base_branch = bb;
+                head_branch = hb;
+                base_oid = bo.clone();
+                head_oid = ho.clone();
+                labels.extend(ls);
+                if draft {
+                    state = PatchState::Draft;
+                }
+                revisions.push(PatchRevision {
+                    id: ev.oid,
+                    author: ev.author,
+                    base_oid: bo,
+                    head_oid: ho,
+                    description: d,
+                    created_at: ev.timestamp,
+                });
+            }
+            PatchOp::Revision {
+                base_oid: bo,
+                head_oid: ho,
+                description: d,
+            } => {
+                base_oid = bo.clone();
+                head_oid = ho.clone();
+                revisions.push(PatchRevision {
+                    id: ev.oid,
+                    author: ev.author,
+                    base_oid: bo,
+                    head_oid: ho,
+                    description: d,
+                    created_at: ev.timestamp,
+                });
+            }
+            PatchOp::Comment { body, reply_to } => {
+                comments.push(CobComment {
+                    id: ev.oid,
+                    author: ev.author,
+                    body,
+                    reply_to,
+                    created_at: ev.timestamp,
+                });
+            }
+            PatchOp::Review {
+                revision_id,
+                verdict,
+                summary,
+            } => {
+                reviews.push(PatchReview {
+                    id: ev.oid,
+                    revision_id,
+                    reviewer: ev.author,
+                    verdict,
+                    summary,
+                    created_at: ev.timestamp,
+                });
+            }
+            PatchOp::Merge {
+                commit_oid,
+                strategy,
+            } => {
+                state = PatchState::Merged;
+                merges.push(PatchMergeRecord {
+                    commit_oid,
+                    strategy,
+                    merged_by: ev.author,
+                    merged_at: ev.timestamp,
+                });
+            }
+            PatchOp::Lifecycle { state: st } => {
+                state = st;
+            }
+        }
+    }
+
+    Ok(Patch {
+        id: root_id.to_string(),
+        short_id: root_id.chars().take(7).collect(),
+        number: 0,
+        title,
+        description,
+        state,
+        author,
+        base_branch,
+        head_branch,
+        base_oid,
+        head_oid,
+        labels: labels.into_iter().collect(),
+        revisions,
+        reviews,
+        comments,
+        merges,
+        created_at,
+        updated_at,
+        cob_head_oid: tip_oid.to_string(),
+    })
+}
+
+fn append_cob_op<T: Serialize>(
+    bare_dir: &Path,
+    type_name: &str,
+    root_id: &str,
+    op: &T,
+    author: &CommitAuthor,
+) -> Result<String> {
+    let full_ref = format!("refs/cobs/{type_name}/{root_id}");
+    // Retry CAS append up to 3 times under concurrent updates.
+    for _ in 0..3 {
+        let repo = open_gix(bare_dir)?;
+        let current = resolve_exact_ref(&repo, &full_ref)?
+            .ok_or_else(|| VecoError::NotFound(format!("COB ref not found: {full_ref}")))?;
+        let new_oid = write_cob_commit(bare_dir, type_name, Some(&current), op, author)?;
+        match update_ref_cas(bare_dir, &full_ref, &new_oid, &current) {
+            Ok(()) => return Ok(new_oid),
+            Err(VecoError::Conflict(_)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(VecoError::Conflict(format!(
+        "concurrent COB update conflict on {full_ref}"
+    )))
+}
+
+fn write_cob_commit<T: Serialize>(
+    bare_dir: &Path,
+    type_name: &str,
+    parent_oid: Option<&str>,
+    op: &T,
+    author: &CommitAuthor,
+) -> Result<String> {
+    let manifest_bytes = serde_json::to_vec(&CobManifest {
+        type_name: type_name.to_string(),
+        version: 1,
+    })?;
+    let op_bytes = serde_json::to_vec(op)?;
+
+    let manifest_oid = hash_blob(bare_dir, &manifest_bytes)?;
+    let op_oid = hash_blob(bare_dir, &op_bytes)?;
+
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(bare_dir)
+        .arg("mktree")
+        .arg("-z")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        write!(stdin, "100644 blob {op_oid}\t0\0")?;
+        write!(stdin, "100644 blob {manifest_oid}\tmanifest\0")?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(VecoError::Radicle(format!(
+            "COB mktree failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let tree_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let parents: Vec<&str> = parent_oid.into_iter().collect();
+    commit_tree(
+        bare_dir,
+        &tree_oid,
+        &parents,
+        &format!("radicle-cob: {type_name}"),
+        author,
+    )
+}
+
+fn hash_blob(bare_dir: &Path, bytes: &[u8]) -> Result<String> {
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(bare_dir)
+        .arg("hash-object")
+        .arg("-w")
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(bytes)?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(VecoError::Radicle(format!(
+            "COB hash-object failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}

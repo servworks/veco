@@ -2,6 +2,7 @@
 
 pub mod acl;
 pub mod git;
+pub mod radicle;
 
 use std::fs;
 use std::path::PathBuf;
@@ -102,6 +103,12 @@ pub enum Command {
     Release(git::ReleaseCmd),
     /// Manage repository wiki pages.
     Wiki(git::WikiCmd),
+    /// Manage native Radicle issues (`xyz.radicle.issue`).
+    Issue(radicle::IssueCmd),
+    /// Manage native Radicle patches (`xyz.radicle.patch`).
+    Patch(radicle::PatchCmd),
+    /// Manage Radicle P2P publication, sync, seeds, and delegates.
+    Rad(radicle::RadCmd),
 }
 
 // -----------------------------------------------------------------------------
@@ -577,7 +584,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     let store = StateStore::open(&cfg.state_dir)?;
     let auth = AuthService::new(store.clone());
     let bus = EventBus::default();
-    let repos = RepoManager::new(cfg.clone(), store.clone(), bus);
+    let repos = RepoManager::new(cfg.clone(), store.clone(), bus.clone());
     let actor = cli
         .acting_user
         .clone()
@@ -605,6 +612,9 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Search(args) => git::handle_search(args, &cfg, &store, cli.json),
         Command::Release(cmd) => git::handle_release(cmd, &cfg, &actor, cli.json),
         Command::Wiki(cmd) => git::handle_wiki(cmd, &cfg, &repos, &actor, cli.json),
+        Command::Issue(cmd) => radicle::handle_issue(cmd, &cfg, &store, &bus, &actor, cli.json),
+        Command::Patch(cmd) => radicle::handle_patch(cmd, &cfg, &store, &bus, &actor, cli.json),
+        Command::Rad(cmd) => radicle::handle_rad(cmd, &cfg, &store, cli.json),
     }
 }
 
