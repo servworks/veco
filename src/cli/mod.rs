@@ -497,6 +497,31 @@ pub enum RepoAction {
         /// Repository path.
         path: String,
     },
+    /// Show aggregated repository summary (branches, tags, languages, README, issues/patches, CI).
+    Summary {
+        /// Repository path.
+        path: String,
+    },
+    /// Update repository settings (`description`, visibility, `default_branch`, `topics`).
+    Settings {
+        /// Repository path.
+        path: String,
+        /// New description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Mark repository as private.
+        #[arg(long)]
+        private: bool,
+        /// Mark repository as public.
+        #[arg(long, conflicts_with = "private")]
+        public: bool,
+        /// Set default branch.
+        #[arg(long)]
+        default_branch: Option<String>,
+        /// Comma-separated repository topics.
+        #[arg(long)]
+        topics: Option<String>,
+    },
     /// Move or rename a repository.
     Mv {
         /// Source repository path.
@@ -696,23 +721,66 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result<()> {
     let state = crate::http::AppState::new(cfg.clone(), store.clone(), bus.clone());
 
-    // Start all integral in-process background workers connected via EventBus.
-    let _rad_task = state.radicle.clone().spawn_event_listener(bus.clone());
-    let _mirror_task =
+    let rad_task = state.radicle.clone().spawn_event_listener(bus.clone());
+    let mirror_task =
         crate::mirror::MirrorEngine::new(cfg.clone(), store.clone()).spawn_workers(bus.clone());
-    let _webhook_task = crate::webhooks::WebhookEngine::new(cfg.clone(), store.clone())
+    let webhook_task = crate::webhooks::WebhookEngine::new(cfg.clone(), store.clone())
         .spawn_event_listener(bus.clone());
-    let _ci_task = crate::ci::CiEngine::new(cfg.clone(), store.clone(), bus.clone())
+    let ci_task = crate::ci::CiEngine::new(cfg.clone(), store.clone(), bus.clone())
         .spawn_event_listener(bus.clone());
-    let _maint_task = crate::maint::spawn_scheduler(cfg.clone(), store.clone());
+    let maint_task = crate::maint::spawn_scheduler(cfg.clone(), store.clone());
 
     let http_listener = tokio::net::TcpListener::bind(&cfg.server.http_addr).await?;
     let ssh_server = crate::ssh::VecoSshServer::new(cfg.clone(), store, bus);
     let unix_sock = cfg.server.unix_socket.clone();
     let unix_state = state.clone();
+
+    let (stop_tx, mut stop_rx_http) = tokio::sync::watch::channel(false);
+    let mut stop_rx_unix = stop_tx.subscribe();
+    let mut stop_rx_ssh = stop_tx.subscribe();
+
+    let sig_tx = stop_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown signal received, draining veco services");
+        let _ = sig_tx.send(true);
+    });
+
+    let http_shutdown = async move {
+        let _ = stop_rx_http.wait_for(|v| *v).await;
+    };
+    let ssh_task = async move {
+        tokio::select! {
+            res = ssh_server.serve() => res,
+            _ = stop_rx_ssh.wait_for(|v| *v) => Ok(()),
+        }
+    };
 
     tracing::info!(
         http = %cfg.server.http_addr,
@@ -722,22 +790,38 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     );
 
     #[cfg(unix)]
-    {
+    let serve_res = {
+        let unix_shutdown = async move {
+            let _ = stop_rx_unix.wait_for(|v| *v).await;
+        };
         tokio::try_join!(
-            crate::http::serve_tcp(state, http_listener),
-            crate::http::serve_unix(unix_state, &unix_sock),
-            ssh_server.serve(),
-        )?;
-    }
+            crate::http::serve_tcp_with_shutdown(state, http_listener, http_shutdown),
+            crate::http::serve_unix_with_shutdown(unix_state, &unix_sock, unix_shutdown),
+            ssh_task,
+        )
+        .map(|_| ())
+    };
     #[cfg(not(unix))]
-    {
-        let _ = (unix_sock, unix_state);
+    let serve_res = {
+        let _ = (unix_sock, unix_state, stop_rx_unix);
         tokio::try_join!(
-            crate::http::serve_tcp(state, http_listener),
-            ssh_server.serve(),
-        )?;
-    }
-    Ok(())
+            crate::http::serve_tcp_with_shutdown(state, http_listener, http_shutdown),
+            ssh_task,
+        )
+        .map(|_| ())
+    };
+
+    let _ = stop_tx.send(true);
+    signal_task.abort();
+    rad_task.abort();
+    mirror_task.abort();
+    webhook_task.abort();
+    ci_task.abort();
+    maint_task.abort();
+    #[cfg(unix)]
+    let _ = fs::remove_file(&cfg.server.unix_socket);
+
+    serve_res
 }
 
 async fn try_run_remote(
@@ -1303,6 +1387,93 @@ fn handle_repo(
             println!("archived: {}", rec.archived);
             println!("branch:   {}", rec.default_branch);
             println!("stars:    {}", rec.stars.len());
+            Ok(())
+        }
+        RepoAction::Summary { path } => {
+            let rp = RepoPath::parse(&path)?;
+            let rec = store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let bare = rp.bare_disk_path(repos.repos_dir());
+            let summary = crate::git::summary::build_repo_summary(&bare, rec)?;
+            if json {
+                return emit_json(&summary);
+            }
+            println!("repo:      {}", summary.repo.path);
+            println!(
+                "refs:      {} branches, {} tags ({} commits on {})",
+                summary.branch_count,
+                summary.tag_count,
+                summary.commit_count,
+                summary.repo.default_branch
+            );
+            println!(
+                "cobs:      {} open issues, {} open patches",
+                summary.open_issues, summary.open_patches
+            );
+            if !summary.languages.is_empty() {
+                let langs: Vec<String> = summary
+                    .languages
+                    .iter()
+                    .take(5)
+                    .map(|l| format!("{} ({:.1}%)", l.language, l.percentage))
+                    .collect();
+                println!("languages: {}", langs.join(", "));
+            }
+            if let Some(ref rel) = summary.latest_release {
+                println!("release:   {} ({})", rel.tag, rel.title);
+            }
+            if let Some(ref name) = summary.readme_path {
+                println!("readme:    {name}");
+            }
+            Ok(())
+        }
+        RepoAction::Settings {
+            path,
+            description,
+            private,
+            public,
+            default_branch,
+            topics,
+        } => {
+            let rp = RepoPath::parse(&path)?;
+            let rec = store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            if let Some(ref br) = default_branch {
+                let bare = rp.bare_disk_path(repos.repos_dir());
+                let _ = std::process::Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&bare)
+                    .args(["symbolic-ref", "HEAD", &format!("refs/heads/{br}")])
+                    .output();
+            }
+            let updated = store.update_repo(rec.uuid, |r| {
+                if let Some(ref d) = description {
+                    r.description = d.clone();
+                }
+                if private {
+                    r.private = true;
+                } else if public {
+                    r.private = false;
+                }
+                if let Some(ref br) = default_branch {
+                    r.default_branch = br.clone();
+                }
+                if let Some(ref t) = topics {
+                    r.topics = t
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect();
+                }
+                Ok(())
+            })?;
+            if json {
+                return emit_json(&updated);
+            }
+            println!("updated settings for {}", updated.path);
             Ok(())
         }
         RepoAction::Mv { src, dst } => {

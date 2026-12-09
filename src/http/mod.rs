@@ -204,9 +204,38 @@ pub async fn serve_tcp(state: AppState, listener: tokio::net::TcpListener) -> Re
         .map_err(|e| VecoError::Internal(format!("HTTP TCP server error: {e}")))
 }
 
+/// Serves the HTTP API and Smart HTTP Git over a TCP listener with graceful shutdown.
+pub async fn serve_tcp_with_shutdown<F>(
+    state: AppState,
+    listener: tokio::net::TcpListener,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let app = build_router(state, false);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|e| VecoError::Internal(format!("HTTP TCP server error: {e}")))
+}
+
 /// Serves the HTTP JSON API over a local Unix domain socket.
 #[cfg(unix)]
 pub async fn serve_unix(state: AppState, socket_path: &Path) -> Result<()> {
+    serve_unix_with_shutdown(state, socket_path, std::future::pending()).await
+}
+
+/// Serves the HTTP JSON API over a local Unix domain socket with graceful shutdown and socket cleanup.
+#[cfg(unix)]
+pub async fn serve_unix_with_shutdown<F>(
+    state: AppState,
+    socket_path: &Path,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -219,7 +248,10 @@ pub async fn serve_unix(state: AppState, socket_path: &Path) -> Result<()> {
         let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o660));
     }
     let app = build_router(state, true);
-    axum::serve(listener, app)
+    let res = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
         .await
-        .map_err(|e| VecoError::Internal(format!("HTTP Unix server error: {e}")))
+        .map_err(|e| VecoError::Internal(format!("HTTP Unix server error: {e}")));
+    let _ = fs::remove_file(socket_path);
+    res
 }

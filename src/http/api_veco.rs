@@ -21,6 +21,7 @@ use crate::git::read::{
     list_tree, read_blob,
 };
 use crate::git::search::{SearchOptions, SearchTarget, search_repos};
+use crate::git::summary::build_repo_summary;
 use crate::git::write::{
     CommitAuthor, FileWriteRequest, create_branch, create_release, create_tag, delete_branch,
     delete_file_in_bare_repo, delete_release, delete_tag, list_releases, wiki_delete, wiki_get,
@@ -29,7 +30,10 @@ use crate::git::write::{
 use crate::http::{ApiError, AppState, ViaUnixSocket, extract_principal};
 use crate::path::{NamespacePath, RepoPath};
 use crate::radicle::{CobStore, IssueState, NewPatchRequest, PatchState, ReviewVerdict};
-use crate::store::{OrgRole, OrgVisibility, TeamPermission, TokenScope};
+use crate::store::{
+    MirrorDirection, OrgRole, OrgVisibility, SshKeyKind, TeamPermission, TokenScope,
+};
+use uuid::Uuid;
 
 /// Builds the full `/api/v1/veco/*` JSON API router.
 pub fn router() -> Router<AppState> {
@@ -42,17 +46,50 @@ pub fn router() -> Router<AppState> {
             "/api/v1/veco/users/{username}",
             get(get_user).delete(delete_user),
         )
+        .route(
+            "/api/v1/veco/users/{username}/keys",
+            get(list_user_keys).post(add_user_key),
+        )
+        .route(
+            "/api/v1/veco/users/{username}/keys/{id}",
+            delete(delete_user_key),
+        )
+        .route("/api/v1/veco/ssh-keys/{id}", delete(delete_ssh_key_by_id))
+        .route(
+            "/api/v1/veco/deploy-keys/{id}",
+            delete(delete_deploy_key_by_id),
+        )
         .route("/api/v1/veco/tokens", get(list_tokens).post(create_token))
         .route("/api/v1/veco/tokens/{id}", delete(revoke_token))
         .route("/api/v1/veco/orgs", get(list_orgs).post(create_org))
         .route("/api/v1/veco/orgs/{name}", get(get_org).delete(delete_org))
         .route("/api/v1/veco/orgs/{name}/members", post(add_org_member))
+        .route(
+            "/api/v1/veco/orgs/{name}/members/{username}",
+            delete(remove_org_member),
+        )
         .route("/api/v1/veco/orgs/{name}/teams", post(create_org_team))
+        .route(
+            "/api/v1/veco/orgs/{name}/teams/{team}",
+            delete(delete_org_team),
+        )
+        .route(
+            "/api/v1/veco/orgs/{name}/teams/{team}/members",
+            post(add_org_team_member),
+        )
+        .route(
+            "/api/v1/veco/orgs/{name}/teams/{team}/members/{username}",
+            delete(remove_org_team_member),
+        )
         .route("/api/v1/veco/repos", get(list_repos).post(create_repo))
         .route("/api/v1/veco/trash", get(list_trash))
         .route("/api/v1/veco/trash/{id}/restore", post(restore_trash))
         .route("/api/v1/veco/trash/{id}/purge", delete(purge_trash))
-        .route("/api/v1/veco/folders", get(list_folders).post(mkdir_folder))
+        .route(
+            "/api/v1/veco/folders",
+            get(list_folders).post(mkdir_folder).delete(rm_folder),
+        )
+        .route("/api/v1/veco/folders/mv", post(mv_folder))
         .route("/api/v1/veco/acl/check", post(acl_check))
         .route(
             "/api/v1/veco/acl/policy",
@@ -61,6 +98,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/veco/acl/audit", get(acl_audit))
         .route("/api/v1/veco/search", get(code_search))
         .route("/api/v1/veco/rad/status", get(rad_status))
+        .route("/api/v1/veco/rad/seeds", get(rad_seeds))
+        .route("/api/v1/veco/rad/nid", get(rad_nid))
+        .route("/api/v1/veco/mirrors", get(list_all_mirrors))
         .route("/api/v1/veco/doctor", get(doctor_check))
         .route("/api/v1/veco/stats", get(storage_stats))
         .route(
@@ -216,6 +256,141 @@ async fn delete_user(
     require_admin(&state, &headers, via_unix.0)?;
     let u = state.store.delete_user(&username)?;
     Ok(Json(serde_json::to_value(u)?))
+}
+
+#[derive(Deserialize)]
+struct AddSshKeyReq {
+    #[serde(default = "default_key_title")]
+    title: String,
+    key: String,
+}
+
+fn default_key_title() -> String {
+    "default".to_string()
+}
+
+fn require_self_or_admin(caller: &Principal, username: &str) -> Result<()> {
+    if caller.is_admin() {
+        return Ok(());
+    }
+    match caller.username() {
+        Some(me) if me.eq_ignore_ascii_case(username) => Ok(()),
+        Some(_) => Err(VecoError::Forbidden(
+            "cannot manage another user's SSH keys".into(),
+        )),
+        None => Err(VecoError::Unauthorized("authentication required".into())),
+    }
+}
+
+async fn list_user_keys(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    require_self_or_admin(&caller, &username)?;
+    let keys: Vec<_> = state
+        .store
+        .list_ssh_keys()?
+        .into_iter()
+        .filter(|k| {
+            matches!(&k.kind, SshKeyKind::User { username: u } if u.eq_ignore_ascii_case(&username))
+        })
+        .collect();
+    Ok(Json(serde_json::to_value(keys)?))
+}
+
+async fn add_user_key(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<AddSshKeyReq>,
+) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    require_self_or_admin(&caller, &username)?;
+    let rec = state
+        .auth
+        .add_user_ssh_key(&username, &req.title, &req.key)?;
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(rec)?)))
+}
+
+async fn delete_user_key(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Path((username, id)): Path<(String, String)>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    require_self_or_admin(&caller, &username)?;
+    let target = state
+        .store
+        .list_ssh_keys()?
+        .into_iter()
+        .find(|k| {
+            (k.id.to_string() == id || k.fingerprint == id)
+                && matches!(&k.kind, SshKeyKind::User { username: u } if u.eq_ignore_ascii_case(&username))
+        })
+        .ok_or_else(|| VecoError::NotFound(format!("SSH key not found: {id}")))?;
+    let removed = state.store.delete_ssh_key(&target.id.to_string())?;
+    Ok(Json(serde_json::to_value(removed)?))
+}
+
+async fn delete_ssh_key_by_id(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    let target = state
+        .store
+        .list_ssh_keys()?
+        .into_iter()
+        .find(|k| k.id.to_string() == id || k.fingerprint == id)
+        .ok_or_else(|| VecoError::NotFound(format!("SSH key not found: {id}")))?;
+    match &target.kind {
+        SshKeyKind::User { username } => require_self_or_admin(&caller, username)?,
+        SshKeyKind::Deploy { repo_uuid, .. } => {
+            let rec = state
+                .store
+                .get_repo_by_uuid(*repo_uuid)?
+                .ok_or_else(|| VecoError::NotFound("owning repository not found".into()))?;
+            let rp = RepoPath::parse(&rec.path)?;
+            authorize(&state, &caller, "repo:admin", &rp, None)?;
+        }
+    }
+    let removed = state.store.delete_ssh_key(&target.id.to_string())?;
+    Ok(Json(serde_json::to_value(removed)?))
+}
+
+async fn delete_deploy_key_by_id(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    let target = state
+        .store
+        .list_ssh_keys()?
+        .into_iter()
+        .find(|k| {
+            (k.id.to_string() == id || k.fingerprint == id)
+                && matches!(k.kind, SshKeyKind::Deploy { .. })
+        })
+        .ok_or_else(|| VecoError::NotFound(format!("deploy key not found: {id}")))?;
+    if let SshKeyKind::Deploy { repo_uuid, .. } = target.kind {
+        let rec = state
+            .store
+            .get_repo_by_uuid(repo_uuid)?
+            .ok_or_else(|| VecoError::NotFound("owning repository not found".into()))?;
+        let rp = RepoPath::parse(&rec.path)?;
+        authorize(&state, &caller, "repo:admin", &rp, None)?;
+    }
+    let removed = state.store.delete_ssh_key(&target.id.to_string())?;
+    Ok(Json(serde_json::to_value(removed)?))
 }
 
 #[derive(Deserialize)]
@@ -442,6 +617,56 @@ async fn create_org_team(
         req.permission,
     )?;
     Ok((StatusCode::CREATED, Json(serde_json::to_value(team)?)))
+}
+
+async fn remove_org_member(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Path((name, username)): Path<(String, String)>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0)?;
+    let org = state.store.remove_org_member(&name, &username)?;
+    Ok(Json(serde_json::to_value(org)?))
+}
+
+async fn delete_org_team(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Path((name, team)): Path<(String, String)>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0)?;
+    let removed = state.store.delete_org_team(&name, &team)?;
+    Ok(Json(serde_json::to_value(removed)?))
+}
+
+#[derive(Deserialize)]
+struct TeamMemberReq {
+    username: String,
+}
+
+async fn add_org_team_member(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Path((name, team)): Path<(String, String)>,
+    Json(req): Json<TeamMemberReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0)?;
+    let updated = state.store.add_team_member(&name, &team, &req.username)?;
+    Ok(Json(serde_json::to_value(updated)?))
+}
+
+async fn remove_org_team_member(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Path((name, team, username)): Path<(String, String, String)>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0)?;
+    let updated = state.store.remove_team_member(&name, &team, &username)?;
+    Ok(Json(serde_json::to_value(updated)?))
 }
 
 // -----------------------------------------------------------------------------
@@ -712,6 +937,51 @@ async fn mkdir_folder(
     ))
 }
 
+#[derive(Deserialize)]
+struct MoveFolderReq {
+    src: String,
+    dst: String,
+}
+
+async fn mv_folder(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Json(req): Json<MoveFolderReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let from = NamespacePath::parse(&req.src)?;
+    let to = NamespacePath::parse(&req.dst)?;
+    let src_rp = RepoPath::parse(&format!("{}/placeholder", from.canonical()))?;
+    let dst_rp = RepoPath::parse(&format!("{}/placeholder", to.canonical()))?;
+    authorize(&state, &principal, "folder:move", &src_rp, None)?;
+    authorize(&state, &principal, "folder:create", &dst_rp, None)?;
+    let moved_repos = state.repos.folder_mv(&from, &to)?;
+    Ok(Json(json!({
+        "from": from.canonical(),
+        "to": to.canonical(),
+        "moved_repos": moved_repos,
+    })))
+}
+
+async fn rm_folder(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+    Query(q): Query<FolderQuery>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let raw = q
+        .path
+        .as_deref()
+        .ok_or_else(|| VecoError::InvalidInput("missing ?path=<folder>".into()))?;
+    let ns = NamespacePath::parse(raw)?;
+    let synthetic_rp = RepoPath::parse(&format!("{}/placeholder", ns.canonical()))?;
+    authorize(&state, &principal, "folder:delete", &synthetic_rp, None)?;
+    state.repos.folder_rm(&ns)?;
+    Ok(Json(json!({ "removed": ns.canonical() })))
+}
+
 // -----------------------------------------------------------------------------
 // ACL, Search, Radicle Global
 // -----------------------------------------------------------------------------
@@ -915,6 +1185,50 @@ async fn rad_status(
     }
 }
 
+async fn rad_seeds(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    if matches!(caller, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    }
+    Ok(Json(serde_json::to_value(
+        &state.config.radicle.default_seeds,
+    )?))
+}
+
+async fn rad_nid(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    if matches!(caller, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    }
+    Ok(Json(json!({ "nid": state.radicle.nid()? })))
+}
+
+async fn list_all_mirrors(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
+    let mut visible = Vec::new();
+    for (repo_path, link) in eng.list_mirrors(None)? {
+        if let Ok(rp) = RepoPath::parse(&repo_path)
+            && authorize(&state, &caller, "mirror:admin", &rp, None).is_ok()
+        {
+            visible.push((repo_path, link));
+        }
+    }
+    Ok(Json(serde_json::to_value(visible)?))
+}
+
 async fn doctor_check(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
@@ -992,7 +1306,6 @@ async fn repo_ops_get(
                 .store
                 .get_repo_by_path(&rp)?
                 .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
-            // Redact mirror and webhook config unless caller has admin rights on the repo.
             if authorize(&state, &principal, "webhook:admin", &rp, None).is_err() {
                 rec.webhooks.clear();
             }
@@ -1000,6 +1313,35 @@ async fn repo_ops_get(
                 rec.mirrors.clear();
             }
             Ok(Json(rec).into_response())
+        }
+        "summary" => {
+            let mut rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            if authorize(&state, &principal, "webhook:admin", &rp, None).is_err() {
+                rec.webhooks.clear();
+            }
+            if authorize(&state, &principal, "mirror:admin", &rp, None).is_err() {
+                rec.mirrors.clear();
+            }
+            Ok(Json(build_repo_summary(&bare, rec)?).into_response())
+        }
+        "deploy-keys" => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let keys: Vec<_> = state
+                .store
+                .list_ssh_keys()?
+                .into_iter()
+                .filter(
+                    |k| matches!(k.kind, SshKeyKind::Deploy { repo_uuid, .. } if repo_uuid == rec.uuid),
+                )
+                .collect();
+            Ok(Json(keys).into_response())
         }
         "branches" => Ok(Json(list_branches(&bare)?).into_response()),
         "tags" => Ok(Json(list_tags(&bare)?).into_response()),
@@ -1102,6 +1444,12 @@ async fn repo_ops_get(
             };
             Ok(Json(CobStore::list_patches(&bare, filter)?).into_response())
         }
+        "patches/diff" => {
+            let id =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
+            Ok(Json(CobStore::diff_patch(&bare, id)?).into_response())
+        }
         "rad" => Ok(Json(state.radicle.status(Some(&rp))?).into_response()),
         "mirrors" => {
             authorize(&state, &principal, "mirror:admin", &rp, None)?;
@@ -1113,6 +1461,16 @@ async fn repo_ops_get(
             let eng =
                 crate::webhooks::WebhookEngine::new(state.config.clone(), state.store.clone());
             Ok(Json(eng.list_webhooks(&rp)?).into_response())
+        }
+        "webhooks/deliveries" => {
+            authorize(&state, &principal, "webhook:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let eng =
+                crate::webhooks::WebhookEngine::new(state.config.clone(), state.store.clone());
+            Ok(Json(eng.list_deliveries(Some(rec.uuid), q.limit.unwrap_or(50))?).into_response())
         }
         "ci" => {
             let eng = crate::ci::CiEngine::new(
@@ -1260,6 +1618,63 @@ async fn repo_ops_post(
             publish_api_cob(&state, &rp, "issue", &issue.id, "comment", &actor);
             Ok(Json(serde_json::to_value(issue)?))
         }
+        "issues/edit" => {
+            authorize(&state, &principal, "issue:write", &rp, None)?;
+            let issue = CobStore::edit_issue(
+                &bare,
+                &str_field(&body, "id")?,
+                body.get("title")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                body.get("body")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                &author,
+            )?;
+            publish_api_cob(&state, &rp, "issue", &issue.id, "edit", &actor);
+            Ok(Json(serde_json::to_value(issue)?))
+        }
+        "issues/label" => {
+            authorize(&state, &principal, "issue:write", &rp, None)?;
+            let issue = CobStore::label_issue(
+                &bare,
+                &str_field(&body, "id")?,
+                str_vec_field(&body, "add"),
+                str_vec_field(&body, "remove"),
+                &author,
+            )?;
+            publish_api_cob(&state, &rp, "issue", &issue.id, "label", &actor);
+            Ok(Json(serde_json::to_value(issue)?))
+        }
+        "issues/assign" => {
+            authorize(&state, &principal, "issue:write", &rp, None)?;
+            let issue = CobStore::assign_issue(
+                &bare,
+                &str_field(&body, "id")?,
+                str_vec_field(&body, "add"),
+                str_vec_field(&body, "remove"),
+                &author,
+            )?;
+            publish_api_cob(&state, &rp, "issue", &issue.id, "assign", &actor);
+            Ok(Json(serde_json::to_value(issue)?))
+        }
+        "issues/state" => {
+            authorize(&state, &principal, "issue:write", &rp, None)?;
+            let raw_state = str_field(&body, "state")?;
+            let next_state = match raw_state.to_ascii_lowercase().as_str() {
+                "open" => IssueState::Open,
+                "closed" | "close" => IssueState::Closed,
+                other => {
+                    return Err(
+                        VecoError::InvalidInput(format!("invalid issue state: {other}")).into(),
+                    );
+                }
+            };
+            let issue =
+                CobStore::set_issue_state(&bare, &str_field(&body, "id")?, next_state, &author)?;
+            publish_api_cob(&state, &rp, "issue", &issue.id, &raw_state, &actor);
+            Ok(Json(serde_json::to_value(issue)?))
+        }
         "patches" => {
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let rec = state
@@ -1302,6 +1717,36 @@ async fn repo_ops_post(
             publish_api_cob(&state, &rp, "patch", &patch.id, "review", &actor);
             Ok(Json(serde_json::to_value(patch)?))
         }
+        "patches/comment" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let patch = CobStore::comment_patch(
+                &bare,
+                &str_field(&body, "id")?,
+                &str_field(&body, "body")?,
+                None,
+                &author,
+            )?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "comment", &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/state" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let raw_state = str_field(&body, "state")?;
+            let next_state = match raw_state.to_ascii_lowercase().as_str() {
+                "open" => PatchState::Open,
+                "draft" => PatchState::Draft,
+                "archived" | "closed" | "close" => PatchState::Archived,
+                other => {
+                    return Err(
+                        VecoError::InvalidInput(format!("invalid patch state: {other}")).into(),
+                    );
+                }
+            };
+            let patch =
+                CobStore::set_patch_state(&bare, &str_field(&body, "id")?, next_state, &author)?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, &raw_state, &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
         "patches/merge" => {
             let id = str_field(&body, "id")?;
             let strat = MergeStrategy::parse(
@@ -1333,6 +1778,103 @@ async fn repo_ops_post(
             publish_api_cob(&state, &rp, "patch", &merged.id, "merge", &actor);
             Ok(Json(json!({ "patch": merged, "merge": res })))
         }
+        "deploy-keys" => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let title = body
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("deploy");
+            let writable = body
+                .get("writable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let dk =
+                state
+                    .auth
+                    .add_deploy_key(rec.uuid, title, &str_field(&body, "key")?, writable)?;
+            Ok(Json(serde_json::to_value(dk)?))
+        }
+        "settings" => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let new_default_branch = body
+                .get("default_branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref br) = new_default_branch {
+                let _ = std::process::Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&bare)
+                    .args(["symbolic-ref", "HEAD", &format!("refs/heads/{br}")])
+                    .output();
+            }
+            let updated = state.store.update_repo(rec.uuid, |r| {
+                if let Some(desc) = body.get("description").and_then(Value::as_str) {
+                    r.description = desc.to_string();
+                }
+                if let Some(priv_flag) = body.get("private").and_then(Value::as_bool) {
+                    r.private = priv_flag;
+                }
+                if let Some(ref br) = new_default_branch {
+                    r.default_branch = br.clone();
+                }
+                if let Some(arr) = body.get("topics").and_then(Value::as_array) {
+                    r.topics = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                Ok(())
+            })?;
+            Ok(Json(serde_json::to_value(updated)?))
+        }
+        "mv" => {
+            let dst = RepoPath::parse(&str_field(&body, "dst")?)?;
+            authorize(&state, &principal, "repo:move", &rp, None)?;
+            authorize(&state, &principal, "repo:create", &dst, None)?;
+            let rec = state.repos.move_repo(&rp, &dst)?;
+            Ok(Json(serde_json::to_value(rec)?))
+        }
+        "fork" => {
+            let dst = RepoPath::parse(&str_field(&body, "dst")?)?;
+            authorize(&state, &principal, "repo:read", &rp, None)?;
+            authorize(&state, &principal, "repo:create", &dst, None)?;
+            let priv_opt = body.get("private").and_then(Value::as_bool);
+            let rec = state.repos.fork_repo(&rp, &dst, priv_opt)?;
+            Ok(Json(serde_json::to_value(rec)?))
+        }
+        "star" => {
+            authorize(&state, &principal, "repo:read", &rp, None)?;
+            if matches!(principal, Principal::Anonymous) {
+                return Err(VecoError::Unauthorized("authentication required".into()).into());
+            }
+            let starred = body.get("starred").and_then(Value::as_bool).unwrap_or(true);
+            let rec = state.repos.set_star(&rp, &actor, starred)?;
+            Ok(Json(serde_json::to_value(rec)?))
+        }
+        "watch" => {
+            authorize(&state, &principal, "repo:read", &rp, None)?;
+            if matches!(principal, Principal::Anonymous) {
+                return Err(VecoError::Unauthorized("authentication required".into()).into());
+            }
+            let watching = body
+                .get("watching")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let rec = state.repos.set_watch(&rp, &actor, watching)?;
+            Ok(Json(serde_json::to_value(rec)?))
+        }
         "archive-toggle" => {
             authorize(&state, &principal, "repo:archive", &rp, None)?;
             let archived = body
@@ -1359,10 +1901,109 @@ async fn repo_ops_post(
             authorize(&state, &principal, "radicle:admin", &rp, None)?;
             Ok(Json(serde_json::to_value(state.radicle.sync(&rp)?)?))
         }
+        "rad/delegates" => {
+            authorize(&state, &principal, "radicle:admin", &rp, None)?;
+            let delegates = state.radicle.update_delegates(
+                &rp,
+                body.get("add").and_then(Value::as_str),
+                body.get("remove").and_then(Value::as_str),
+            )?;
+            Ok(Json(serde_json::to_value(delegates)?))
+        }
+        "webhooks" => {
+            authorize(&state, &principal, "webhook:admin", &rp, None)?;
+            let eng =
+                crate::webhooks::WebhookEngine::new(state.config.clone(), state.store.clone());
+            let wh = eng.add_webhook(
+                &rp,
+                &str_field(&body, "url")?,
+                str_vec_field(&body, "events"),
+                body.get("secret")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            )?;
+            Ok(Json(serde_json::to_value(wh)?))
+        }
+        "webhooks/test" => {
+            authorize(&state, &principal, "webhook:admin", &rp, None)?;
+            let id_raw = str_field(&body, "id")?;
+            let wh_id = Uuid::parse_str(&id_raw)
+                .map_err(|_| VecoError::InvalidInput(format!("invalid webhook UUID: {id_raw}")))?;
+            let eng =
+                crate::webhooks::WebhookEngine::new(state.config.clone(), state.store.clone());
+            Ok(Json(serde_json::to_value(
+                eng.test_webhook(&rp, wh_id).await?,
+            )?))
+        }
+        "webhooks/replay" => {
+            authorize(&state, &principal, "webhook:admin", &rp, None)?;
+            let id_raw = str_field(&body, "delivery_id")?;
+            let del_id = Uuid::parse_str(&id_raw)
+                .map_err(|_| VecoError::InvalidInput(format!("invalid delivery UUID: {id_raw}")))?;
+            let eng =
+                crate::webhooks::WebhookEngine::new(state.config.clone(), state.store.clone());
+            Ok(Json(serde_json::to_value(
+                eng.replay_delivery(del_id).await?,
+            )?))
+        }
+        "mirrors" => {
+            authorize(&state, &principal, "mirror:admin", &rp, None)?;
+            let direction = match body
+                .get("direction")
+                .and_then(Value::as_str)
+                .unwrap_or("both")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "push" => MirrorDirection::Push,
+                "pull" => MirrorDirection::Pull,
+                "both" | "two_way" | "two-way" | "bidirectional" => MirrorDirection::TwoWay,
+                other => {
+                    return Err(VecoError::InvalidInput(format!(
+                        "invalid mirror direction: {other}"
+                    ))
+                    .into());
+                }
+            };
+            let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
+            let link = eng.add_mirror(
+                &rp,
+                &str_field(&body, "name")?,
+                &str_field(&body, "url")?,
+                direction,
+            )?;
+            Ok(Json(serde_json::to_value(link)?))
+        }
+        "mirrors/probe" => {
+            authorize(&state, &principal, "mirror:admin", &rp, None)?;
+            let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
+            Ok(Json(serde_json::to_value(
+                eng.probe(&str_field(&body, "url")?)?,
+            )?))
+        }
         "mirrors/sync" => {
             authorize(&state, &principal, "mirror:admin", &rp, None)?;
             let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
             Ok(Json(serde_json::to_value(eng.sync_repo(&rp)?)?))
+        }
+        "ci/trigger" => {
+            authorize(&state, &principal, "repo:write", &rp, None)?;
+            let eng = crate::ci::CiEngine::new(
+                state.config.clone(),
+                state.store.clone(),
+                state.bus.clone(),
+            );
+            let report = eng
+                .trigger(
+                    &rp,
+                    &str_field(&body, "commit")?,
+                    body.get("ref_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("refs/heads/main"),
+                    &actor,
+                )
+                .await?;
+            Ok(Json(serde_json::to_value(report)?))
         }
         "ci/status" => {
             authorize(&state, &principal, "repo:write", &rp, None)?;
@@ -1479,6 +2120,46 @@ async fn repo_ops_delete(
                 .bare_disk_path(&state.config.repos_dir);
             let res = wiki_delete(&wiki_dir, &rec.default_branch, slug, &author)?;
             Ok(Json(serde_json::to_value(res)?))
+        }
+        "deploy-keys" => {
+            let id =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<key_id>".into()))?;
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let target = state
+                .store
+                .list_ssh_keys()?
+                .into_iter()
+                .find(|k| {
+                    (k.id.to_string() == id || k.fingerprint == id)
+                        && matches!(k.kind, SshKeyKind::Deploy { repo_uuid, .. } if repo_uuid == rec.uuid)
+                })
+                .ok_or_else(|| VecoError::NotFound(format!("deploy key not found: {id}")))?;
+            let removed = state.store.delete_ssh_key(&target.id.to_string())?;
+            Ok(Json(serde_json::to_value(removed)?))
+        }
+        "webhooks" => {
+            let id_raw =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<webhook_uuid>".into()))?;
+            let wh_id = Uuid::parse_str(id_raw)
+                .map_err(|_| VecoError::InvalidInput(format!("invalid webhook UUID: {id_raw}")))?;
+            authorize(&state, &principal, "webhook:admin", &rp, None)?;
+            let eng =
+                crate::webhooks::WebhookEngine::new(state.config.clone(), state.store.clone());
+            Ok(Json(serde_json::to_value(eng.remove_webhook(&rp, wh_id)?)?))
+        }
+        "mirrors" => {
+            let id =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<name_or_uuid>".into()))?;
+            authorize(&state, &principal, "mirror:admin", &rp, None)?;
+            let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
+            Ok(Json(serde_json::to_value(eng.remove_mirror(&rp, id)?)?))
         }
         other => Err(VecoError::NotFound(format!("unknown DELETE repo op: {other}")).into()),
     }
