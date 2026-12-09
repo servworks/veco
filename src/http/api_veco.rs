@@ -46,6 +46,7 @@ use uuid::Uuid;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/veco/health", get(health))
+        .route("/api/v1/veco/schema", get(openapi_schema))
         .route("/api/v1/veco/events", get(sse_events))
         .route("/api/v1/veco/internal/event", post(ingest_internal_event))
         .route("/api/v1/veco/whoami", get(whoami))
@@ -128,6 +129,12 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+async fn openapi_schema(State(state): State<AppState>) -> Json<Value> {
+    Json(crate::http::schema::build_openapi_schema(
+        &state.config.domain,
+    ))
+}
+
 async fn ingest_internal_event(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
@@ -137,6 +144,9 @@ async fn ingest_internal_event(
         return Err(
             VecoError::Forbidden("internal event endpoint requires Unix socket".into()).into(),
         );
+    }
+    if matches!(event, VecoEvent::Push { .. }) {
+        state.metrics.inc_push();
     }
     state.bus.publish(event);
     Ok(StatusCode::ACCEPTED)
@@ -2280,6 +2290,7 @@ async fn repo_ops_delete(
 }
 
 fn publish_api_push(state: &AppState, rp: &RepoPath, actor: &str, full_ref: &str, new_oid: &str) {
+    state.metrics.inc_push();
     if let Ok(Some(rec)) = state.store.get_repo_by_path(rp) {
         state.bus.publish(VecoEvent::Push {
             repo_uuid: rec.uuid,

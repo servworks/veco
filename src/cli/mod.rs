@@ -10,7 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, Utc};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 
 use crate::auth::AuthService;
@@ -142,6 +142,28 @@ pub enum Command {
     Maint(ops::MaintCmd),
     /// Stream real-time ACL-filtered server events (`veco events tail`).
     Events(ops::EventsCmd),
+    /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `elvish`, `powershell`).
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
+    },
+    /// Inspect API metadata and OpenAPI 3.1 schema (`veco api schema`).
+    Api(ApiCmd),
+}
+
+/// API inspection command (`veco api`).
+#[derive(Debug, Args)]
+pub struct ApiCmd {
+    /// API subcommand.
+    #[command(subcommand)]
+    pub action: ApiAction,
+}
+
+/// API subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ApiAction {
+    /// Emit the OpenAPI 3.1 JSON schema for `/api/v1/veco/*`.
+    Schema,
 }
 
 // -----------------------------------------------------------------------------
@@ -638,6 +660,13 @@ pub enum FolderAction {
 
 /// Executes a parsed CLI command against local storage (or remote server when configured).
 pub async fn run(cli: Cli) -> Result<()> {
+    if let Command::Completions { shell } = cli.command {
+        let mut cmd = Cli::command();
+        let name = cmd.get_name().to_string();
+        clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
+        return Ok(());
+    }
+
     // Route read/write CLI commands over HTTPS when `VECO_URL` is configured and `--local` is unset.
     if !cli.local
         && let Some(ref base_url) = cli.url
@@ -726,6 +755,18 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Doctor => ops::handle_doctor(&cfg, &store, cli.json),
         Command::Maint(cmd) => ops::handle_maint(cmd, &cfg, &store, cli.json),
         Command::Events(cmd) => ops::handle_events_local(&cmd, &cfg, cli.json),
+        Command::Completions { shell } => {
+            let mut cmd = Cli::command();
+            let name = cmd.get_name().to_string();
+            clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
+            Ok(())
+        }
+        Command::Api(cmd) => match cmd.action {
+            ApiAction::Schema => {
+                let schema = crate::http::schema::build_openapi_schema(&cfg.domain);
+                emit_json(&schema)
+            }
+        },
     }
 }
 
@@ -765,7 +806,8 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     let maint_task = crate::maint::spawn_scheduler(cfg.clone(), store.clone());
 
     let http_listener = tokio::net::TcpListener::bind(&cfg.server.http_addr).await?;
-    let ssh_server = crate::ssh::VecoSshServer::new(cfg.clone(), store, bus);
+    let ssh_server = crate::ssh::VecoSshServer::new(cfg.clone(), store, bus)
+        .with_observability(state.metrics.clone(), state.ratelimit.clone());
     let unix_sock = cfg.server.unix_socket.clone();
     let unix_state = state.clone();
 

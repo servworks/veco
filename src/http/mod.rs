@@ -2,16 +2,22 @@
 
 pub mod api_compat;
 pub mod api_veco;
+pub mod metrics;
+pub mod ratelimit;
+pub mod schema;
 pub mod smart_git;
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Extension, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use base64::Engine;
 use serde_json::json;
 
@@ -45,6 +51,10 @@ pub struct AppState {
     pub radicle: RadicleEngine,
     /// In-process event bus.
     pub bus: EventBus,
+    /// Prometheus atomic metrics registry.
+    pub metrics: Arc<metrics::MetricsRegistry>,
+    /// Per-IP sliding-window rate limiter and auth brute-force guard.
+    pub ratelimit: Arc<ratelimit::RateLimiter>,
 }
 
 impl AppState {
@@ -54,6 +64,11 @@ impl AppState {
         let external_auth = ExternalAuthAdapter::new(config.auth.clone(), store.clone());
         let repos = RepoManager::new(config.clone(), store.clone(), bus.clone());
         let radicle = RadicleEngine::new(config.clone(), store.clone());
+        let metrics = metrics::MetricsRegistry::new();
+        let ratelimit = ratelimit::RateLimiter::new(
+            config.server.rate_limit_rpm,
+            config.server.auth_max_failures_per_min,
+        );
         Self {
             config,
             store,
@@ -62,6 +77,8 @@ impl AppState {
             repos,
             radicle,
             bus,
+            metrics,
+            ratelimit,
         }
     }
 }
@@ -168,9 +185,10 @@ pub fn extract_principal(
     Ok(Principal::Anonymous)
 }
 
-/// Builds the complete Axum router combining `/api/v1/veco/*`, `/api/v1/*`, and Smart HTTP Git fallback.
+/// Builds the complete Axum router combining `/metrics`, `/api/v1/veco/*`, `/api/v1/*`, and Smart HTTP Git fallback.
 pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
     let json_api = Router::new()
+        .route("/metrics", get(metrics::metrics_handler))
         .merge(api_veco::router())
         .merge(api_compat::router())
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024));
@@ -178,8 +196,71 @@ pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
     Router::new()
         .merge(json_api)
         .fallback(smart_git_fallback)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_and_metrics_middleware,
+        ))
         .layer(Extension(ViaUnixSocket(via_unix_socket)))
         .with_state(state)
+}
+
+async fn rate_limit_and_metrics_middleware(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    state.metrics.inc_http_request();
+    let had_auth_header = req.headers().contains_key(header::AUTHORIZATION);
+    let peer_key = extract_peer_key(req.headers());
+
+    if !via_unix.0
+        && let Err(retry_secs) = state.ratelimit.check_request(&peer_key)
+    {
+        state.metrics.inc_http_rate_limited();
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(json!({
+                "error": "rate limit exceeded",
+                "code": "rate_limited",
+                "status": 429,
+                "retry_after_secs": retry_secs,
+            })),
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_secs.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return resp;
+    }
+
+    let resp = next.run(req).await;
+    if !via_unix.0 && had_auth_header && resp.status() == StatusCode::UNAUTHORIZED {
+        state.metrics.inc_http_auth_failure();
+        state.ratelimit.record_auth_failure(&peer_key);
+    }
+    resp
+}
+
+fn extract_peer_key(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return xff.to_string();
+    }
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return real_ip.to_string();
+    }
+    "tcp-client".to_string()
 }
 
 async fn smart_git_fallback(

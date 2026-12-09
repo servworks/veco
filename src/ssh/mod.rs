@@ -23,6 +23,8 @@ use crate::auth::{AuthService, Principal};
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::events::EventBus;
+use crate::http::metrics::MetricsRegistry;
+use crate::http::ratelimit::RateLimiter;
 use crate::ssh::commands::execute_ssh_command;
 use crate::ssh::transport::{GitSshCommand, prepare_git_command, run_git_stdio, spawn_git_piped};
 use crate::store::{SshKeyKind, StateStore, write_atomic};
@@ -34,18 +36,38 @@ pub struct VecoSshServer {
     store: StateStore,
     auth: AuthService,
     bus: EventBus,
+    metrics: Arc<MetricsRegistry>,
+    ratelimit: Arc<RateLimiter>,
 }
 
 impl VecoSshServer {
     /// Creates a new SSH server instance.
     pub fn new(config: VecoConfig, store: StateStore, bus: EventBus) -> Self {
         let auth = AuthService::new(store.clone());
+        let metrics = MetricsRegistry::new();
+        let ratelimit = RateLimiter::new(
+            config.server.rate_limit_rpm,
+            config.server.auth_max_failures_per_min,
+        );
         Self {
             config,
             store,
             auth,
             bus,
+            metrics,
+            ratelimit,
         }
+    }
+
+    /// Attaches shared metrics and rate-limiter instances (used by `veco serve`).
+    pub fn with_observability(
+        mut self,
+        metrics: Arc<MetricsRegistry>,
+        ratelimit: Arc<RateLimiter>,
+    ) -> Self {
+        self.metrics = metrics;
+        self.ratelimit = ratelimit;
+        self
     }
 
     /// Loads or generates the persistent Ed25519 SSH host key at `config.server.ssh_host_key`.
@@ -94,12 +116,19 @@ impl VecoSshServer {
 impl Server for VecoSshServer {
     type Handler = SshSessionHandler;
 
-    fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+    fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
+        self.metrics.inc_ssh_connection();
+        let peer_key = peer_addr
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|| "ssh-peer".to_string());
         SshSessionHandler {
             config: self.config.clone(),
             store: self.store.clone(),
             auth: self.auth.clone(),
             bus: self.bus.clone(),
+            metrics: self.metrics.clone(),
+            ratelimit: self.ratelimit.clone(),
+            peer_key,
             principal: Principal::Anonymous,
             git_protocol: None,
             stdin_tx: HashMap::new(),
@@ -113,6 +142,9 @@ pub struct SshSessionHandler {
     store: StateStore,
     auth: AuthService,
     bus: EventBus,
+    metrics: Arc<MetricsRegistry>,
+    ratelimit: Arc<RateLimiter>,
+    peer_key: String,
     principal: Principal,
     git_protocol: Option<String>,
     stdin_tx: HashMap<ChannelId, mpsc::Sender<Bytes>>,
@@ -126,8 +158,13 @@ impl Handler for SshSessionHandler {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> std::result::Result<Auth, Self::Error> {
+        if self.ratelimit.is_auth_blocked(&self.peer_key) {
+            return Ok(Auth::reject());
+        }
         let allowed_user = user == self.config.server.ssh_user || user == "veco" || user == "git";
         if !allowed_user {
+            self.metrics.inc_ssh_auth_failure();
+            self.ratelimit.record_auth_failure(&self.peer_key);
             return Ok(Auth::reject());
         }
         let fp = key.public_key.fingerprint(HashAlg::Sha256).to_string();
@@ -136,7 +173,11 @@ impl Handler for SshSessionHandler {
                 self.principal = principal;
                 Ok(Auth::Accept)
             }
-            Err(_) => Ok(Auth::reject()),
+            Err(_) => {
+                self.metrics.inc_ssh_auth_failure();
+                self.ratelimit.record_auth_failure(&self.peer_key);
+                Ok(Auth::reject())
+            }
         }
     }
 

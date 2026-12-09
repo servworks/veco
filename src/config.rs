@@ -56,6 +56,10 @@ pub struct ServerConfig {
     pub git_http_timeout_secs: u64,
     /// Automatically create empty bare repositories on `git push` when ACL `repo:create` permits.
     pub push_to_create: bool,
+    /// Per-IP HTTP request rate limit per minute (`0` disables rate limiting).
+    pub rate_limit_rpm: u32,
+    /// Maximum failed HTTP/SSH authentication attempts per minute per IP (`0` disables backoff).
+    pub auth_max_failures_per_min: u32,
 }
 
 /// Authentication configuration supporting standalone and optional external OIDC/Kanidm login.
@@ -152,6 +156,8 @@ impl Default for ServerConfig {
             max_upload_bytes: 2 * 1024 * 1024 * 1024,
             git_http_timeout_secs: 600,
             push_to_create: true,
+            rate_limit_rpm: 600,
+            auth_max_failures_per_min: 20,
         }
     }
 }

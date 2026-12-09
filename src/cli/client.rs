@@ -409,6 +409,11 @@ impl RemoteClient {
                 MaintAction::Stats => Ok(Some(self.get_json("/api/v1/veco/stats").await?)),
                 _ => Ok(None),
             },
+            Command::Api(cmd) => match &cmd.action {
+                crate::cli::ApiAction::Schema => {
+                    Ok(Some(self.get_json("/api/v1/veco/schema").await?))
+                }
+            },
             _ => Ok(None),
         }
     }
