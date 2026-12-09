@@ -249,8 +249,14 @@ async fn serve_rpc_pack(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
 
-    let mut child_stdin = child.stdin.take().expect("piped stdin");
-    let child_stdout = child.stdout.take().expect("piped stdout");
+    let (Some(mut child_stdin), Some(child_stdout)) = (child.stdin.take(), child.stdout.take())
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to attach git stdio pipes",
+        )
+            .into_response();
+    };
 
     // Stream request body (with optional transparent gzip decompression and byte cap) into git stdin.
     let write_task = tokio::spawn(async move {

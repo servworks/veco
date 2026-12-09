@@ -48,7 +48,7 @@ pub fn sync_mirror_link(
     link: &MirrorLink,
 ) -> Result<MirrorSyncReport> {
     validate_remote_url(&link.remote_url)?;
-    // Private-repo guard: never leak private repositories to external remotes unless explicitly enabled.
+    // Block mirror push on private repositories unless allow_private_push is set.
     if repo.private
         && !cfg.mirror.allow_private_push
         && matches!(
@@ -299,7 +299,7 @@ fn fetch_heads_into(
     let out = cmd.output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        // Fetching from an empty repo may return non-zero only if the remote itself fails.
+        // Ignore missing remote refs when fetching from an empty repository.
         if !stderr.contains("couldn't find remote ref") {
             return Err(VecoError::Git(format!(
                 "mirror fetch from '{remote}' failed: {}",

@@ -259,7 +259,7 @@ async fn create_token(
     else {
         return Err(VecoError::Unauthorized("login required".into()).into());
     };
-    // Prevent PAT scope escalation: PAT callers need Admin scope to mint new tokens.
+    // Require admin token scope when creating tokens via PAT.
     if let Some(ref caller_scopes) = token_scopes
         && !caller_scopes.contains(&TokenScope::Admin)
     {
@@ -941,7 +941,6 @@ async fn storage_stats(
 
 // -----------------------------------------------------------------------------
 // Nested-path repository wildcard endpoints (`/api/v1/veco/repo/<owner/.../repo>/-/<op>`)
-// Using `/-/` as the unambiguous delimiter supports arbitrary nested folders!
 // -----------------------------------------------------------------------------
 
 #[derive(Deserialize, Default)]

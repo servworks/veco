@@ -206,7 +206,7 @@ pub fn resolve_commit_oid(
         return Ok(Some(commit.id));
     }
 
-    // Try direct ref names first to handle branch names with slashes unambiguously.
+    // Resolve direct branch and tag refs before falling back to rev-parse.
     for candidate in [
         spec.to_string(),
         format!("refs/heads/{spec}"),

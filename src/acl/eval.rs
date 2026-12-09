@@ -364,8 +364,7 @@ impl AclEngine {
                     }
                 }
                 Effect::Allow => {
-                    // Rules that only declare requirements (without granting new access) still allow
-                    // only when they have no requirements or explicitly have Allow effect.
+                    // Apply Allow only for rules without requirement-only fields.
                     let req_only = rule.require_approvals.is_some()
                         || rule.require_ci.is_some()
                         || rule.require_signed_commits.is_some();
