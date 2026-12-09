@@ -675,7 +675,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Tree(args) => git::handle_tree(args, &cfg, cli.json),
         Command::Blob(args) => git::handle_blob(args, &cfg, cli.json),
         Command::Log(args) => git::handle_log(args, &cfg, cli.json),
-        Command::Commit(args) => git::handle_commit(args, &cfg, cli.json),
+        Command::Commit(args) => git::handle_commit(args, &cfg, &store, cli.json),
         Command::Diff(args) => git::handle_diff(args, &cfg, cli.json),
         Command::Compare(args) => git::handle_compare(args, &cfg, cli.json),
         Command::Blame(args) => git::handle_blame(args, &cfg, cli.json),

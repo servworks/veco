@@ -192,10 +192,11 @@ pub fn check_pre_receive(
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
             {
-                if !crate::git::merge::commit_has_signature(&repo, cid)? {
+                let sig = crate::git::verify::verify_commit_signature(&repo, cid, store)?;
+                if !sig.verified {
                     return Err(VecoError::Forbidden(format!(
-                        "push rejected on '{}': unsigned commit {cid}",
-                        upd.ref_name
+                        "push rejected on '{}': commit {cid} failed signature verification ({})",
+                        upd.ref_name, sig.reason
                     )));
                 }
             }

@@ -1355,7 +1355,16 @@ async fn repo_ops_get(
         .into_response()),
         "commit" => {
             let rev = q.rev.as_deref().unwrap_or("HEAD");
-            Ok(Json(get_commit_detail(&bare, rev)?).into_response())
+            let mut detail = get_commit_detail(&bare, rev)?;
+            detail.signature =
+                crate::git::verify::verify_commit_at_rev(&bare, &detail.commit.oid, &state.store)
+                    .ok();
+            Ok(Json(detail).into_response())
+        }
+        "verify" => {
+            let rev = q.rev.as_deref().unwrap_or("HEAD");
+            let sig = crate::git::verify::verify_commit_at_rev(&bare, rev, &state.store)?;
+            Ok(Json(sig).into_response())
         }
         "tree" => Ok(Json(list_tree(&bare, q.rev.as_deref(), q.path.as_deref())?).into_response()),
         "blob" => {
@@ -1766,6 +1775,18 @@ async fn repo_ops_post(
                 .store
                 .get_repo_by_path(&rp)?
                 .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            if dec.requirements.require_signed_commits {
+                let repo = crate::git::read::open_gix(&bare)?;
+                let base_ref = format!("refs/heads/{}", preview.base_branch);
+                if let Some(base_oid) = crate::git::write::resolve_exact_ref(&repo, &base_ref)? {
+                    crate::git::merge::verify_range_signatures(
+                        &bare,
+                        &base_oid,
+                        &preview.head_oid,
+                        &state.store,
+                    )?;
+                }
+            }
             let (merged, res) = CobStore::merge_patch(
                 &bare,
                 &id,

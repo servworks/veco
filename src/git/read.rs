@@ -108,6 +108,9 @@ pub struct CommitDetail {
     pub total_additions: usize,
     /// Total lines deleted across all files.
     pub total_deletions: usize,
+    /// Cryptographic commit signature verification status, when hydrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<crate::git::verify::CommitSignature>,
 }
 
 /// Single entry inside a repository tree listing.
@@ -443,6 +446,7 @@ pub fn get_commit_detail(bare_dir: &Path, rev: &str) -> Result<CommitDetail> {
         files,
         total_additions,
         total_deletions,
+        signature: None,
     })
 }
 

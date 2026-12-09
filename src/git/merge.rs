@@ -202,17 +202,31 @@ pub fn merge_branches(bare_dir: &Path, req: &MergeRequest) -> Result<MergeResult
     }
 }
 
-/// Checks whether a commit object carries a `gpgsig` signature header.
+/// Verifies that a commit carries a valid cryptographic signature (SSH) or PGP signature header.
 pub fn commit_has_signature(repo: &gix::Repository, oid_hex: &str) -> Result<bool> {
-    let oid = gix::ObjectId::from_hex(oid_hex.as_bytes())
-        .map_err(|e| VecoError::Git(format!("invalid commit oid '{oid_hex}': {e}")))?;
-    let commit = repo
-        .find_commit(oid)
-        .map_err(|e| VecoError::Git(format!("commit lookup failed for '{oid_hex}': {e}")))?;
-    let decoded = commit
-        .decode()
-        .map_err(|e| VecoError::Git(format!("commit decode failed for '{oid_hex}': {e}")))?;
-    Ok(decoded.extra_headers().pgp_signature().is_some())
+    let sig = crate::git::verify::verify_commit_signature_self(repo, oid_hex)?;
+    Ok(sig.verified || sig.format == "pgp")
+}
+
+/// Verifies all commits in `base_oid..head_oid` against registered user SSH keys in `StateStore`.
+pub fn verify_range_signatures(
+    bare_dir: &Path,
+    base_oid: &str,
+    head_oid: &str,
+    store: &crate::store::StateStore,
+) -> Result<()> {
+    let repo = open_gix(bare_dir)?;
+    let to_check = list_commits_to_replay(bare_dir, base_oid, head_oid)?;
+    for cid in &to_check {
+        let sig = crate::git::verify::verify_commit_signature(&repo, cid, store)?;
+        if !sig.verified {
+            return Err(VecoError::Forbidden(format!(
+                "branch requires verified signed commits; commit {cid} rejected ({})",
+                sig.reason
+            )));
+        }
+    }
+    Ok(())
 }
 
 struct ReplayCommitMeta {

@@ -382,9 +382,16 @@ pub fn handle_log(args: LogArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
 }
 
 /// Handles `veco commit`.
-pub fn handle_commit(args: CommitArgs, cfg: &VecoConfig, json: bool) -> Result<()> {
+pub fn handle_commit(
+    args: CommitArgs,
+    cfg: &VecoConfig,
+    store: &StateStore,
+    json: bool,
+) -> Result<()> {
     let disk = bare_path(cfg, &args.repo)?;
-    let detail = get_commit_detail(&disk, &args.rev)?;
+    let mut detail = get_commit_detail(&disk, &args.rev)?;
+    detail.signature =
+        crate::git::verify::verify_commit_at_rev(&disk, &detail.commit.oid, store).ok();
     if json {
         println!("{}", serde_json::to_string_pretty(&detail)?);
         return Ok(());
@@ -395,6 +402,18 @@ pub fn handle_commit(args: CommitArgs, cfg: &VecoConfig, json: bool) -> Result<(
         detail.commit.author_name, detail.commit.author_email
     );
     println!("Date:   {}", detail.commit.authored_at.to_rfc3339());
+    if let Some(ref sig) = detail.signature {
+        if sig.verified {
+            println!(
+                "Sig:    verified ({}, signer={}, {})",
+                sig.format,
+                sig.signer.as_deref().unwrap_or("unknown"),
+                sig.fingerprint.as_deref().unwrap_or("-")
+            );
+        } else if sig.format != "unsigned" {
+            println!("Sig:    unverified ({}: {})", sig.format, sig.reason);
+        }
+    }
     println!("\n    {}\n", detail.commit.subject);
     println!(
         "{} file(s), +{} -{}",
