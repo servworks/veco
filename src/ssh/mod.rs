@@ -187,6 +187,17 @@ impl Handler for SshSessionHandler {
         data: &[u8],
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
+        if data.len() > 16 * 1024 {
+            let _ = session.extended_data(
+                channel,
+                1,
+                Bytes::from_static(b"veco: command exceeds maximum length\n"),
+            );
+            let _ = session.exit_status_request(channel, 1);
+            let _ = session.eof(channel);
+            let _ = session.close(channel);
+            return Ok(());
+        }
         let cmd_str = String::from_utf8_lossy(data).trim().to_string();
         let _ = session.channel_success(channel);
 
@@ -363,8 +374,16 @@ impl Handler for SshSessionHandler {
 
 /// Emits OpenSSH `authorized_keys` forced-command lines for `AuthorizedKeysCommand`.
 pub fn format_authorized_keys(store: &StateStore, veco_bin: &str) -> Result<String> {
+    if veco_bin.contains(['\n', '\r', '"', '\\']) {
+        return Err(VecoError::InvalidInput(
+            "veco_bin path contains unsafe characters for authorized_keys".into(),
+        ));
+    }
     let mut out = String::new();
     for key in store.list_ssh_keys()? {
+        if key.public_key.contains(['\n', '\r']) {
+            continue;
+        }
         let cmd = format!("{veco_bin} ssh-serve --key-id {}", key.id);
         out.push_str(&format!(
             "command=\"{cmd}\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty {}\n",

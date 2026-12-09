@@ -146,6 +146,42 @@ pub fn check_pre_receive(
                 )));
             }
         }
+
+        // Enforce `require_signed_commits` on direct pushes when configured and not bypassed.
+        if decision.requirements.require_signed_commits
+            && upd.new_oid != ZERO_OID
+            && upd.ref_name.starts_with("refs/heads/")
+        {
+            let range = if upd.old_oid == ZERO_OID {
+                upd.new_oid.clone()
+            } else {
+                format!("{}..{}", upd.old_oid, upd.new_oid)
+            };
+            let out = Command::new("git")
+                .arg("--git-dir")
+                .arg(bare_dir)
+                .args(["rev-list", "--max-count=1000", &range])
+                .output()?;
+            if !out.status.success() {
+                return Err(VecoError::Forbidden(format!(
+                    "push rejected on '{}': failed to inspect commit signatures",
+                    upd.ref_name
+                )));
+            }
+            let repo = crate::git::read::open_gix(bare_dir)?;
+            for cid in String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+            {
+                if !crate::git::merge::commit_has_signature(&repo, cid)? {
+                    return Err(VecoError::Forbidden(format!(
+                        "push rejected on '{}': unsigned commit {cid}",
+                        upd.ref_name
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }

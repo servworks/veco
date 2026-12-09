@@ -140,6 +140,19 @@ pub async fn handle_smart_git(
         return serve_info_refs(&service, &bare_dir, &envs, git_protocol.as_deref()).await;
     }
 
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        && cl > state.config.server.max_upload_bytes
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "upload exceeds max_upload_bytes",
+        )
+            .into_response();
+    }
+
     let is_gzip = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -287,8 +300,11 @@ async fn serve_rpc_pack(
         let mut tx = tx;
         let mut out_reader = child_stdout;
         let work = async {
-            let copy_res = tokio::io::copy(&mut out_reader, &mut tx).await;
-            let _ = write_task.await;
+            let (copy_res, write_res) =
+                tokio::join!(tokio::io::copy(&mut out_reader, &mut tx), write_task);
+            if matches!(write_res, Ok(Err(_)) | Err(_)) {
+                let _ = child.start_kill();
+            }
             let _ = child.wait().await;
             copy_res
         };

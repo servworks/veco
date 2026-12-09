@@ -35,6 +35,37 @@ pub struct ProbeReport {
     pub error: Option<String>,
 }
 
+/// Validates a remote mirror URL, blocking Git argument injection (`-`) and `ext::` command helpers.
+pub fn validate_remote_url(raw_url: &str) -> Result<()> {
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return Err(VecoError::InvalidInput(
+            "mirror remote_url must not be empty".into(),
+        ));
+    }
+    if url.starts_with('-') {
+        return Err(VecoError::InvalidInput(
+            "mirror remote_url cannot start with '-'".into(),
+        ));
+    }
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(VecoError::InvalidInput(
+            "mirror remote_url contains control characters".into(),
+        ));
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.contains("::ext:") || lower.starts_with("fd::") {
+        return Err(VecoError::Forbidden(format!(
+            "unsupported git remote helper protocol: {url}"
+        )));
+    }
+    Ok(())
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
 /// Ensures merged `known_hosts` and optional GitHub `:443` `ssh_config` files exist in `state_dir/mirror/`.
 pub fn prepare_mirror_ssh_env(cfg: &VecoConfig) -> Result<(String, Option<PathBuf>)> {
     let mirror_dir = cfg.state_dir.join("mirror");
@@ -63,9 +94,9 @@ pub fn prepare_mirror_ssh_env(cfg: &VecoConfig) -> Result<(String, Option<PathBu
     write_atomic(&ssh_config_path, ssh_cfg.as_bytes(), false)?;
 
     let git_ssh_cmd = format!(
-        "ssh -F '{}' -o UserKnownHostsFile='{}' -o StrictHostKeyChecking=yes -o BatchMode=yes",
-        ssh_config_path.display(),
-        merged_known_hosts.display()
+        "ssh -F {} -o UserKnownHostsFile={} -o StrictHostKeyChecking=yes -o BatchMode=yes",
+        shell_single_quote(&ssh_config_path.display().to_string()),
+        shell_single_quote(&merged_known_hosts.display().to_string()),
     );
     Ok((git_ssh_cmd, cfg.mirror.ssh_auth_sock.clone()))
 }
@@ -115,9 +146,10 @@ pub fn apply_ssh_env(cmd: &mut Command, cfg: &VecoConfig, remote_url: &str) -> R
 
 /// Probes reachability and advertised ref count of a remote Git mirror URL.
 pub fn probe_remote(cfg: &VecoConfig, remote_url: &str) -> Result<ProbeReport> {
+    validate_remote_url(remote_url)?;
     let start = Instant::now();
     let mut cmd = Command::new("git");
-    cmd.args(["ls-remote", "--heads", "--tags", remote_url]);
+    cmd.args(["ls-remote", "--heads", "--tags", "--", remote_url]);
     apply_ssh_env(&mut cmd, cfg, remote_url)?;
 
     let out = cmd.output()?;

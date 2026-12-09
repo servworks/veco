@@ -110,19 +110,29 @@ fn validate_repo_file_path(raw: &str) -> Result<Vec<String>> {
     Ok(parts)
 }
 
-/// Validates a short branch or tag name.
+/// Validates a short branch or tag name per Git `check-ref-format` rules.
 pub fn validate_ref_short_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.starts_with('/')
         || name.ends_with('/')
-        || name.contains("..")
-        || name.contains("//")
-        || name.contains('\0')
-        || name.contains(' ')
+        || name.starts_with('.')
+        || name.ends_with('.')
         || name.starts_with('-')
         || name.ends_with(".lock")
+        || name.contains("..")
+        || name.contains("//")
+        || name.contains("@{")
+        || name == "@"
+        || name.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
     {
         return Err(VecoError::InvalidInput(format!("invalid ref name: {name}")));
+    }
+    for part in name.split('/') {
+        if part.is_empty() || part.starts_with('.') || part.ends_with(".lock") {
+            return Err(VecoError::InvalidInput(format!("invalid ref name: {name}")));
+        }
     }
     Ok(())
 }

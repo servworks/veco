@@ -93,6 +93,10 @@ pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
 
 /// Validates a webhook target URL against SSRF (scheme + resolved IP check).
 pub fn validate_webhook_url(raw_url: &str) -> Result<()> {
+    validate_webhook_url_inner(raw_url, false)
+}
+
+fn validate_webhook_url_inner(raw_url: &str, require_dns_resolution: bool) -> Result<()> {
     let parsed = reqwest::Url::parse(raw_url)
         .map_err(|e| VecoError::InvalidInput(format!("invalid webhook URL: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -119,16 +123,31 @@ pub fn validate_webhook_url(raw_url: &str) -> Result<()> {
         return Ok(());
     }
     // Resolve hostname via system DNS and verify every resolved IP is public.
-    if let Ok(addrs) = (bare_host, port).to_socket_addrs() {
-        for addr in addrs {
-            if is_blocked_ssrf_ip(addr.ip()) {
+    match (bare_host, port).to_socket_addrs() {
+        Ok(addrs) => {
+            let mut count = 0usize;
+            for addr in addrs {
+                count += 1;
+                if is_blocked_ssrf_ip(addr.ip()) {
+                    return Err(VecoError::Forbidden(format!(
+                        "SSRF guard blocked resolved private IP {} for host {}",
+                        addr.ip(),
+                        host
+                    )));
+                }
+            }
+            if require_dns_resolution && count == 0 {
                 return Err(VecoError::Forbidden(format!(
-                    "SSRF guard blocked resolved private IP {} for host {}",
-                    addr.ip(),
-                    host
+                    "SSRF guard: DNS returned no addresses for {host}"
                 )));
             }
         }
+        Err(_) if require_dns_resolution => {
+            return Err(VecoError::Forbidden(format!(
+                "SSRF guard: failed to resolve webhook host {host}"
+            )));
+        }
+        Err(_) => {}
     }
     Ok(())
 }
@@ -392,7 +411,7 @@ impl WebhookEngine {
         let delivery_id = Uuid::new_v4();
 
         if self.enforce_ssrf
-            && let Err(e) = validate_webhook_url(&wh.url)
+            && let Err(e) = validate_webhook_url_inner(&wh.url, true)
         {
             let rec = WebhookDelivery {
                 id: delivery_id,

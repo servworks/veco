@@ -14,7 +14,7 @@ use crate::events::{EventBus, VecoEvent};
 use crate::path::RepoPath;
 use crate::store::{MirrorDirection, MirrorLink, MirrorSyncState, StateStore};
 
-pub use ssh::{ProbeReport, probe_remote, trust_host_key};
+pub use ssh::{ProbeReport, probe_remote, trust_host_key, validate_remote_url};
 pub use sync::{MirrorSyncReport, sync_mirror_link};
 
 /// High-level Git mirror coordinator integrated with veco's `EventBus`.
@@ -38,6 +38,10 @@ impl MirrorEngine {
         remote_url: &str,
         direction: MirrorDirection,
     ) -> Result<MirrorLink> {
+        validate_remote_url(remote_url)?;
+        if name.trim().is_empty() || name.trim().starts_with('-') {
+            return Err(VecoError::InvalidInput("invalid mirror name".into()));
+        }
         let rec = self
             .store
             .get_repo_by_path(repo_path)?

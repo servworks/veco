@@ -117,19 +117,77 @@ struct CreateUserReq {
     is_admin: bool,
 }
 
-async fn list_users(State(state): State<AppState>) -> std::result::Result<Json<Value>, ApiError> {
-    Ok(Json(serde_json::to_value(state.store.list_users()?)?))
+fn sanitize_user(u: &crate::store::UserRecord, caller: &Principal) -> Value {
+    let full_access = caller.is_admin()
+        || caller
+            .username()
+            .is_some_and(|me| me.eq_ignore_ascii_case(&u.username));
+    if full_access {
+        serde_json::to_value(u).unwrap_or(Value::Null)
+    } else {
+        json!({
+            "username": u.username,
+            "display_name": u.display_name,
+            "created_at": u.created_at,
+        })
+    }
+}
+
+fn sanitize_token(t: &crate::store::TokenRecord) -> Value {
+    json!({
+        "id": t.id,
+        "name": t.name,
+        "username": t.username,
+        "prefix": t.prefix,
+        "scopes": t.scopes,
+        "expires_at": t.expires_at,
+        "created_at": t.created_at,
+        "last_used": t.last_used,
+    })
+}
+
+fn org_visible_to(org: &crate::store::OrgRecord, caller: &Principal) -> bool {
+    if caller.is_admin() {
+        return true;
+    }
+    match org.visibility {
+        OrgVisibility::Public => true,
+        OrgVisibility::Limited => caller.username().is_some(),
+        OrgVisibility::Private => caller.username().is_some_and(|u| {
+            org.members
+                .iter()
+                .any(|m| m.username.eq_ignore_ascii_case(u))
+        }),
+    }
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    let users: Vec<Value> = state
+        .store
+        .list_users()?
+        .iter()
+        .map(|u| sanitize_user(u, &caller))
+        .collect();
+    Ok(Json(Value::Array(users)))
 }
 
 async fn get_user(
     State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
     Path(username): Path<String>,
 ) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
     let u = state
         .store
         .get_user(&username)?
         .ok_or_else(|| VecoError::NotFound(format!("user not found: {username}")))?;
-    Ok(Json(serde_json::to_value(u)?))
+    Ok(Json(sanitize_user(&u, &caller)))
 }
 
 async fn create_user(
@@ -172,19 +230,18 @@ async fn list_tokens(
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
     let p = extract_principal(&headers, via_unix.0, &state)?;
-    let Principal::User {
-        username, is_admin, ..
-    } = p
-    else {
+    let can_list_all = p.is_admin();
+    let Principal::User { username, .. } = p else {
         return Err(VecoError::Unauthorized("login required".into()).into());
     };
-    let tokens: Vec<_> = state
+    let tokens: Vec<Value> = state
         .store
         .list_tokens()?
-        .into_iter()
-        .filter(|t| is_admin || t.username == username)
+        .iter()
+        .filter(|t| can_list_all || t.username == username)
+        .map(sanitize_token)
         .collect();
-    Ok(Json(serde_json::to_value(tokens)?))
+    Ok(Json(Value::Array(tokens)))
 }
 
 async fn create_token(
@@ -194,16 +251,30 @@ async fn create_token(
     Json(req): Json<CreateTokenReq>,
 ) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
     let p = extract_principal(&headers, via_unix.0, &state)?;
-    let Principal::User { username, .. } = p else {
+    let Principal::User {
+        username,
+        token_scopes,
+        ..
+    } = p
+    else {
         return Err(VecoError::Unauthorized("login required".into()).into());
     };
+    // Prevent PAT scope escalation: PAT callers need Admin scope to mint new tokens.
+    if let Some(ref caller_scopes) = token_scopes
+        && !caller_scopes.contains(&TokenScope::Admin)
+    {
+        return Err(VecoError::Forbidden(
+            "creating tokens via PAT requires admin token scope".into(),
+        )
+        .into());
+    }
     let scopes: Result<Vec<TokenScope>> = req.scopes.iter().map(|s| TokenScope::parse(s)).collect();
     let (raw, rec) = state
         .auth
         .create_token(&username, &req.name, scopes?, None)?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "token": raw, "record": rec })),
+        Json(json!({ "token": raw, "record": sanitize_token(&rec) })),
     ))
 }
 
@@ -214,23 +285,34 @@ async fn revoke_token(
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, ApiError> {
     let p = extract_principal(&headers, via_unix.0, &state)?;
+    let can_admin = p.is_admin();
     let Principal::User {
-        username, is_admin, ..
+        username,
+        token_scopes,
+        ..
     } = p
     else {
         return Err(VecoError::Unauthorized("login required".into()).into());
     };
+    if let Some(ref caller_scopes) = token_scopes
+        && !caller_scopes.contains(&TokenScope::Admin)
+    {
+        return Err(VecoError::Forbidden(
+            "revoking tokens via PAT requires admin token scope".into(),
+        )
+        .into());
+    }
     let tok = state
         .store
         .list_tokens()?
         .into_iter()
         .find(|t| t.id.to_string() == id || t.prefix == id)
         .ok_or_else(|| VecoError::NotFound(format!("token not found: {id}")))?;
-    if !is_admin && tok.username != username {
+    if !can_admin && tok.username != username {
         return Err(VecoError::Forbidden("cannot revoke another user's token".into()).into());
     }
     let removed = state.store.revoke_token(&tok.id.to_string())?;
-    Ok(Json(serde_json::to_value(removed)?))
+    Ok(Json(sanitize_token(&removed)))
 }
 
 #[derive(Deserialize)]
@@ -260,18 +342,35 @@ struct OrgTeamReq {
     permission: TeamPermission,
 }
 
-async fn list_orgs(State(state): State<AppState>) -> std::result::Result<Json<Value>, ApiError> {
-    Ok(Json(serde_json::to_value(state.store.list_orgs()?)?))
+async fn list_orgs(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    let visible: Vec<_> = state
+        .store
+        .list_orgs()?
+        .into_iter()
+        .filter(|o| org_visible_to(o, &caller))
+        .collect();
+    Ok(Json(serde_json::to_value(visible)?))
 }
 
 async fn get_org(
     State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
     let org = state
         .store
         .get_org(&name)?
         .ok_or_else(|| VecoError::NotFound(format!("org not found: {name}")))?;
+    if !org_visible_to(&org, &caller) {
+        return Err(VecoError::NotFound(format!("org not found: {name}")).into());
+    }
     Ok(Json(serde_json::to_value(org)?))
 }
 
@@ -282,9 +381,19 @@ async fn create_org(
     Json(req): Json<CreateOrgReq>,
 ) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
     let p = extract_principal(&headers, via_unix.0, &state)?;
-    let Principal::User { username, .. } = p else {
+    let Principal::User {
+        username,
+        token_scopes,
+        ..
+    } = p
+    else {
         return Err(VecoError::Unauthorized("login required".into()).into());
     };
+    if let Some(ref scopes) = token_scopes
+        && !scopes.iter().any(|s| s.allows_action("org:create"))
+    {
+        return Err(VecoError::Forbidden("token scope denies org creation".into()).into());
+    }
     let org = state.store.create_org(
         &req.name,
         req.display_name.as_deref(),
@@ -377,13 +486,40 @@ async fn list_repos(
                 .evaluate(&AuthzRequest {
                     principal: principal.clone(),
                     action: "repo:read".into(),
-                    path: rp,
+                    path: rp.clone(),
                     ref_name: None,
                     repo: Some(r.clone()),
                 })?
                 .allowed
         {
-            visible.push(r);
+            let mut sanitized = r;
+            if !principal.is_admin()
+                && !acl
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: "webhook:admin".into(),
+                        path: rp.clone(),
+                        ref_name: None,
+                        repo: None,
+                    })?
+                    .allowed
+            {
+                sanitized.webhooks.clear();
+            }
+            if !principal.is_admin()
+                && !acl
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: "mirror:admin".into(),
+                        path: rp,
+                        ref_name: None,
+                        repo: None,
+                    })?
+                    .allowed
+            {
+                sanitized.mirrors.clear();
+            }
+            visible.push(sanitized);
         }
     }
     Ok(Json(serde_json::to_value(visible)?))
@@ -457,10 +593,13 @@ async fn restore_trash(
         .as_deref()
         .map(RepoPath::parse)
         .transpose()?;
-    let check_path = target
-        .clone()
-        .unwrap_or(RepoPath::parse(&entry.original_path)?);
-    authorize(&state, &principal, "repo:restore", &check_path, None)?;
+    let orig_path = RepoPath::parse(&entry.original_path)?;
+    authorize(&state, &principal, "repo:restore", &orig_path, None)?;
+    if let Some(ref dst) = target
+        && dst.canonical() != orig_path.canonical()
+    {
+        authorize(&state, &principal, "repo:create", dst, None)?;
+    }
     let rec = state.repos.restore_repo(&id, target.as_ref())?;
     Ok(Json(serde_json::to_value(rec)?))
 }
@@ -495,12 +634,65 @@ struct MkdirReq {
 
 async fn list_folders(
     State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
     Query(q): Query<FolderQuery>,
 ) -> std::result::Result<Json<Value>, ApiError> {
+    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let policy = Policy::load_or_default(&state.config.policy_path())?;
+    let acl = AclEngine::new(policy, state.store.clone());
+
     let ns = q.path.as_deref().map(NamespacePath::parse).transpose()?;
-    Ok(Json(serde_json::to_value(
-        state.repos.folder_ls(ns.as_ref())?,
-    )?))
+    let raw = state.repos.folder_ls(ns.as_ref())?;
+    let mut visible = Vec::new();
+    for entry in raw {
+        if entry.kind == "repo" {
+            if let Ok(rp) = RepoPath::parse(&entry.path)
+                && acl
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: "repo:read".into(),
+                        path: rp,
+                        ref_name: None,
+                        repo: None,
+                    })?
+                    .allowed
+            {
+                visible.push(entry);
+            }
+        } else if let Ok(sub_ns) = NamespacePath::parse(&entry.path) {
+            let synthetic = RepoPath::parse(&format!("{}/placeholder", sub_ns.canonical()))?;
+            let direct_ok = acl
+                .evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: "folder:read".into(),
+                    path: synthetic,
+                    ref_name: None,
+                    repo: None,
+                })?
+                .allowed;
+            let has_visible_repo = if direct_ok {
+                true
+            } else {
+                state.store.list_repos_under(&sub_ns)?.into_iter().any(|r| {
+                    RepoPath::parse(&r.path).is_ok_and(|rp| {
+                        acl.evaluate(&AuthzRequest {
+                            principal: principal.clone(),
+                            action: "repo:read".into(),
+                            path: rp,
+                            ref_name: None,
+                            repo: Some(r),
+                        })
+                        .is_ok_and(|d| d.allowed)
+                    })
+                })
+            };
+            if has_visible_repo {
+                visible.push(entry);
+            }
+        }
+    }
+    Ok(Json(serde_json::to_value(visible)?))
 }
 
 async fn mkdir_folder(
@@ -535,9 +727,24 @@ struct AclCheckReq {
 
 async fn acl_check(
     State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
     Json(req): Json<AclCheckReq>,
 ) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
     let p = crate::cli::acl::resolve_principal(&req.principal, &state.store)?;
+    if !caller.is_admin() {
+        let same_user = caller
+            .username()
+            .zip(p.username())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !same_user {
+            return Err(VecoError::Forbidden(
+                "checking permissions for another principal requires admin privileges".into(),
+            )
+            .into());
+        }
+    }
     let rp = RepoPath::parse(&req.path)?;
     let policy = Policy::load_or_default(&state.config.policy_path())?;
     let dec = AclEngine::new(policy, state.store.clone()).evaluate(&AuthzRequest {
@@ -552,7 +759,10 @@ async fn acl_check(
 
 async fn acl_policy_get(
     State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0)?;
     let policy = Policy::load_or_default(&state.config.policy_path())?;
     Ok(Json(json!({
         "policy": policy,
@@ -683,8 +893,26 @@ async fn code_search(
     Ok(Json(serde_json::to_value(hits)?))
 }
 
-async fn rad_status(State(state): State<AppState>) -> std::result::Result<Json<Value>, ApiError> {
-    Ok(Json(serde_json::to_value(state.radicle.status(None)?)?))
+async fn rad_status(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal(&headers, via_unix.0, &state)?;
+    if matches!(caller, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    }
+    let status = state.radicle.status(None)?;
+    if caller.is_admin() {
+        Ok(Json(serde_json::to_value(status)?))
+    } else {
+        Ok(Json(json!({
+            "enabled": status.enabled,
+            "nid": status.nid,
+            "node_online": status.node_online,
+            "seeds": status.seeds,
+        })))
+    }
 }
 
 async fn doctor_check(
@@ -701,7 +929,10 @@ async fn doctor_check(
 
 async fn storage_stats(
     State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0)?;
     Ok(Json(serde_json::to_value(crate::maint::compute_stats(
         &state.config,
         &state.store,
@@ -758,10 +989,17 @@ async fn repo_ops_get(
 
     match op {
         "info" => {
-            let rec = state
+            let mut rec = state
                 .store
                 .get_repo_by_path(&rp)?
                 .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            // Redact mirror and webhook config unless caller has admin rights on the repo.
+            if authorize(&state, &principal, "webhook:admin", &rp, None).is_err() {
+                rec.webhooks.clear();
+            }
+            if authorize(&state, &principal, "mirror:admin", &rp, None).is_err() {
+                rec.mirrors.clear();
+            }
             Ok(Json(rec).into_response())
         }
         "branches" => Ok(Json(list_branches(&bare)?).into_response()),
@@ -867,10 +1105,12 @@ async fn repo_ops_get(
         }
         "rad" => Ok(Json(state.radicle.status(Some(&rp))?).into_response()),
         "mirrors" => {
+            authorize(&state, &principal, "mirror:admin", &rp, None)?;
             let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
             Ok(Json(eng.list_mirrors(Some(&rp))?).into_response())
         }
         "webhooks" => {
+            authorize(&state, &principal, "webhook:admin", &rp, None)?;
             let eng =
                 crate::webhooks::WebhookEngine::new(state.config.clone(), state.store.clone());
             Ok(Json(eng.list_webhooks(&rp)?).into_response())
@@ -935,6 +1175,7 @@ async fn repo_ops_post(
                         .map(ToString::to_string),
                 },
             )?;
+            publish_api_push(&state, &rp, &actor, &res.full_ref, &res.commit_oid);
             Ok(Json(serde_json::to_value(res)?))
         }
         "branch" => {
@@ -948,6 +1189,7 @@ async fn repo_ops_post(
                 Some(&format!("refs/heads/{name}")),
             )?;
             let oid = create_branch(&bare, &name, target)?;
+            publish_api_push(&state, &rp, &actor, &format!("refs/heads/{name}"), &oid);
             Ok(Json(json!({ "branch": name, "oid": oid })))
         }
         "tag" => {
@@ -962,6 +1204,7 @@ async fn repo_ops_post(
                 Some(&format!("refs/tags/{name}")),
             )?;
             let oid = create_tag(&bare, &name, target, message, &author)?;
+            publish_api_push(&state, &rp, &actor, &format!("refs/tags/{name}"), &oid);
             Ok(Json(json!({ "tag": name, "oid": oid })))
         }
         "release" => {
@@ -1003,6 +1246,7 @@ async fn repo_ops_post(
                 str_vec_field(&body, "assignees"),
                 &author,
             )?;
+            publish_api_cob(&state, &rp, "issue", &issue.id, "create", &actor);
             Ok(Json(serde_json::to_value(issue)?))
         }
         "issues/comment" => {
@@ -1014,6 +1258,7 @@ async fn repo_ops_post(
                 None,
                 &author,
             )?;
+            publish_api_cob(&state, &rp, "issue", &issue.id, "comment", &actor);
             Ok(Json(serde_json::to_value(issue)?))
         }
         "patches" => {
@@ -1042,6 +1287,7 @@ async fn repo_ops_post(
                     author,
                 },
             )?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "create", &actor);
             Ok(Json(serde_json::to_value(patch)?))
         }
         "patches/review" => {
@@ -1054,6 +1300,7 @@ async fn repo_ops_post(
                 body.get("summary").and_then(Value::as_str).unwrap_or(""),
                 &author,
             )?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "review", &actor);
             Ok(Json(serde_json::to_value(patch)?))
         }
         "patches/merge" => {
@@ -1083,6 +1330,8 @@ async fn repo_ops_post(
                 dec.requirements,
                 rec.ci_statuses,
             )?;
+            publish_api_push(&state, &rp, &actor, &res.full_ref, &res.commit_oid);
+            publish_api_cob(&state, &rp, "patch", &merged.id, "merge", &actor);
             Ok(Json(json!({ "patch": merged, "merge": res })))
         }
         "archive-toggle" => {
@@ -1233,6 +1482,40 @@ async fn repo_ops_delete(
             Ok(Json(serde_json::to_value(res)?))
         }
         other => Err(VecoError::NotFound(format!("unknown DELETE repo op: {other}")).into()),
+    }
+}
+
+fn publish_api_push(state: &AppState, rp: &RepoPath, actor: &str, full_ref: &str, new_oid: &str) {
+    if let Ok(Some(rec)) = state.store.get_repo_by_path(rp) {
+        state.bus.publish(VecoEvent::Push {
+            repo_uuid: rec.uuid,
+            repo_path: rec.path,
+            actor: actor.to_string(),
+            updates: vec![crate::events::RefUpdate {
+                old_oid: "0000000000000000000000000000000000000000".to_string(),
+                new_oid: new_oid.to_string(),
+                ref_name: full_ref.to_string(),
+            }],
+        });
+    }
+}
+
+fn publish_api_cob(
+    state: &AppState,
+    rp: &RepoPath,
+    kind: &str,
+    object_id: &str,
+    action: &str,
+    actor: &str,
+) {
+    if let Ok(Some(rec)) = state.store.get_repo_by_path(rp) {
+        state.bus.publish(VecoEvent::CobChanged {
+            repo_uuid: rec.uuid,
+            kind: kind.to_string(),
+            object_id: object_id.to_string(),
+            action: action.to_string(),
+            actor: actor.to_string(),
+        });
     }
 }
 

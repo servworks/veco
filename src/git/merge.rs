@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::acl::BranchRequirements;
 use crate::error::{Result, VecoError};
 use crate::git::read::{open_gix, resolve_commit_oid};
-use crate::git::write::{CommitAuthor, commit_tree, resolve_exact_ref, update_ref_cas};
+use crate::git::write::{
+    CommitAuthor, commit_tree, resolve_exact_ref, update_ref_cas, validate_ref_short_name,
+};
 use crate::store::CiStatusRecord;
 
 /// Merge strategy applied when integrating a head branch or patch into a base branch.
@@ -77,6 +79,7 @@ pub struct MergeResult {
 
 /// Performs a worktree-free merge, squash, or true commit-replay rebase with conflict detection and CAS.
 pub fn merge_branches(bare_dir: &Path, req: &MergeRequest) -> Result<MergeResult> {
+    validate_ref_short_name(&req.base_branch)?;
     let full_ref = format!("refs/heads/{}", req.base_branch);
     let repo = open_gix(bare_dir)?;
 
@@ -113,6 +116,16 @@ pub fn merge_branches(bare_dir: &Path, req: &MergeRequest) -> Result<MergeResult
             return Err(VecoError::Forbidden(format!(
                 "branch requires passing CI checks for commit {head_oid}"
             )));
+        }
+    }
+    if req.requirements.require_signed_commits {
+        let to_check = list_commits_to_replay(bare_dir, &base_oid, &head_oid)?;
+        for cid in &to_check {
+            if !commit_has_signature(&repo, cid)? {
+                return Err(VecoError::Forbidden(format!(
+                    "branch requires signed commits; unsigned commit {cid}"
+                )));
+            }
         }
     }
 
@@ -187,6 +200,19 @@ pub fn merge_branches(bare_dir: &Path, req: &MergeRequest) -> Result<MergeResult
             })
         }
     }
+}
+
+/// Checks whether a commit object carries a `gpgsig` signature header.
+pub fn commit_has_signature(repo: &gix::Repository, oid_hex: &str) -> Result<bool> {
+    let oid = gix::ObjectId::from_hex(oid_hex.as_bytes())
+        .map_err(|e| VecoError::Git(format!("invalid commit oid '{oid_hex}': {e}")))?;
+    let commit = repo
+        .find_commit(oid)
+        .map_err(|e| VecoError::Git(format!("commit lookup failed for '{oid_hex}': {e}")))?;
+    let decoded = commit
+        .decode()
+        .map_err(|e| VecoError::Git(format!("commit decode failed for '{oid_hex}': {e}")))?;
+    Ok(decoded.extra_headers().pgp_signature().is_some())
 }
 
 struct ReplayCommitMeta {

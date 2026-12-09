@@ -170,9 +170,13 @@ pub fn extract_principal(
 
 /// Builds the complete Axum router combining `/api/v1/veco/*`, `/api/v1/*`, and Smart HTTP Git fallback.
 pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
-    Router::new()
+    let json_api = Router::new()
         .merge(api_veco::router())
         .merge(api_compat::router())
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024));
+
+    Router::new()
+        .merge(json_api)
         .fallback(smart_git_fallback)
         .layer(Extension(ViaUnixSocket(via_unix_socket)))
         .with_state(state)
@@ -210,6 +214,10 @@ pub async fn serve_unix(state: AppState, socket_path: &Path) -> Result<()> {
         let _ = fs::remove_file(socket_path);
     }
     let listener = tokio::net::UnixListener::bind(socket_path)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o660));
+    }
     let app = build_router(state, true);
     axum::serve(listener, app)
         .await

@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::git::init_bare_git_dir;
-use crate::mirror::ssh::apply_ssh_env;
+use crate::mirror::ssh::{apply_ssh_env, validate_remote_url};
 use crate::path::RepoPath;
 use crate::store::{MirrorDirection, MirrorLink, MirrorSyncState, RepoRecord, StateStore};
 
@@ -47,6 +47,7 @@ pub fn sync_mirror_link(
     repo: &RepoRecord,
     link: &MirrorLink,
 ) -> Result<MirrorSyncReport> {
+    validate_remote_url(&link.remote_url)?;
     // Private-repo guard: never leak private repositories to external remotes unless explicitly enabled.
     if repo.private
         && !cfg.mirror.allow_private_push
@@ -289,6 +290,7 @@ fn fetch_heads_into(
         .arg("fetch")
         .arg("--prune")
         .arg("--quiet")
+        .arg("--")
         .arg(remote)
         .arg(format!("+refs/heads/*:{dest_prefix}/*"));
     if use_ssh_env {
@@ -321,6 +323,7 @@ fn push_branch(
         .arg(work_dir)
         .arg("push")
         .arg("--quiet")
+        .arg("--")
         .arg(target)
         .arg(format!("{commit_oid}:refs/heads/{branch}"));
     if use_ssh_env {
