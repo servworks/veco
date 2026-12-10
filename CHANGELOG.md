@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.2] - 2026-12-10
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Add package check and .cast.lua
+
 ## [0.1.1] - 2026-12-09
 
 ### <!-- 0 -->⛰️  Features
