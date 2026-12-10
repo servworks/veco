@@ -103,6 +103,10 @@
           veco = vecoPkg;
         };
 
+        checks = {
+          veco = vecoPkg;
+        };
+
         devShells.default = pkgs.mkShell {
           packages = [
             pkgs.rustc
