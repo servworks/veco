@@ -32,4 +32,19 @@ require-registered-jti = false
 # bank_lfs_cache = "lfs"
 
 [radicle]
-enabled = false
+enabled = true
+node_enabled = true
+rad_home = "/var/lib/radicle"
+listen = ["0.0.0.0:8776"]
+# alias = "veco"
+# passphrase_file = "/run/credentials/veco.service/radicle-passphrase"
+# default_seeds = ["z6Mk...@seed.example.org:8776"]
+allow_private_publish = false
+
+[mirror]
+enabled = true
+interval_secs = 300
+# ssh_auth_sock = "/run/git-mirror-agent/agent.sock"
+# ssh_key_file = "/run/credentials/veco.service/mirror-ssh-key"
+github_port_443 = true
+allow_private_push = false

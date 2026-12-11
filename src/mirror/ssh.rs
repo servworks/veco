@@ -1,4 +1,4 @@
-//! SSH transport configuration for the built-in mirror engine (TPM agent, GitHub :443, known_hosts, probe).
+//! Native `russh` SSH transport configuration for the built-in mirror engine (agent/TPM, standalone key, GitHub :443, known_hosts, probe).
 
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -211,8 +211,30 @@ fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-/// Ensures merged `known_hosts` and optional GitHub `:443` `ssh_config` files exist in `state_dir/mirror/`.
+fn resolve_transport_binary() -> Result<PathBuf> {
+    if let Ok(override_bin) = std::env::var("VECO_SSH_TRANSPORT_BIN")
+        && !override_bin.trim().is_empty()
+    {
+        return Ok(PathBuf::from(override_bin));
+    }
+    std::env::current_exe().map_err(|e| {
+        VecoError::Internal(format!(
+            "failed to resolve veco executable for native SSH transport: {e}"
+        ))
+    })
+}
+
+/// Ensures merged `known_hosts` exists in `state_dir/mirror/` and builds a native `russh` `GIT_SSH_COMMAND`.
 pub fn prepare_mirror_ssh_env(cfg: &VecoConfig) -> Result<(String, Option<PathBuf>)> {
+    let veco_bin = resolve_transport_binary()?;
+    prepare_mirror_ssh_env_with_bin(cfg, &veco_bin)
+}
+
+/// Variant of [`prepare_mirror_ssh_env`] targeting an explicit `veco` binary path.
+pub fn prepare_mirror_ssh_env_with_bin(
+    cfg: &VecoConfig,
+    veco_bin: &std::path::Path,
+) -> Result<(String, Option<PathBuf>)> {
     let mirror_dir = cfg.state_dir.join("mirror");
     fs::create_dir_all(&mirror_dir)?;
 
@@ -230,19 +252,24 @@ pub fn prepare_mirror_ssh_env(cfg: &VecoConfig) -> Result<(String, Option<PathBu
     }
     write_atomic(&merged_known_hosts, combined.as_bytes(), false)?;
 
-    let ssh_config_path = mirror_dir.join("ssh_config");
-    let mut ssh_cfg =
-        String::from("Host *\n  BatchMode yes\n  IdentitiesOnly no\n  StrictHostKeyChecking yes\n");
-    if cfg.mirror.github_port_443 {
-        ssh_cfg.push_str("\nHost github.com\n  HostName ssh.github.com\n  Port 443\n  User git\n");
-    }
-    write_atomic(&ssh_config_path, ssh_cfg.as_bytes(), false)?;
-
-    let git_ssh_cmd = format!(
-        "ssh -F {} -o UserKnownHostsFile={} -o StrictHostKeyChecking=yes -o BatchMode=yes",
-        shell_single_quote(&ssh_config_path.display().to_string()),
+    let mut git_ssh_cmd = format!(
+        "{} __ssh-transport --known-hosts {}",
+        shell_single_quote(&veco_bin.display().to_string()),
         shell_single_quote(&merged_known_hosts.display().to_string()),
     );
+    if let Some(ref sock) = cfg.mirror.ssh_auth_sock {
+        git_ssh_cmd.push_str(" --auth-sock ");
+        git_ssh_cmd.push_str(&shell_single_quote(&sock.display().to_string()));
+    }
+    if let Some(ref key_file) = cfg.mirror.ssh_key_file {
+        git_ssh_cmd.push_str(" --key-file ");
+        git_ssh_cmd.push_str(&shell_single_quote(&key_file.display().to_string()));
+    }
+    if cfg.mirror.github_port_443 {
+        git_ssh_cmd.push_str(" --github-port-443");
+    }
+    git_ssh_cmd.push_str(" --");
+
     Ok((git_ssh_cmd, cfg.mirror.ssh_auth_sock.clone()))
 }
 
@@ -290,6 +317,7 @@ pub fn apply_ssh_env(
     {
         let (git_ssh_cmd, sock) = prepare_mirror_ssh_env(cfg)?;
         cmd.env("GIT_SSH_COMMAND", git_ssh_cmd);
+        cmd.env("GIT_SSH_VARIANT", "ssh");
         if let Some(s) = sock {
             cmd.env("SSH_AUTH_SOCK", s);
         }

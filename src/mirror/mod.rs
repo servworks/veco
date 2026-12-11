@@ -1,6 +1,7 @@
 //! Integral 3-way Git mirroring engine reacting to push events and running periodic pulls.
 
 pub mod ssh;
+pub mod ssh_transport;
 pub mod sync;
 
 use std::collections::BTreeMap;

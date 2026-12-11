@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0] - 2026-12-11
+
+### <!-- 0 -->⛰️  Features
+
+- Embed radicle-node and russh mirror
+- Migrate to oath v0.2.0
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Add flake.lock
+
 ## [0.1.2] - 2026-12-10
 
 ### <!-- 7 -->⚙️ Miscellaneous Tasks
