@@ -35,6 +35,8 @@ ipnet = "2"
 libloading = "0.8"
 memchr = "2"
 oath = { git = "https://github.com/servworks/gate.git", tag = "v0.2.0", features = ["flows", "ssh", "http", "tls", "client"] }
+radicle = "0.25.1"
+radicle-node = "0.21.1"
 rand = "0.9"
 rayon = "1"
 regex = "1"

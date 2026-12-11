@@ -216,16 +216,36 @@ impl AuthConfig {
     }
 }
 
-/// Radicle storage and node settings.
+/// Radicle storage and embedded `radicle-node` P2P settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RadicleConfig {
     /// Enable Radicle COB storage and P2P integration.
     pub enabled: bool,
-    /// Path to `RAD_HOME` containing `storage/` and `node/control.sock`.
+    /// Run the embedded in-process `radicle-node` runtime during `veco serve`.
+    #[serde(alias = "node-enabled")]
+    pub node_enabled: bool,
+    /// Path to `RAD_HOME` containing `keys/`, `storage/`, and `node/control.sock`.
+    #[serde(alias = "rad-home")]
     pub rad_home: PathBuf,
-    /// Default seed nodes for announcing published repositories.
+    /// P2P TCP listen addresses for the embedded `radicle-node` (empty disables inbound P2P).
+    pub listen: Vec<String>,
+    /// Optional Radicle node alias (defaults to a sanitized form of `domain` or `"veco"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Optional path to a file containing the passphrase for `RAD_HOME/keys/radicle`.
+    #[serde(
+        default,
+        alias = "passphrase-file",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub passphrase_file: Option<PathBuf>,
+    /// Default seed nodes (`<nid>@<host>:<port>`) for connecting and announcing published repos.
+    #[serde(alias = "default-seeds")]
     pub default_seeds: Vec<String>,
+    /// Allow publishing private repositories to Radicle P2P (disabled by default for security).
+    #[serde(alias = "allow-private-publish")]
+    pub allow_private_publish: bool,
 }
 
 /// Mirror engine settings.
@@ -235,12 +255,23 @@ pub struct MirrorConfig {
     /// Enable periodic mirror pulls and push-triggered sync.
     pub enabled: bool,
     /// Interval in seconds between periodic pull cycles.
+    #[serde(alias = "interval-secs")]
     pub interval_secs: u64,
     /// Optional `SSH_AUTH_SOCK` path (e.g. host `ssh-tpm-agent` socket).
+    #[serde(alias = "ssh-auth-sock")]
     pub ssh_auth_sock: Option<PathBuf>,
+    /// Optional OpenSSH private key file path for standalone mirror auth without an SSH agent.
+    #[serde(
+        default,
+        alias = "ssh-key-file",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ssh_key_file: Option<PathBuf>,
     /// Use `ssh.github.com:443` when connecting to GitHub SSH remotes.
+    #[serde(alias = "github-port-443")]
     pub github_port_443: bool,
     /// Allow pushing private repositories to external mirrors when explicitly configured.
+    #[serde(alias = "allow-private-push")]
     pub allow_private_push: bool,
 }
 
@@ -391,8 +422,13 @@ impl Default for RadicleConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            node_enabled: true,
             rad_home: PathBuf::from("/var/lib/radicle"),
+            listen: vec!["0.0.0.0:8776".to_string()],
+            alias: None,
+            passphrase_file: None,
             default_seeds: Vec::new(),
+            allow_private_publish: false,
         }
     }
 }
@@ -403,6 +439,7 @@ impl Default for MirrorConfig {
             enabled: true,
             interval_secs: 300,
             ssh_auth_sock: None,
+            ssh_key_file: None,
             github_port_443: true,
             allow_private_push: false,
         }
@@ -502,6 +539,19 @@ impl VecoConfig {
             && !v.is_empty()
         {
             self.radicle.rad_home = PathBuf::from(v);
+        }
+        if let Ok(v) = std::env::var("VECO_RADICLE_NODE_ENABLED") {
+            self.radicle.node_enabled = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Ok(v) = std::env::var("VECO_MIRROR_SSH_AUTH_SOCK")
+            && !v.is_empty()
+        {
+            self.mirror.ssh_auth_sock = Some(PathBuf::from(v));
+        }
+        if let Ok(v) = std::env::var("VECO_MIRROR_SSH_KEY_FILE")
+            && !v.is_empty()
+        {
+            self.mirror.ssh_key_file = Some(PathBuf::from(v));
         }
         if let Ok(v) = std::env::var("VECO_PROXY_SECRET")
             && !v.is_empty()

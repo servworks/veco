@@ -149,6 +149,9 @@ pub enum Command {
         #[arg(long)]
         key_id: String,
     },
+    /// Internal native `russh` SSH client transport invoked via `GIT_SSH_COMMAND` for mirroring.
+    #[command(name = "__ssh-transport", hide = true)]
+    SshTransport(SshTransportArgs),
     /// Execute a Git server-side hook (`pre-receive` or `post-receive`).
     Hook {
         /// Hook phase (`pre-receive` or `post-receive`).
@@ -175,6 +178,26 @@ pub enum Command {
     Api(ApiCmd),
     /// Inspect language registry and dynamic Tree-sitter syntax highlighting (`veco lang`).
     Lang(git::LangCmd),
+}
+
+/// Arguments for the hidden native `russh` SSH mirror transport (`veco __ssh-transport`).
+#[derive(Debug, Args)]
+pub struct SshTransportArgs {
+    /// Path to merged `known_hosts` file.
+    #[arg(long)]
+    pub known_hosts: PathBuf,
+    /// Optional SSH agent Unix domain socket (`SSH_AUTH_SOCK`).
+    #[arg(long)]
+    pub auth_sock: Option<PathBuf>,
+    /// Optional OpenSSH private key file path for standalone mirror authentication.
+    #[arg(long)]
+    pub key_file: Option<PathBuf>,
+    /// Rewrite `github.com:22` to `ssh.github.com:443`.
+    #[arg(long)]
+    pub github_port_443: bool,
+    /// Trailing SSH arguments provided by `git`.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+    pub args: Vec<String>,
 }
 
 /// Arguments for `veco login`.
@@ -857,6 +880,25 @@ pub async fn run(cli: Cli) -> Result<()> {
             let (base_url, token, insecure) = resolve_remote_target(&cli, true)?;
             return handle_whoami(&base_url, token, insecure, cli.json).await;
         }
+        Command::SshTransport(_) => {
+            let Command::SshTransport(args) = cli.command else {
+                unreachable!()
+            };
+            let code = crate::mirror::ssh_transport::run_ssh_transport(
+                crate::mirror::ssh_transport::SshTransportOptions {
+                    known_hosts: args.known_hosts,
+                    auth_sock: args.auth_sock,
+                    key_file: args.key_file,
+                    github_port_443: args.github_port_443,
+                    git_args: args.args,
+                },
+            )
+            .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
         Command::SshKey(_) => {
             let (base_url, token, insecure) = resolve_remote_target(&cli, true)?;
             let Command::SshKey(cmd) = cli.command else {
@@ -904,7 +946,11 @@ pub async fn run(cli: Cli) -> Result<()> {
         .unwrap_or_else(|| "root".to_string());
 
     match cli.command {
-        Command::Login(_) | Command::Use { .. } | Command::Whoami | Command::SshKey(_) => {
+        Command::Login(_)
+        | Command::Use { .. }
+        | Command::Whoami
+        | Command::SshKey(_)
+        | Command::SshTransport(_) => {
             unreachable!("handled before local store init")
         }
         Command::Admin(cmd) => handle_admin(cmd, &cfg, cli.json),
@@ -1002,6 +1048,19 @@ async fn shutdown_signal() {
 }
 
 async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result<()> {
+    let embedded_radicle = if cfg.radicle.enabled && cfg.radicle.node_enabled {
+        let cfg_rad = cfg.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                crate::radicle::EmbeddedRadicleNode::start(&cfg_rad)
+            })
+            .await
+            .map_err(|e| VecoError::Radicle(format!("radicle startup join error: {e}")))??,
+        )
+    } else {
+        None
+    };
+
     let state = crate::http::AppState::try_new(cfg.clone(), store.clone(), bus.clone())?;
 
     let rad_task = state.radicle.clone().spawn_event_listener(bus.clone());
@@ -1076,6 +1135,9 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     webhook_task.abort();
     ci_task.abort();
     maint_task.abort();
+    if let Some(node) = embedded_radicle {
+        let _ = tokio::task::spawn_blocking(move || node.shutdown()).await;
+    }
     #[cfg(unix)]
     let _ = fs::remove_file(&cfg.server.unix_socket);
 

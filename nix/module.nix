@@ -72,8 +72,15 @@ let
 
       radicle = {
         enabled = cfg.radicle.enable;
+        node_enabled = cfg.radicle.nodeEnable;
         rad_home = cfg.radicle.home;
+        listen = cfg.radicle.listen;
         default_seeds = cfg.radicle.defaultSeeds;
+        allow_private_publish = cfg.radicle.allowPrivatePublish;
+      } // lib.optionalAttrs (cfg.radicle.alias != null) {
+        alias = cfg.radicle.alias;
+      } // lib.optionalAttrs (cfg.radicle.passphraseFile != null) {
+        passphrase_file = toString cfg.radicle.passphraseFile;
       };
 
       mirror = {
@@ -83,6 +90,8 @@ let
         allow_private_push = cfg.mirror.allowPrivatePush;
       } // lib.optionalAttrs (cfg.mirror.sshAuthSock != null) {
         ssh_auth_sock = cfg.mirror.sshAuthSock;
+      } // lib.optionalAttrs (cfg.mirror.sshKeyFile != null) {
+        ssh_key_file = toString cfg.mirror.sshKeyFile;
       };
 
       ci =
@@ -326,19 +335,49 @@ in
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Enable native Radicle COB and P2P storage integration.";
+        description = "Enable native Radicle COB and embedded P2P storage integration.";
+      };
+
+      nodeEnable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Run the embedded in-process radicle-node runtime inside veco serve.";
       };
 
       home = lib.mkOption {
         type = lib.types.path;
         default = "/var/lib/radicle";
-        description = "Path to RAD_HOME containing storage/ and node/control.sock.";
+        description = "Path to RAD_HOME containing keys/, storage/, and node/control.sock.";
+      };
+
+      listen = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ "0.0.0.0:8776" ];
+        description = "P2P TCP listen addresses for the embedded radicle-node (empty disables inbound TCP).";
+      };
+
+      alias = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Radicle node alias (defaults to a sanitized domain or veco).";
+      };
+
+      passphraseFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime secret file containing the passphrase for RAD_HOME/keys/radicle.";
       };
 
       defaultSeeds = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Default Radicle seed nodes.";
+        description = "Default Radicle seed nodes (<nid>@<host>:<port>).";
+      };
+
+      allowPrivatePublish = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow publishing private repositories to Radicle P2P (disabled by default for security).";
       };
     };
 
@@ -359,6 +398,12 @@ in
         type = lib.types.nullOr lib.types.path;
         default = null;
         description = "Optional SSH_AUTH_SOCK path (e.g. host ssh-tpm-agent socket).";
+      };
+
+      sshKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime OpenSSH private key file path for standalone mirror auth without an SSH agent.";
       };
 
       githubPort443 = lib.mkOption {
@@ -462,8 +507,10 @@ in
           cfg.auth.token.mldsa65SecretFile
           cfg.auth.token.hs256SecretFile
           cfg.auth.proxy.proxySecretFile
+          cfg.radicle.passphraseFile
+          cfg.mirror.sshKeyFile
         ];
-        message = "services.veco secret file paths (*SecretFile, environmentFile) must be absolute runtime paths outside /nix/store/.";
+        message = "services.veco secret file paths (*SecretFile, passphraseFile, sshKeyFile, environmentFile) must be absolute runtime paths outside /nix/store/.";
       }
     ];
 
@@ -494,12 +541,11 @@ in
     systemd.services.veco = {
       description = "veco unified Git, Radicle & Forge engine";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ] ++ lib.optional cfg.radicle.enable "radicle-node.service";
+      after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
 
       path = [
         pkgs.git
-        pkgs.openssh
         pkgs.coreutils
       ];
 

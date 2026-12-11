@@ -1,6 +1,7 @@
 //! Native Radicle COB (`xyz.radicle.issue` and `xyz.radicle.patch`) and P2P sync subsystem.
 
 pub mod cob;
+pub mod node;
 pub mod sync;
 
 pub use cob::{
@@ -8,6 +9,7 @@ pub use cob::{
     NewPatchRequest, PATCH_TYPE_NAME, Patch, PatchMergeRecord, PatchReview, PatchRevision,
     PatchState, ReviewVerdict,
 };
+pub use node::EmbeddedRadicleNode;
 pub use sync::{RadicleEngine, RadicleRepoStatus, RadicleStatus, RadicleSyncReport};
 
 #[cfg(test)]
@@ -155,28 +157,112 @@ mod tests {
         assert_eq!(res.commits_created, 1);
         assert_eq!(merged.merges.len(), 1);
 
-        // 3. Publish private repo to Radicle storage: all issues & patches come along natively!
+        // 3. Private repositories are refused by Radicle P2P publishing by default.
         let rad = RadicleEngine::new(cfg.clone(), store.clone());
+        let private_err = rad.publish(&rp).unwrap_err();
+        assert!(matches!(private_err, crate::error::VecoError::Forbidden(_)));
+
+        // 4. Making the repo public allows real Radicle storage publishing with signed sigrefs.
+        let rec = store.get_repo_by_path(&rp).unwrap().unwrap();
+        store
+            .update_repo(rec.uuid, |r| {
+                r.private = false;
+                Ok(())
+            })
+            .unwrap();
+
         let published = rad.publish(&rp).unwrap();
         assert!(published.radicle.published);
-        let rid = published.rid.clone().unwrap();
-        assert!(rid.starts_with("rad:z"));
+        let rid_str = published.rid.clone().unwrap();
+        assert!(rid_str.starts_with("rad:z"));
+        let rid: ::radicle::identity::RepoId = rid_str.parse().unwrap();
 
-        let storage_bare = cfg
-            .radicle
-            .rad_home
-            .join("storage")
-            .join(rid.strip_prefix("rad:").unwrap());
-        let mirrored_issues = CobStore::list_issues(&storage_bare, None).unwrap();
-        let mirrored_patches = CobStore::list_patches(&storage_bare, None).unwrap();
-        assert_eq!(mirrored_issues.len(), 1);
-        assert_eq!(mirrored_issues[0].id, issue.id);
-        assert_eq!(mirrored_patches.len(), 1);
-        assert_eq!(mirrored_patches[0].state, PatchState::Merged);
+        let profile = node::ensure_profile(&cfg).unwrap();
+        let stored = ::radicle::storage::ReadStorage::repository(&profile.storage, rid).unwrap();
+        let doc = ::radicle::storage::ReadRepository::identity_doc(&stored).unwrap();
+        assert!(doc.is_public());
+        let remote =
+            ::radicle::storage::RemoteRepository::remote(&stored, &profile.public_key).unwrap();
+        let validations =
+            ::radicle::storage::ValidateRepository::validate_remote(&stored, &remote).unwrap();
+        assert!(
+            validations.is_empty(),
+            "unexpected Radicle storage validation errors: {validations:?}"
+        );
+
+        let nid_str = profile.public_key.to_string();
+        let raw_git = ::radicle::storage::WriteRepository::raw(&stored);
+        let issue_ref = format!(
+            "refs/namespaces/{nid_str}/refs/cobs/xyz.radicle.issue/{}",
+            issue.id
+        );
+        let patch_ref = format!(
+            "refs/namespaces/{nid_str}/refs/cobs/xyz.radicle.patch/{}",
+            patch.id
+        );
+        assert!(raw_git.find_reference(&issue_ref).is_ok());
+        assert!(raw_git.find_reference(&patch_ref).is_ok());
 
         // Unpublish keeps local COBs intact.
         let unpublished = rad.unpublish(&rp).unwrap();
         assert!(!unpublished.radicle.published);
         assert_eq!(CobStore::list_issues(&bare, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn embedded_radicle_node_boots_announces_and_shuts_down() {
+        let tmp = tempdir().unwrap();
+        let mut cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+        cfg.radicle.listen = vec!["127.0.0.1:0".to_string()];
+
+        let store = StateStore::open(&cfg.state_dir).unwrap();
+        store.create_user("alice", None, None, true, false).unwrap();
+        let mgr = RepoManager::new(cfg.clone(), store.clone(), EventBus::default());
+        let rp = RepoPath::parse("alice/p2p-demo").unwrap();
+        mgr.create_repo(&rp, Some(false), Some("public p2p demo"), None)
+            .unwrap();
+        let bare = rp.bare_disk_path(&cfg.repos_dir);
+        write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "README.md".into(),
+                content: b"hello radicle\n".to_vec(),
+                message: "init".into(),
+                author: CommitAuthor {
+                    name: "alice".into(),
+                    email: "alice@example.com".into(),
+                },
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        let embedded = EmbeddedRadicleNode::start_isolated(&cfg).unwrap();
+        assert_eq!(embedded.local_addrs().len(), 1);
+        assert!(embedded.socket_path().exists());
+
+        let rad = RadicleEngine::new(cfg.clone(), store.clone());
+        assert!(rad.node_online());
+        assert_eq!(rad.nid().unwrap(), embedded.nid().to_string());
+
+        let published = rad.publish(&rp).unwrap();
+        assert!(published.radicle.published);
+        let sync_report = rad.sync(&rp).unwrap();
+        assert!(sync_report.pushed_to_storage);
+        assert!(sync_report.announced_to_node);
+
+        // Signed delegate update against rad/id identity COB.
+        let other_key =
+            ::radicle::crypto::SigningKey::from_seed(::radicle::crypto::Seed::new([7u8; 32]));
+        let other_did =
+            ::radicle::identity::Did::from(*::radicle::crypto::Signer::public_key(&other_key))
+                .to_string();
+        let delegates = rad.update_delegates(&rp, Some(&other_did), None).unwrap();
+        assert!(delegates.contains(&other_did));
+
+        embedded.shutdown();
+        assert!(!rad.node_online());
     }
 }
