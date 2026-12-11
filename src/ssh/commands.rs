@@ -1,6 +1,6 @@
 //! SSH quick commands (`ssh veco@host whoami|ls|info|create|mv|perm|trash|restore|list-trash|mirror|rad`).
 
-use crate::acl::{AclEngine, AuditLog, AuthzRequest, Policy};
+use crate::acl::{AclEngine, AuditLog, AuthzRequest, DecisionReason, Policy};
 use crate::auth::Principal;
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
@@ -32,11 +32,11 @@ pub fn execute_ssh_command(
         "help" | "-h" | "--help" => Ok(help_text(principal)),
         "whoami" => {
             let mut out = format!("principal: {}\n", principal.label());
-            if let Principal::User {
-                username, is_admin, ..
-            } = principal
-            {
-                out.push_str(&format!("username:  {username}\nadmin:     {is_admin}\n"));
+            if let Principal::User { username, .. } = principal {
+                out.push_str(&format!(
+                    "username:  {username}\nadmin:     {}\n",
+                    principal.is_admin()
+                ));
             }
             Ok(out)
         }
@@ -218,13 +218,16 @@ fn handle_perm(args: &[String], principal: &Principal, acl: &AclEngine) -> Resul
             let action = &args[1];
             let rp = RepoPath::parse(&args[2])?;
             let ref_name = parse_ref_flag(&args[3..]);
-            let dec = acl.evaluate(&AuthzRequest {
+            let mut dec = acl.evaluate(&AuthzRequest {
                 principal: principal.clone(),
                 action: action.clone(),
-                path: rp,
+                path: rp.clone(),
                 ref_name,
                 repo: None,
             })?;
+            if !principal.is_admin() && !can_read_repo(acl, principal, &rp)? {
+                redact_unreadable_decision(&mut dec);
+            }
             Ok(format!(
                 "{} ({:?}) {}\n",
                 if dec.allowed { "ALLOW" } else { "DENY" },
@@ -236,13 +239,16 @@ fn handle_perm(args: &[String], principal: &Principal, acl: &AclEngine) -> Resul
             let action = &args[1];
             let rp = RepoPath::parse(&args[2])?;
             let ref_name = parse_ref_flag(&args[3..]);
-            let dec = acl.evaluate(&AuthzRequest {
+            let mut dec = acl.evaluate(&AuthzRequest {
                 principal: principal.clone(),
                 action: action.clone(),
-                path: rp,
+                path: rp.clone(),
                 ref_name,
                 repo: None,
             })?;
+            if !principal.is_admin() && !can_read_repo(acl, principal, &rp)? {
+                redact_unreadable_decision(&mut dec);
+            }
             let mut out = format!(
                 "{} ({:?}) {}\n",
                 if dec.allowed { "ALLOW" } else { "DENY" },
@@ -269,6 +275,26 @@ fn handle_perm(args: &[String], principal: &Principal, acl: &AclEngine) -> Resul
         _ => Err(VecoError::InvalidInput(
             "usage: perm check|explain <action> <path> [--ref <r>] | perm ls <path>".into(),
         )),
+    }
+}
+
+fn can_read_repo(acl: &AclEngine, principal: &Principal, rp: &RepoPath) -> Result<bool> {
+    Ok(acl
+        .evaluate(&AuthzRequest {
+            principal: principal.clone(),
+            action: "repo:read".to_string(),
+            path: rp.clone(),
+            ref_name: None,
+            repo: None,
+        })?
+        .allowed)
+}
+
+fn redact_unreadable_decision(dec: &mut crate::acl::Decision) {
+    dec.trace.clear();
+    dec.requirements = Default::default();
+    if !dec.allowed && dec.reason == DecisionReason::ArchivedLock {
+        dec.reason = DecisionReason::DefaultDeny;
     }
 }
 

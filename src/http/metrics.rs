@@ -1,13 +1,19 @@
 //! Prometheus text exposition metrics registry (`GET /metrics`).
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use axum::extract::State;
-use axum::http::{HeaderValue, header};
+use axum::extract::{Extension, State};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 
-use crate::http::AppState;
+use crate::auth::Principal;
+use crate::auth::external::canonicalize_ip;
+use crate::error::VecoError;
+use crate::http::{
+    ApiError, AppState, PeerIp, ViaUnixSocket, extract_principal_with_peer, resolve_peer_key,
+};
 use crate::store::MirrorSyncState;
 
 /// In-memory atomic counters shared across HTTP, SSH, and event pipelines.
@@ -65,8 +71,39 @@ impl MetricsRegistry {
     }
 }
 
-/// Renders Prometheus text format metrics for `GET /metrics`.
-pub async fn metrics_handler(State(state): State<AppState>) -> Response {
+/// Renders Prometheus text format metrics for `GET /metrics` (restricted to Unix socket, loopback peer, or admin auth).
+pub async fn metrics_handler(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> Response {
+    let effective_is_loopback = peer_ip.0.is_some_and(|ip| {
+        if !canonicalize_ip(ip).is_loopback() {
+            return false;
+        }
+        let key = resolve_peer_key(&headers, Some(ip), &state);
+        key.parse::<IpAddr>()
+            .is_ok_and(|resolved| canonicalize_ip(resolved).is_loopback())
+    });
+
+    if !via_unix.0 && !effective_is_loopback {
+        match extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state) {
+            Ok(p) if p.is_admin() => {}
+            Ok(Principal::Anonymous) => {
+                return ApiError(VecoError::Unauthorized("authentication required".into()))
+                    .into_response();
+            }
+            Ok(_) => {
+                return ApiError(VecoError::Forbidden(
+                    "administrator privileges required for /metrics".into(),
+                ))
+                .into_response();
+            }
+            Err(e) => return ApiError(e).into_response(),
+        }
+    }
+
     let users = state.store.list_users().map(|v| v.len()).unwrap_or(0);
     let orgs = state.store.list_orgs().map(|v| v.len()).unwrap_or(0);
     let repos = state.store.list_repos().unwrap_or_default();

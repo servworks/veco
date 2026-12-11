@@ -79,6 +79,11 @@ impl RadicleEngine {
 
     /// Returns the local Radicle node ID (`rad self --nid` or deterministic local veco NID).
     pub fn nid(&self) -> Result<String> {
+        if !self.config.radicle.enabled {
+            return Err(VecoError::InvalidInput(
+                "radicle integration is disabled".to_string(),
+            ));
+        }
         if let Ok(out) = Command::new("rad")
             .env("RAD_HOME", &self.config.radicle.rad_home)
             .args(["self", "--nid"])
@@ -110,6 +115,9 @@ impl RadicleEngine {
 
     /// Checks whether `radicle-node`'s control socket is present.
     pub fn node_online(&self) -> bool {
+        if !self.config.radicle.enabled {
+            return false;
+        }
         let sock = self
             .config
             .radicle
@@ -121,7 +129,11 @@ impl RadicleEngine {
 
     /// Returns Radicle node status and optional per-repository status.
     pub fn status(&self, repo_path: Option<&RepoPath>) -> Result<RadicleStatus> {
-        let nid = self.nid()?;
+        let nid = if self.config.radicle.enabled {
+            self.nid()?
+        } else {
+            String::new()
+        };
         let repo = match repo_path {
             Some(rp) => {
                 let rec = self

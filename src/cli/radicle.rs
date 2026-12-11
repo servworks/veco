@@ -862,6 +862,7 @@ pub fn handle_patch(
                     username: actor.to_ascii_lowercase(),
                     is_admin,
                     token_scopes: None,
+                    repo_grants: None,
                 },
                 action: "patch:merge".into(),
                 path: rp.clone(),

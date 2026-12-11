@@ -324,9 +324,26 @@ async fn api_authorization_redaction_and_escalation_guards() {
         .unwrap();
     assert_eq!(too_big.status(), 413);
 
-    // 9. Repo mirrors & webhooks endpoints require admin rights on the repo.
+    // 9. Repo mirrors & webhooks endpoints require authentication (401) and repo admin rights (403).
     assert_eq!(
         http.get(format!("{base}/api/v1/veco/repo/alice/pubrepo/-/mirrors"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        http.get(format!("{base}/api/v1/veco/repo/alice/pubrepo/-/webhooks"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        http.get(format!("{base}/api/v1/veco/repo/alice/pubrepo/-/mirrors"))
+            .bearer_auth(&bob_rw_tok)
             .send()
             .await
             .unwrap()
@@ -335,6 +352,7 @@ async fn api_authorization_redaction_and_escalation_guards() {
     );
     assert_eq!(
         http.get(format!("{base}/api/v1/veco/repo/alice/pubrepo/-/webhooks"))
+            .bearer_auth(&bob_rw_tok)
             .send()
             .await
             .unwrap()
@@ -764,6 +782,7 @@ require_signed_commits = true
             username: "alice".into(),
             is_admin: false,
             token_scopes: None,
+            repo_grants: None,
         },
         &[RefUpdate {
             old_oid: c1.commit_oid,

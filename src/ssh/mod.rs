@@ -3,13 +3,15 @@
 pub mod commands;
 pub mod transport;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
+use chrono::Utc;
 use rand::RngCore;
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::{
@@ -17,17 +19,24 @@ use russh::server::{
 };
 use russh::{Channel, ChannelId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
+use crate::auth::external::canonicalize_ip;
 use crate::auth::{AuthService, Principal};
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::events::EventBus;
+use crate::hooks::validate_git_protocol;
 use crate::http::metrics::MetricsRegistry;
 use crate::http::ratelimit::RateLimiter;
 use crate::ssh::commands::execute_ssh_command;
 use crate::ssh::transport::{GitSshCommand, prepare_git_command, run_git_stdio, spawn_git_piped};
-use crate::store::{SshKeyKind, StateStore, write_atomic};
+use crate::store::{StateStore, write_atomic};
+
+const MAX_SSH_CONNECTIONS: usize = 128;
+const MAX_OPEN_SSH_CHANNELS: usize = 4;
+const SSH_INACTIVITY_TIMEOUT_SECS: u64 = 300;
+const SSH_MAX_AUTH_ATTEMPTS: usize = 6;
 
 /// Native `russh` SSH server handling Git pack transport and SSH quick commands.
 #[derive(Clone)]
@@ -38,6 +47,7 @@ pub struct VecoSshServer {
     bus: EventBus,
     metrics: Arc<MetricsRegistry>,
     ratelimit: Arc<RateLimiter>,
+    conn_semaphore: Arc<Semaphore>,
 }
 
 impl VecoSshServer {
@@ -56,6 +66,7 @@ impl VecoSshServer {
             bus,
             metrics,
             ratelimit,
+            conn_semaphore: Arc::new(Semaphore::new(MAX_SSH_CONNECTIONS)),
         }
     }
 
@@ -94,14 +105,30 @@ impl VecoSshServer {
     pub async fn serve_on(mut self, listener: tokio::net::TcpListener) -> Result<()> {
         let host_key = Self::load_or_create_host_key(&self.config.server.ssh_host_key)?;
         let mut ssh_cfg = SshConfig {
-            auth_rejection_time: std::time::Duration::from_millis(100),
+            auth_rejection_time: Duration::from_millis(100),
+            inactivity_timeout: Some(Duration::from_secs(SSH_INACTIVITY_TIMEOUT_SECS)),
+            max_auth_attempts: SSH_MAX_AUTH_ATTEMPTS,
             ..SshConfig::default()
         };
         ssh_cfg.keys.push(host_key);
         let ssh_cfg = Arc::new(ssh_cfg);
-        self.run_on_socket(ssh_cfg, &listener)
-            .await
-            .map_err(|e| VecoError::Internal(format!("SSH server error: {e}")))
+
+        loop {
+            let (stream, peer_addr) = listener
+                .accept()
+                .await
+                .map_err(|e| VecoError::Internal(format!("SSH accept error: {e}")))?;
+            let Ok(permit) = self.conn_semaphore.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let handler = self.new_client(Some(peer_addr));
+            let cfg_clone = Arc::clone(&ssh_cfg);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = russh::server::run_stream(cfg_clone, stream, handler).await;
+            });
+        }
     }
 
     /// Binds `config.server.ssh_addr` and runs the SSH server.
@@ -119,7 +146,7 @@ impl Server for VecoSshServer {
     fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
         self.metrics.inc_ssh_connection();
         let peer_key = peer_addr
-            .map(|a| a.ip().to_string())
+            .map(|a| canonicalize_ip(a.ip()).to_string())
             .unwrap_or_else(|| "ssh-peer".to_string());
         SshSessionHandler {
             config: self.config.clone(),
@@ -131,9 +158,15 @@ impl Server for VecoSshServer {
             peer_key,
             principal: Principal::Anonymous,
             git_protocol: None,
-            stdin_tx: HashMap::new(),
+            open_channels: HashSet::new(),
+            active_git: HashMap::new(),
         }
     }
+}
+
+struct ActiveGitChannel {
+    stdin_tx: Option<mpsc::Sender<Bytes>>,
+    _cancel_tx: oneshot::Sender<()>,
 }
 
 /// Per-connection `russh` session state.
@@ -147,7 +180,8 @@ pub struct SshSessionHandler {
     peer_key: String,
     principal: Principal,
     git_protocol: Option<String>,
-    stdin_tx: HashMap<ChannelId, mpsc::Sender<Bytes>>,
+    open_channels: HashSet<ChannelId>,
+    active_git: HashMap<ChannelId, ActiveGitChannel>,
 }
 
 impl Handler for SshSessionHandler {
@@ -183,11 +217,19 @@ impl Handler for SshSessionHandler {
 
     async fn channel_open_session(
         &mut self,
-        _channel: Channel<Msg>,
+        channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
+        if self.open_channels.len() >= MAX_OPEN_SSH_CHANNELS {
+            let _ = reply
+                .reject(russh::ChannelOpenFailure::ResourceShortage)
+                .await;
+            return Ok(());
+        }
+        let id = channel.id();
         let _ = reply.accept().await;
+        self.open_channels.insert(id);
         Ok(())
     }
 
@@ -198,8 +240,10 @@ impl Handler for SshSessionHandler {
         variable_value: &str,
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        if variable_name == "GIT_PROTOCOL" {
-            self.git_protocol = Some(variable_value.to_string());
+        if variable_name == "GIT_PROTOCOL"
+            && let Some(proto) = validate_git_protocol(variable_value)
+        {
+            self.git_protocol = Some(proto.to_string());
         }
         let _ = session.channel_success(channel);
         Ok(())
@@ -211,18 +255,22 @@ impl Handler for SshSessionHandler {
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
         let _ = session.channel_success(channel);
-        let msg = execute_ssh_command(
-            "help",
-            &self.principal,
-            &self.config,
-            &self.store,
-            &self.bus,
-        )
+        let principal = self.principal.clone();
+        let cfg = self.config.clone();
+        let store = self.store.clone();
+        let bus = self.bus.clone();
+        let msg = tokio::task::spawn_blocking(move || {
+            execute_ssh_command("help", &principal, &cfg, &store, &bus)
+        })
+        .await
+        .map_err(|e| VecoError::Internal(format!("ssh command task failed: {e}")))
+        .and_then(|r| r)
         .unwrap_or_else(|e| format!("error: {e}\n"));
         let _ = session.data(channel, Bytes::from(msg));
         let _ = session.exit_status_request(channel, 0);
         let _ = session.eof(channel);
         let _ = session.close(channel);
+        self.open_channels.remove(&channel);
         Ok(())
     }
 
@@ -259,17 +307,44 @@ impl Handler for SshSessionHandler {
                     Ok((bare_dir, envs)) => match spawn_git_piped(&git_cmd, &bare_dir, &envs) {
                         Ok(mut child) => {
                             let (tx, mut rx) = mpsc::channel::<Bytes>(64);
-                            self.stdin_tx.insert(channel, tx);
+                            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                            let (limit_tx, limit_rx) = oneshot::channel::<()>();
+                            self.active_git.insert(
+                                channel,
+                                ActiveGitChannel {
+                                    stdin_tx: Some(tx),
+                                    _cancel_tx: cancel_tx,
+                                },
+                            );
 
                             let mut child_stdin = child.stdin.take();
                             let mut child_stdout = child.stdout.take();
                             let mut child_stderr = child.stderr.take();
                             let handle = session.handle();
+                            let max_upload_bytes = self.config.server.max_upload_bytes;
+                            let git_timeout =
+                                Duration::from_secs(self.config.server.git_http_timeout_secs);
 
-                            // Forward SSH channel data into child stdin.
+                            // Forward SSH channel data into child stdin while enforcing max_upload_bytes.
+                            let stdin_handle = handle.clone();
                             tokio::spawn(async move {
+                                let mut uploaded: u64 = 0;
                                 if let Some(mut stdin) = child_stdin.take() {
                                     while let Some(chunk) = rx.recv().await {
+                                        uploaded = uploaded.saturating_add(chunk.len() as u64);
+                                        if uploaded > max_upload_bytes {
+                                            let _ = stdin_handle
+                                                .extended_data(
+                                                    channel,
+                                                    1,
+                                                    Bytes::from_static(
+                                                        b"veco: upload exceeds max_upload_bytes\n",
+                                                    ),
+                                                )
+                                                .await;
+                                            let _ = limit_tx.send(());
+                                            return;
+                                        }
                                         if stdin.write_all(&chunk).await.is_err() {
                                             break;
                                         }
@@ -278,7 +353,7 @@ impl Handler for SshSessionHandler {
                                 }
                             });
 
-                            // Forward child stdout & stderr back to SSH channel and send exit status.
+                            // Forward child stdout & stderr back to SSH channel and enforce timeout/drop kill.
                             tokio::spawn(async move {
                                 let out_handle = handle.clone();
                                 let out_task = tokio::spawn(async move {
@@ -322,10 +397,44 @@ impl Handler for SshSessionHandler {
                                     }
                                 });
 
-                                let status = child.wait().await;
+                                let wait_work = async {
+                                    let mut cancel_rx = cancel_rx;
+                                    let mut limit_rx = limit_rx;
+                                    let mut limit_closed = false;
+                                    loop {
+                                        tokio::select! {
+                                            status = child.wait() => break Some(status),
+                                            _ = &mut cancel_rx => {
+                                                let _ = child.start_kill();
+                                                let _ = child.wait().await;
+                                                break None;
+                                            }
+                                            res = &mut limit_rx, if !limit_closed => {
+                                                if res.is_ok() {
+                                                    let _ = child.start_kill();
+                                                    let _ = child.wait().await;
+                                                    break None;
+                                                }
+                                                limit_closed = true;
+                                            }
+                                        }
+                                    }
+                                };
+                                let status =
+                                    match tokio::time::timeout(git_timeout, wait_work).await {
+                                        Ok(s) => s,
+                                        Err(_) => {
+                                            let _ = child.start_kill();
+                                            let _ = child.wait().await;
+                                            None
+                                        }
+                                    };
                                 let _ = out_task.await;
                                 let _ = err_task.await;
-                                let code = status.ok().and_then(|s| s.code()).unwrap_or(1) as u32;
+                                let code = status
+                                    .and_then(|r| r.ok())
+                                    .and_then(|s| s.code())
+                                    .unwrap_or(1) as u32;
                                 let _ = handle.exit_status_request(channel, code).await;
                                 let _ = handle.eof(channel).await;
                                 let _ = handle.close(channel).await;
@@ -352,13 +461,17 @@ impl Handler for SshSessionHandler {
                 }
             }
             Ok(None) => {
-                match execute_ssh_command(
-                    &cmd_str,
-                    &self.principal,
-                    &self.config,
-                    &self.store,
-                    &self.bus,
-                ) {
+                let principal = self.principal.clone();
+                let cfg = self.config.clone();
+                let store = self.store.clone();
+                let bus = self.bus.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    execute_ssh_command(&cmd_str, &principal, &cfg, &store, &bus)
+                })
+                .await
+                .map_err(|e| VecoError::Internal(format!("ssh command task failed: {e}")))
+                .and_then(|r| r);
+                match res {
                     Ok(output) => {
                         let _ = session.data(channel, Bytes::from(output));
                         let _ = session.exit_status_request(channel, 0);
@@ -371,6 +484,7 @@ impl Handler for SshSessionHandler {
                 }
                 let _ = session.eof(channel);
                 let _ = session.close(channel);
+                self.open_channels.remove(&channel);
             }
             Err(e) => {
                 let _ = session.extended_data(channel, 1, Bytes::from(format!("veco: {e}\n")));
@@ -389,7 +503,9 @@ impl Handler for SshSessionHandler {
         data: &[u8],
         _session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        if let Some(tx) = self.stdin_tx.get(&channel) {
+        if let Some(active) = self.active_git.get(&channel)
+            && let Some(ref tx) = active.stdin_tx
+        {
             let _ = tx.send(Bytes::copy_from_slice(data)).await;
         }
         Ok(())
@@ -400,7 +516,9 @@ impl Handler for SshSessionHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        self.stdin_tx.remove(&channel);
+        if let Some(active) = self.active_git.get_mut(&channel) {
+            active.stdin_tx = None;
+        }
         Ok(())
     }
 
@@ -409,7 +527,8 @@ impl Handler for SshSessionHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        self.stdin_tx.remove(&channel);
+        self.active_git.remove(&channel);
+        self.open_channels.remove(&channel);
         Ok(())
     }
 }
@@ -425,9 +544,13 @@ pub fn format_authorized_keys(store: &StateStore, veco_bin: &str) -> Result<Stri
             "veco_bin path contains unsafe characters for authorized_keys".into(),
         ));
     }
+    let now = Utc::now();
     let mut out = String::new();
     for key in store.list_ssh_keys()? {
         if key.public_key.contains(['\n', '\r']) {
+            continue;
+        }
+        if key.expires_at.is_some_and(|exp| now > exp) {
             continue;
         }
         let cmd = format!("{veco_bin} ssh-serve --key-id {}", key.id);
@@ -453,28 +576,12 @@ pub async fn serve_openssh_stdio(
         .find(|k| k.id.to_string() == key_id || k.fingerprint == key_id)
         .ok_or_else(|| VecoError::Unauthorized(format!("unknown SSH key id: {key_id}")))?;
 
-    let principal = match key.kind {
-        SshKeyKind::User { username } => {
-            let u = store
-                .get_user(&username)?
-                .ok_or_else(|| VecoError::Unauthorized("key owner missing".into()))?;
-            Principal::User {
-                username: u.username,
-                is_admin: u.is_admin,
-                token_scopes: None,
-            }
-        }
-        SshKeyKind::Deploy {
-            repo_uuid,
-            writable,
-        } => Principal::DeployKey {
-            key_id: key.id,
-            repo_uuid,
-            writable,
-        },
-    };
+    let principal =
+        AuthService::new(store.clone()).authenticate_ssh_fingerprint(&key.fingerprint)?;
 
-    let git_proto = std::env::var("GIT_PROTOCOL").ok();
+    let git_proto = std::env::var("GIT_PROTOCOL")
+        .ok()
+        .and_then(|v| validate_git_protocol(&v).map(ToString::to_string));
     if let Some(git_cmd) = GitSshCommand::try_parse(original_cmd)? {
         let (bare_dir, envs) =
             prepare_git_command(&git_cmd, &principal, cfg, store, bus, git_proto.as_deref())?;

@@ -216,11 +216,8 @@ pub async fn record_post_receive_with_options(
                             &author,
                         )
                     {
-                        println!(
-                            "veco: updated patch !{} -> {}",
-                            updated.number,
-                            &upd.new_oid[..upd.new_oid.len().min(7)]
-                        );
+                        let short_oid: String = upd.new_oid.chars().take(7).collect();
+                        println!("veco: updated patch !{} -> {short_oid}", updated.number);
                         let cob_event = VecoEvent::CobChanged {
                             repo_uuid: rec.uuid,
                             kind: "patch".to_string(),
@@ -246,7 +243,7 @@ pub async fn record_post_receive_with_options(
                 if let Ok(issue) = CobStore::get_issue(&bare, &id_str)
                     && issue.state == IssueState::Open
                 {
-                    let short = &commit_oid[..commit_oid.len().min(7)];
+                    let short: String = commit_oid.chars().take(7).collect();
                     let _ = CobStore::comment_issue(
                         &bare,
                         &issue.id,

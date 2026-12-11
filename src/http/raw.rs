@@ -1,5 +1,6 @@
 //! Raw file serving (`ETag`/`304`), pure-Rust SVG badges, and Atom XML feeds.
 
+use std::net::IpAddr;
 use std::path::Path;
 
 use axum::body::Body;
@@ -11,7 +12,7 @@ use crate::auth::Principal;
 use crate::error::Result;
 use crate::git::read::{list_commits, read_blob};
 use crate::git::write::list_releases;
-use crate::http::{AppState, extract_principal};
+use crate::http::{AppState, extract_principal_with_peer};
 use crate::path::RepoPath;
 use crate::radicle::{CobStore, IssueState};
 use crate::store::RepoRecord;
@@ -59,6 +60,16 @@ pub fn serve_raw_blob(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if content_type == "application/pdf" {
+        resp.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
     Ok(resp)
 }
 
@@ -68,6 +79,7 @@ pub fn handle_raw_shortcut(
     raw_path: &str,
     headers: &HeaderMap,
     via_unix: bool,
+    peer_ip: Option<IpAddr>,
 ) -> Option<Response> {
     let trimmed = raw_path.trim_start_matches('/');
     let (repo_part, rest) = trimmed.split_once("/raw/")?;
@@ -80,7 +92,7 @@ pub fn handle_raw_shortcut(
         Ok(p) => p,
         Err(e) => return Some((StatusCode::BAD_REQUEST, e.to_string()).into_response()),
     };
-    let principal = match extract_principal(headers, via_unix, state) {
+    let principal = match extract_principal_with_peer(headers, via_unix, peer_ip, state) {
         Ok(p) => p,
         Err(e) => return Some((StatusCode::UNAUTHORIZED, e.to_string()).into_response()),
     };
@@ -151,6 +163,11 @@ fn safe_mime_for_path(path: &str, is_binary: bool) -> &'static str {
 
 /// Renders a static shields.io-style SVG badge (zero executable content).
 pub fn render_svg_badge(label: &str, value: &str, color_hex: &str) -> Response {
+    let safe_color = if is_valid_hex_color(color_hex) {
+        color_hex
+    } else {
+        "#555"
+    };
     let left_w = (label.chars().count() as u32 * 7 + 16).max(36);
     let right_w = (value.chars().count() as u32 * 7 + 16).max(36);
     let total_w = left_w + right_w;
@@ -163,7 +180,7 @@ pub fn render_svg_badge(label: &str, value: &str, color_hex: &str) -> Response {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{total_w}\" height=\"20\" role=\"img\" aria-label=\"{safe_label}: {safe_value}\">\
 <linearGradient id=\"s\" x2=\"0\" y2=\"100%\"><stop offset=\"0\" stop-color=\"#bbb\" stop-opacity=\".1\"/><stop offset=\"1\" stop-opacity=\".1\"/></linearGradient>\
 <clipPath id=\"r\"><rect width=\"{total_w}\" height=\"20\" rx=\"3\" fill=\"#fff\"/></clipPath>\
-<g clip-path=\"url(#r)\"><rect width=\"{left_w}\" height=\"20\" fill=\"#555\"/><rect x=\"{left_w}\" width=\"{right_w}\" height=\"20\" fill=\"{color_hex}\"/><rect width=\"{total_w}\" height=\"20\" fill=\"url(#s)\"/></g>\
+<g clip-path=\"url(#r)\"><rect width=\"{left_w}\" height=\"20\" fill=\"#555\"/><rect x=\"{left_w}\" width=\"{right_w}\" height=\"20\" fill=\"{safe_color}\"/><rect width=\"{total_w}\" height=\"20\" fill=\"url(#s)\"/></g>\
 <g fill=\"#fff\" text-anchor=\"middle\" font-family=\"Verdana,Geneva,DejaVu Sans,sans-serif\" font-size=\"11\">\
 <text x=\"{left_x}\" y=\"14\">{safe_label}</text>\
 <text x=\"{right_x}\" y=\"14\">{safe_value}</text>\
@@ -177,7 +194,22 @@ pub fn render_svg_badge(label: &str, value: &str, color_hex: &str) -> Response {
     );
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     resp
+}
+
+fn is_valid_hex_color(raw: &str) -> bool {
+    let Some(hex) = raw.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Builds a repository status SVG badge (`ci`, `release`, or `issues`).

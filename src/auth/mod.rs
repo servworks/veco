@@ -1,18 +1,38 @@
-//! Authentication primitives for local users, SSH keys, deploy keys, PATs, and optional OIDC login.
+//! Authentication primitives for local users, SSH keys, deploy keys, PATs, PQ JWS, and reverse-proxy login.
 
 pub mod external;
+pub mod jwt;
+pub mod ssh_login;
+
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ssh_key::{HashAlg, PublicKey};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::error::{Result, VecoError};
 use crate::store::{SshKeyKind, SshKeyRecord, StateStore, TokenRecord, TokenScope};
 
 pub use external::{ExternalAuthAdapter, ExternalLoginHeaders};
+pub use jwt::{JwtAlg, JwtEngine, JwtTokenEntry, JwtTokenLedger, VecoRepoPerm, VecoRepoPermExt};
+pub use ssh_login::{CliLoginGrant, CliLoginStore, SshChallengeStore};
+
+/// Authentication mechanism that produced a `Principal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    /// Post-quantum Compact JWS (`HS512`, `ML-DSA-65`, or legacy `HS256`).
+    Jwt,
+    /// Trusted reverse-proxy forwarded headers (`[auth.proxy]` or legacy `external_login`).
+    Proxy,
+    /// Stateful `veco_*` personal access token.
+    Pat,
+    /// Unauthenticated request.
+    Anonymous,
+}
 
 /// Authenticated identity evaluated by the ACL and transport layers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,15 +40,18 @@ pub use external::{ExternalAuthAdapter, ExternalLoginHeaders};
 pub enum Principal {
     /// Unauthenticated visitor.
     Anonymous,
-    /// Authenticated user (local or externally logged-in), optionally constrained by PAT scopes.
+    /// Authenticated user (local, JWT, or externally logged-in), optionally constrained by scopes/grants.
     User {
         /// Canonical lowercase username.
         username: String,
         /// Global administrator flag.
         is_admin: bool,
-        /// Token scope restriction when authenticated via PAT.
+        /// Token scope restriction when authenticated via PAT or scoped JWT.
         #[serde(default)]
         token_scopes: Option<Vec<TokenScope>>,
+        /// Optional glob-keyed repository grants carried by a Servworks JWT.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_grants: Option<BTreeMap<String, VecoRepoPerm>>,
     },
     /// Repository-scoped SSH deploy key.
     DeployKey {
@@ -39,7 +62,7 @@ pub enum Principal {
         /// Whether write/push operations are permitted.
         writable: bool,
     },
-    /// Internal or integrated service identity (e.g. `service:muros`).
+    /// Internal or integrated service identity (e.g. `service:cast`).
     Service {
         /// Service identifier.
         name: String,
@@ -70,14 +93,18 @@ impl Principal {
         match self {
             Self::User {
                 is_admin: true,
-                token_scopes: None,
+                token_scopes,
+                repo_grants,
                 ..
-            } => true,
-            Self::User {
-                is_admin: true,
-                token_scopes: Some(scopes),
-                ..
-            } => scopes.contains(&TokenScope::Admin),
+            } => {
+                if repo_grants.as_ref().is_some_and(|g| !g.is_empty()) {
+                    return false;
+                }
+                match token_scopes {
+                    None => true,
+                    Some(scopes) => scopes.contains(&TokenScope::Admin),
+                }
+            }
             _ => false,
         }
     }
@@ -90,28 +117,41 @@ pub fn hash_token(raw: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Parses an OpenSSH public key and returns its normalized text and SHA-256 fingerprint.
+/// Maximum allowed length in bytes of a raw OpenSSH public key line.
+pub const MAX_SSH_PUBLIC_KEY_BYTES: usize = 4096;
+
+/// Minimum RSA modulus size in bits accepted for SSH public keys.
+pub const MIN_RSA_KEY_BITS: usize = 2048;
+
+/// Maximum number of SSH public keys permitted per user account.
+pub const MAX_SSH_KEYS_PER_USER: usize = 50;
+
+/// Parses an OpenSSH public key via `oath::flows`, enforces size/DSA rules, strips comments, and returns `(normalized, sha256_fp)`.
 pub fn parse_ssh_public_key(raw: &str) -> Result<(String, String)> {
-    let trimmed = raw.trim();
-    let parsed = PublicKey::from_openssh(trimmed)
-        .map_err(|e| VecoError::InvalidInput(format!("invalid OpenSSH public key: {e}")))?;
-    let fp = parsed.fingerprint(HashAlg::Sha256).to_string();
-    let normalized = parsed
-        .to_openssh()
-        .map_err(|e| VecoError::InvalidInput(format!("failed to encode OpenSSH key: {e}")))?;
-    Ok((normalized, fp))
+    if raw.len() > MAX_SSH_PUBLIC_KEY_BYTES {
+        return Err(VecoError::InvalidInput(format!(
+            "SSH public key exceeds {MAX_SSH_PUBLIC_KEY_BYTES} byte limit"
+        )));
+    }
+    let validated = oath::flows::parse_and_validate_ssh_pubkey(raw)
+        .map_err(|e| VecoError::InvalidInput(e.to_string()))?;
+    if validated.public_key.starts_with("ssh-dss ") {
+        return Err(VecoError::InvalidInput(
+            "DSA SSH public keys are rejected".to_string(),
+        ));
+    }
+    let stripped = validated
+        .public_key
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok((stripped, validated.fingerprint))
 }
 
 /// Constant-time byte slice equality check.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 /// Authentication service backed by `StateStore`.
@@ -133,6 +173,19 @@ impl AuthService {
         title: &str,
         public_key: &str,
     ) -> Result<SshKeyRecord> {
+        self.add_user_ssh_key_with_cap(username, title, public_key, None, None, None)
+    }
+
+    /// Registers an OpenSSH public key for an existing user with optional permission and expiry caps.
+    pub fn add_user_ssh_key_with_cap(
+        &self,
+        username: &str,
+        title: &str,
+        public_key: &str,
+        repo_grants: Option<BTreeMap<String, VecoRepoPerm>>,
+        admin_cap: Option<bool>,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<SshKeyRecord> {
         let user = self
             .store
             .get_user(username)?
@@ -148,6 +201,9 @@ impl AuthService {
             },
             created_at: Utc::now(),
             last_used: None,
+            repo_grants,
+            admin_cap,
+            expires_at,
         };
         self.store.insert_ssh_key(record)
     }
@@ -177,6 +233,9 @@ impl AuthService {
             },
             created_at: Utc::now(),
             last_used: None,
+            repo_grants: None,
+            admin_cap: None,
+            expires_at: None,
         };
         self.store.insert_ssh_key(record)
     }
@@ -188,6 +247,14 @@ impl AuthService {
             .find_ssh_key_by_fingerprint(fingerprint)?
             .ok_or_else(|| VecoError::Unauthorized("unknown SSH public key".to_string()))?;
 
+        if let Some(exp) = key.expires_at
+            && Utc::now() > exp
+        {
+            return Err(VecoError::Unauthorized(
+                "SSH public key expired".to_string(),
+            ));
+        }
+
         let _ = self.store.touch_ssh_key(fingerprint);
 
         match key.kind {
@@ -198,8 +265,9 @@ impl AuthService {
                     .ok_or_else(|| VecoError::Unauthorized("key owner does not exist".into()))?;
                 Ok(Principal::User {
                     username: user.username,
-                    is_admin: user.is_admin,
+                    is_admin: user.is_admin && key.admin_cap.unwrap_or(true),
                     token_scopes: None,
+                    repo_grants: key.repo_grants,
                 })
             }
             SshKeyKind::Deploy {
@@ -220,6 +288,18 @@ impl AuthService {
         name: &str,
         scopes: Vec<TokenScope>,
         expires_at: Option<DateTime<Utc>>,
+    ) -> Result<(String, TokenRecord)> {
+        self.create_token_with_cap(username, name, scopes, expires_at, None)
+    }
+
+    /// Creates a new personal access token with an optional `admin_cap`.
+    pub fn create_token_with_cap(
+        &self,
+        username: &str,
+        name: &str,
+        scopes: Vec<TokenScope>,
+        expires_at: Option<DateTime<Utc>>,
+        admin_cap: Option<bool>,
     ) -> Result<(String, TokenRecord)> {
         let user = self
             .store
@@ -247,6 +327,7 @@ impl AuthService {
             expires_at,
             created_at: Utc::now(),
             last_used: None,
+            admin_cap,
         };
         let saved = self.store.insert_token(record)?;
         Ok((raw, saved))
@@ -254,6 +335,14 @@ impl AuthService {
 
     /// Authenticates a bearer or basic-auth PAT string.
     pub fn authenticate_token(&self, raw_token: &str) -> Result<Principal> {
+        Ok(self.authenticate_token_with_expiry(raw_token)?.0)
+    }
+
+    /// Authenticates a PAT string and returns `(principal, optional_expiry_unix_secs)`.
+    pub fn authenticate_token_with_expiry(
+        &self,
+        raw_token: &str,
+    ) -> Result<(Principal, Option<i64>)> {
         let trimmed = raw_token.trim();
         if trimmed.is_empty() {
             return Err(VecoError::Unauthorized("empty token".to_string()));
@@ -277,11 +366,16 @@ impl AuthService {
 
         let _ = self.store.touch_token(record.id);
 
-        Ok(Principal::User {
-            username: user.username,
-            is_admin: user.is_admin,
-            token_scopes: Some(record.scopes),
-        })
+        let exp_ts = record.expires_at.map(|dt| dt.timestamp());
+        Ok((
+            Principal::User {
+                username: user.username,
+                is_admin: user.is_admin && record.admin_cap.unwrap_or(true),
+                token_scopes: Some(record.scopes),
+                repo_grants: None,
+            },
+            exp_ts,
+        ))
     }
 }
 
@@ -289,7 +383,7 @@ impl AuthService {
 mod tests {
     use super::*;
     use chrono::Duration;
-    use ssh_key::PrivateKey;
+    use ssh_key::{PrivateKey, PublicKey};
     use tempfile::tempdir;
 
     #[test]
@@ -311,6 +405,7 @@ mod tests {
                 username,
                 is_admin,
                 token_scopes,
+                ..
             } => {
                 assert_eq!(username, "alice");
                 assert!(is_admin);

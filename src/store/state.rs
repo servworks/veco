@@ -177,6 +177,15 @@ pub struct SshKeyRecord {
     /// Last authentication timestamp.
     #[serde(default)]
     pub last_used: Option<DateTime<Utc>>,
+    /// Optional repo-grant cap inherited from the caller that registered this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_grants: Option<std::collections::BTreeMap<String, crate::auth::VecoRepoPerm>>,
+    /// Optional admin cap inherited from the caller that registered this key (`Some(false)` caps to non-admin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_cap: Option<bool>,
+    /// Optional expiration timestamp inherited from an expiring caller token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Fine-grained personal access token capability scopes.
@@ -232,7 +241,17 @@ impl TokenScope {
     pub fn allows_action(&self, action: &str) -> bool {
         match self {
             Self::Admin => true,
-            Self::Write => !action.starts_with("acl:") && !action.starts_with("system:"),
+            Self::Write => {
+                !action.ends_with(":admin")
+                    && !matches!(
+                        action,
+                        "repo:purge" | "repo:trash" | "repo:mv" | "repo:archive"
+                    )
+                    && !action.starts_with("org:")
+                    && !action.starts_with("acl:")
+                    && !action.starts_with("system:")
+                    && !action.starts_with("user:")
+            }
             Self::Read => is_read_action(action),
             Self::RepoRead => {
                 matches!(
@@ -240,13 +259,28 @@ impl TokenScope {
                     "repo:read" | "folder:read" | "issue:read" | "patch:read" | "release:read"
                 )
             }
-            Self::RepoWrite => {
-                action.starts_with("repo:")
-                    || action.starts_with("folder:")
-                    || action.starts_with("ref:")
-                    || action.starts_with("tag:")
-                    || action.starts_with("release:")
-            }
+            Self::RepoWrite => matches!(
+                action,
+                "repo:read"
+                    | "repo:write"
+                    | "repo:create"
+                    | "folder:read"
+                    | "folder:create"
+                    | "ref:push"
+                    | "tag:create"
+                    | "release:read"
+                    | "release:write"
+                    | "wiki:write"
+                    | "issue:read"
+                    | "issue:write"
+                    | "patch:read"
+                    | "patch:write"
+                    | "patch:review"
+                    | "patch:merge"
+                    | "ci:read"
+                    | "ci:trigger"
+                    | "ci:write"
+            ),
             Self::IssueWrite => action.starts_with("issue:") || action == "repo:read",
             Self::PatchWrite => action.starts_with("patch:") || action == "repo:read",
             Self::OrgAdmin => action.starts_with("org:"),
@@ -284,6 +318,9 @@ pub struct TokenRecord {
     /// Last authentication timestamp.
     #[serde(default)]
     pub last_used: Option<DateTime<Utc>>,
+    /// Optional admin cap inherited from the caller that created this token (`Some(false)` caps to non-admin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_cap: Option<bool>,
 }
 
 /// Direction of a Git mirror link.
@@ -387,7 +424,7 @@ pub struct RadicleRepoConfig {
 pub struct CiStatusRecord {
     /// Commit SHA.
     pub commit: String,
-    /// Check context name (e.g. `muros/build`).
+    /// Check context name (e.g. `cast/build`).
     pub context: String,
     /// State (`pending`, `success`, `failure`, `error`).
     pub state: String,
@@ -1101,7 +1138,7 @@ impl StateStore {
         Ok(keys.into_iter().find(|k| k.fingerprint == fingerprint))
     }
 
-    /// Inserts a new SSH key record, rejecting duplicate fingerprints.
+    /// Inserts a new SSH key record, rejecting duplicate fingerprints and enforcing per-user key caps.
     pub fn insert_ssh_key(&self, record: SshKeyRecord) -> Result<SshKeyRecord> {
         let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "ssh_keys"))?;
         let mut keys: Vec<SshKeyRecord> = read_json_or_default(&self.ssh_keys_path())?;
@@ -1110,6 +1147,18 @@ impl StateStore {
                 "SSH key already registered: {}",
                 record.fingerprint
             )));
+        }
+        if let SshKeyKind::User { ref username } = record.kind {
+            let user_key_count = keys
+                .iter()
+                .filter(|k| matches!(&k.kind, SshKeyKind::User { username: u } if u.eq_ignore_ascii_case(username)))
+                .count();
+            if user_key_count >= crate::auth::MAX_SSH_KEYS_PER_USER {
+                return Err(VecoError::InvalidInput(format!(
+                    "user '{username}' has reached the maximum limit of {} SSH keys",
+                    crate::auth::MAX_SSH_KEYS_PER_USER
+                )));
+            }
         }
         keys.push(record.clone());
         write_json_atomic(&self.ssh_keys_path(), &keys, false)?;
@@ -1383,7 +1432,7 @@ impl StateStore {
                 entries.push(rec);
             }
         }
-        entries.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.deleted_at));
         Ok(entries)
     }
 

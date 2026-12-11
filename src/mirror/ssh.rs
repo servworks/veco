@@ -1,15 +1,18 @@
 //! SSH transport configuration for the built-in mirror engine (TPM agent, GitHub :443, known_hosts, probe).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::net::{IpAddr, ToSocketAddrs};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::store::write_atomic;
+use crate::webhooks::is_blocked_ssrf_ip;
 
 /// Pinned SSH host keys for major Git forges merged with admin-trusted `mirror/known_hosts`.
 const PINNED_KNOWN_HOSTS: &str = "\
@@ -35,8 +38,50 @@ pub struct ProbeReport {
     pub error: Option<String>,
 }
 
-/// Validates a remote mirror URL, blocking Git argument injection (`-`) and `ext::` command helpers.
+/// Validates a remote mirror URL, allowing only `https://`, `ssh://`, and validated SCP syntax while blocking SSRF targets.
 pub fn validate_remote_url(raw_url: &str) -> Result<()> {
+    let url = validate_remote_url_basic(raw_url)?;
+    if url.chars().any(char::is_whitespace) {
+        return Err(VecoError::InvalidInput(
+            "mirror remote_url must not contain whitespace".into(),
+        ));
+    }
+
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("ssh://") {
+        let parsed = Url::parse(url)
+            .map_err(|e| VecoError::InvalidInput(format!("invalid mirror remote_url: {e}")))?;
+        if !matches!(parsed.scheme(), "https" | "ssh") {
+            return Err(VecoError::Forbidden(format!(
+                "unsupported mirror URL scheme: {}",
+                parsed.scheme()
+            )));
+        }
+        if parsed.scheme() == "ssh" && parsed.username().starts_with('-') {
+            return Err(VecoError::InvalidInput(
+                "mirror SSH username cannot start with '-'".into(),
+            ));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| VecoError::InvalidInput("mirror remote_url missing host".into()))?;
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if parsed.scheme() == "ssh" { 22 } else { 443 });
+        validate_mirror_host(host, port)?;
+        return Ok(());
+    }
+
+    if url.contains("://") {
+        return Err(VecoError::Forbidden(format!(
+            "unsupported mirror URL scheme (allowed: https://, ssh://, SCP): {url}"
+        )));
+    }
+
+    validate_scp_remote(url)
+}
+
+pub(crate) fn validate_remote_url_basic(raw_url: &str) -> Result<&str> {
     let url = raw_url.trim();
     if url.is_empty() {
         return Err(VecoError::InvalidInput(
@@ -59,7 +104,107 @@ pub fn validate_remote_url(raw_url: &str) -> Result<()> {
             "unsupported git remote helper protocol: {url}"
         )));
     }
+    Ok(url)
+}
+
+fn validate_scp_remote(url: &str) -> Result<()> {
+    if url.starts_with('/') || url.starts_with('.') {
+        return Err(VecoError::Forbidden(format!(
+            "local filesystem mirror paths are not allowed: {url}"
+        )));
+    }
+    let Some((user, rest)) = url.split_once('@') else {
+        return Err(VecoError::Forbidden(format!(
+            "mirror remote_url must use https://, ssh://, or user@host:path: {url}"
+        )));
+    };
+    if user.is_empty()
+        || user.starts_with('-')
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(VecoError::InvalidInput(format!(
+            "invalid SSH username in mirror remote_url: {url}"
+        )));
+    }
+    let (host, path) = if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((h, p)) = after_open.split_once("]:") else {
+            return Err(VecoError::InvalidInput(format!(
+                "invalid bracketed IPv6 SCP mirror URL: {url}"
+            )));
+        };
+        (h, p)
+    } else {
+        let Some((h, p)) = rest.split_once(':') else {
+            return Err(VecoError::InvalidInput(format!(
+                "mirror SCP URL missing ':path': {url}"
+            )));
+        };
+        (h, p)
+    };
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.contains('/')
+        || host.contains('\\')
+        || host.contains('@')
+    {
+        return Err(VecoError::InvalidInput(format!(
+            "invalid host in mirror SCP URL: {url}"
+        )));
+    }
+    validate_mirror_host(host, 22)?;
+    if path.is_empty()
+        || path.starts_with('-')
+        || path.contains('\0')
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return Err(VecoError::InvalidInput(format!(
+            "invalid path in mirror SCP URL: {url}"
+        )));
+    }
     Ok(())
+}
+
+fn validate_mirror_host(host: &str, port: u16) -> Result<()> {
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if bare_host.is_empty() || bare_host.starts_with('-') {
+        return Err(VecoError::InvalidInput(format!(
+            "invalid mirror host: {host}"
+        )));
+    }
+    if bare_host.eq_ignore_ascii_case("localhost") || bare_host.ends_with(".localhost") {
+        return Err(VecoError::Forbidden(format!(
+            "SSRF guard blocked localhost mirror host: {host}"
+        )));
+    }
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        if is_blocked_ssrf_ip(ip) {
+            return Err(VecoError::Forbidden(format!(
+                "SSRF guard blocked private/internal mirror IP: {ip}"
+            )));
+        }
+        return Ok(());
+    }
+    if let Ok(addrs) = (bare_host, port).to_socket_addrs() {
+        for addr in addrs {
+            if is_blocked_ssrf_ip(addr.ip()) {
+                return Err(VecoError::Forbidden(format!(
+                    "SSRF guard blocked resolved private IP {} for mirror host {}",
+                    addr.ip(),
+                    host
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strips server secrets from child `git`/`ssh` process environments.
+pub(crate) fn strip_sensitive_env(cmd: &mut Command) {
+    cmd.env_remove("VECO_PROXY_SECRET")
+        .env_remove("VECO_CAST_TOKEN")
+        .env_remove("VECO_MUROS_TOKEN");
 }
 
 fn shell_single_quote(raw: &str) -> String {
@@ -130,10 +275,19 @@ pub fn trust_host_key(cfg: &VecoConfig, host_key_line: &str) -> Result<PathBuf> 
 }
 
 /// Applies mirror SSH environment variables (`GIT_SSH_COMMAND` and optional TPM `SSH_AUTH_SOCK`) to a `Command`.
-pub fn apply_ssh_env(cmd: &mut Command, cfg: &VecoConfig, remote_url: &str) -> Result<()> {
-    // Only inject strict SSH wrapper for remote SSH URLs (not local filesystem paths in tests).
-    let is_local = Path::new(remote_url).exists() || remote_url.starts_with("file://");
-    if !is_local && (remote_url.starts_with("ssh://") || remote_url.contains('@')) {
+pub fn apply_ssh_env(
+    cmd: &mut Command,
+    cfg: &VecoConfig,
+    remote_url: &str,
+    allow_local_remotes: bool,
+) -> Result<()> {
+    strip_sensitive_env(cmd);
+    let is_local = allow_local_remotes
+        && (std::path::Path::new(remote_url).exists() || remote_url.starts_with("file://"));
+    if !is_local
+        && (remote_url.starts_with("ssh://")
+            || (!remote_url.starts_with("https://") && remote_url.contains('@')))
+    {
         let (git_ssh_cmd, sock) = prepare_mirror_ssh_env(cfg)?;
         cmd.env("GIT_SSH_COMMAND", git_ssh_cmd);
         if let Some(s) = sock {
@@ -146,11 +300,33 @@ pub fn apply_ssh_env(cmd: &mut Command, cfg: &VecoConfig, remote_url: &str) -> R
 
 /// Probes reachability and advertised ref count of a remote Git mirror URL.
 pub fn probe_remote(cfg: &VecoConfig, remote_url: &str) -> Result<ProbeReport> {
-    validate_remote_url(remote_url)?;
+    probe_remote_inner(cfg, remote_url, false)
+}
+
+pub(crate) fn probe_remote_inner(
+    cfg: &VecoConfig,
+    remote_url: &str,
+    allow_local_remotes: bool,
+) -> Result<ProbeReport> {
+    if allow_local_remotes {
+        validate_remote_url_basic(remote_url)?;
+    } else {
+        validate_remote_url(remote_url)?;
+    }
     let start = Instant::now();
     let mut cmd = Command::new("git");
+    if !allow_local_remotes {
+        cmd.args([
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
+        ]);
+    } else {
+        cmd.args(["-c", "protocol.ext.allow=never"]);
+    }
     cmd.args(["ls-remote", "--heads", "--tags", "--", remote_url]);
-    apply_ssh_env(&mut cmd, cfg, remote_url)?;
+    apply_ssh_env(&mut cmd, cfg, remote_url, allow_local_remotes)?;
 
     let out = cmd.output()?;
     let latency_ms = start.elapsed().as_millis() as u64;

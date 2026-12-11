@@ -65,9 +65,10 @@ pub fn principal_from_env(store: &StateStore) -> Result<Principal> {
 }
 
 /// Reconstructs a `Principal` from a serialized label and optional env scope metadata.
-pub fn parse_principal_env(raw: &str, store: &StateStore) -> Result<Principal> {
+pub fn parse_principal_env(raw: &str, _store: &StateStore) -> Result<Principal> {
     if let Some(username) = raw.strip_prefix("user:") {
-        let is_admin = store.get_user(username)?.is_some_and(|u| u.is_admin);
+        let is_admin = std::env::var("VECO_IS_ADMIN")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let token_scopes = match std::env::var("VECO_TOKEN_SCOPES") {
             Ok(val) if !val.trim().is_empty() => {
                 let parsed: Result<Vec<TokenScope>> =
@@ -76,10 +77,17 @@ pub fn parse_principal_env(raw: &str, store: &StateStore) -> Result<Principal> {
             }
             _ => None,
         };
+        let repo_grants = match std::env::var("VECO_JWT_REPOS") {
+            Ok(val) if !val.trim().is_empty() => Some(serde_json::from_str(&val).map_err(|e| {
+                VecoError::Forbidden(format!("invalid VECO_JWT_REPOS (fail-closed): {e}"))
+            })?),
+            _ => None,
+        };
         return Ok(Principal::User {
             username: username.to_ascii_lowercase(),
             is_admin,
             token_scopes,
+            repo_grants,
         });
     }
     if let Some(key_id_str) = raw.strip_prefix("deploy:") {

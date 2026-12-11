@@ -36,6 +36,14 @@ pub enum VecoError {
     #[error("locked: {0}")]
     Locked(String),
 
+    /// Caller exceeded an active rate or concurrency limit.
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
+    /// Server capacity is temporarily saturated.
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
+
     /// Git subsystem error.
     #[error("git error: {0}")]
     Git(String),
@@ -75,6 +83,8 @@ impl VecoError {
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
             Self::Locked(_) => 423,
+            Self::TooManyRequests(_) => 429,
+            Self::ServiceUnavailable(_) => 503,
             Self::Git(_)
             | Self::Radicle(_)
             | Self::Internal(_)
@@ -93,6 +103,7 @@ impl VecoError {
             Self::NotFound(_) => 5,
             Self::Conflict(_) => 6,
             Self::Locked(_) => 7,
+            Self::TooManyRequests(_) | Self::ServiceUnavailable(_) => 8,
             Self::Git(_)
             | Self::Radicle(_)
             | Self::Internal(_)
@@ -112,6 +123,8 @@ impl VecoError {
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
             Self::Locked(_) => "locked",
+            Self::TooManyRequests(_) => "too_many_requests",
+            Self::ServiceUnavailable(_) => "service_unavailable",
             Self::Git(_) => "git_error",
             Self::Radicle(_) => "radicle_error",
             Self::Internal(_) => "internal_error",

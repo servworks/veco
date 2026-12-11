@@ -11,7 +11,7 @@ use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::events::EventBus;
 use crate::git::RepoManager;
-use crate::hooks::{hook_env_vars, install_repo_hooks};
+use crate::hooks::{hook_env_vars, install_repo_hooks, validate_git_protocol};
 use crate::path::RepoPath;
 use crate::ssh::commands::split_shell_words;
 use crate::store::StateStore;
@@ -152,9 +152,7 @@ pub fn prepare_git_command(
     }
 
     let mut envs = hook_env_vars(cfg, rp, principal);
-    if let Some(proto) = git_protocol
-        && !proto.is_empty()
-    {
+    if let Some(proto) = git_protocol.and_then(validate_git_protocol) {
         envs.push(("GIT_PROTOCOL".to_string(), proto.to_string()));
     }
 
@@ -172,7 +170,10 @@ pub fn spawn_git_piped(
     envs: &[(String, String)],
 ) -> Result<Child> {
     let mut proc = Command::new(cmd.binary_name());
-    proc.arg(bare_dir)
+    proc.env_remove("VECO_PROXY_SECRET")
+        .env_remove("VECO_CAST_TOKEN")
+        .env_remove("VECO_MUROS_TOKEN")
+        .arg(bare_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -190,7 +191,10 @@ pub async fn run_git_stdio(
     envs: &[(String, String)],
 ) -> Result<i32> {
     let mut proc = Command::new(cmd.binary_name());
-    proc.arg(bare_dir)
+    proc.env_remove("VECO_PROXY_SECRET")
+        .env_remove("VECO_CAST_TOKEN")
+        .env_remove("VECO_MUROS_TOKEN")
+        .arg(bare_dir)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

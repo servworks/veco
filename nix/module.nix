@@ -4,6 +4,10 @@
 let
   cfg = config.services.veco;
   tomlFormat = pkgs.formats.toml { };
+  unixSocketDir = builtins.dirOf (toString cfg.unixSocket);
+  unixSocketOutsideState =
+    unixSocketDir != toString cfg.stateDir
+    && !(lib.hasPrefix "${toString cfg.stateDir}/" unixSocketDir);
 
   configToml = tomlFormat.generate "veco-config.toml" (
     lib.recursiveUpdate {
@@ -33,6 +37,37 @@ let
         trusted_unix_socket = cfg.auth.trustedUnixSocket;
       } // lib.optionalAttrs (cfg.auth.kanidmUrl != null) {
         kanidm_url = cfg.auth.kanidmUrl;
+      } // lib.optionalAttrs (
+        cfg.auth.token.hs512SecretFile != null
+        || cfg.auth.token.mldsa65SecretFile != null
+        || cfg.auth.token.mldsa65PubkeyFile != null
+        || cfg.auth.token.hs256SecretFile != null
+      ) {
+        token = {
+          require_registered_jti = cfg.auth.token.requireRegisteredJti;
+        } // lib.optionalAttrs (cfg.auth.token.hs512SecretFile != null) {
+          hs512_secret_file = toString cfg.auth.token.hs512SecretFile;
+        } // lib.optionalAttrs (cfg.auth.token.mldsa65SecretFile != null) {
+          mldsa65_secret_file = toString cfg.auth.token.mldsa65SecretFile;
+        } // lib.optionalAttrs (cfg.auth.token.mldsa65PubkeyFile != null) {
+          mldsa65_pubkey_file = toString cfg.auth.token.mldsa65PubkeyFile;
+        } // lib.optionalAttrs (cfg.auth.token.hs256SecretFile != null) {
+          hs256_secret_file = toString cfg.auth.token.hs256SecretFile;
+        } // lib.optionalAttrs (cfg.auth.token.issuer != null) {
+          issuer = cfg.auth.token.issuer;
+        } // lib.optionalAttrs (cfg.auth.token.audience != null) {
+          audience = cfg.auth.token.audience;
+        };
+      } // lib.optionalAttrs cfg.auth.proxy.enable {
+        proxy = {
+          trusted_proxies = cfg.auth.proxy.trustedProxies;
+          trusted_unix_socket = cfg.auth.proxy.trustedUnixSocket;
+          header = cfg.auth.proxy.header;
+          groups_header = cfg.auth.proxy.groupsHeader;
+          admin_group = cfg.auth.proxy.adminGroup;
+        } // lib.optionalAttrs (cfg.auth.proxy.proxySecretFile != null) {
+          proxy_secret_file = toString cfg.auth.proxy.proxySecretFile;
+        };
       };
 
       radicle = {
@@ -59,6 +94,9 @@ let
         }
         // lib.optionalAttrs (cfg.ci.bankUrl != null) {
           bank_url = cfg.ci.bankUrl;
+        }
+        // lib.optionalAttrs (cfg.ci.bankLfsCache != null) {
+          bank_lfs_cache = cfg.ci.bankLfsCache;
         };
 
       maint = {
@@ -181,9 +219,9 @@ in
     };
 
     environmentFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Optional EnvironmentFile supplying secrets such as VECO_PROXY_SECRET or VECO_MUROS_TOKEN.";
+      description = "Optional EnvironmentFile supplying secrets such as VECO_PROXY_SECRET or VECO_CAST_TOKEN.";
     };
 
     auth = {
@@ -209,6 +247,78 @@ in
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = "Optional Kanidm base URL metadata.";
+      };
+
+      token = {
+        hs512SecretFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Runtime path outside /nix/store to HS512 JWS secret key file (>= 64 bytes).";
+        };
+        mldsa65SecretFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Runtime path outside /nix/store to ML-DSA-65 private key or 32-byte seed file.";
+        };
+        mldsa65PubkeyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = "Path to ML-DSA-65 verify-only public key file.";
+        };
+        hs256SecretFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional runtime path outside /nix/store to legacy HS256 verify-only secret file.";
+        };
+        issuer = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Expected JWT issuer (iss).";
+        };
+        audience = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = "veco";
+          description = "Expected JWT audience (aud).";
+        };
+        requireRegisteredJti = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Require every JWT jti to exist in the local token ledger.";
+        };
+      };
+
+      proxy = {
+        enable = lib.mkEnableOption "unified [auth.proxy] trusted reverse-proxy authentication";
+        trustedProxies = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Trusted proxy peer IPs or CIDRs.";
+        };
+        trustedUnixSocket = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Trust proxy headers over the local Unix domain socket.";
+        };
+        proxySecretFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Runtime path outside /nix/store to file containing shared X-Proxy-Secret.";
+        };
+        header = lib.mkOption {
+          type = lib.types.str;
+          default = "X-Forwarded-Preferred-Username";
+          description = "Forwarded username header name.";
+        };
+        groupsHeader = lib.mkOption {
+          type = lib.types.str;
+          default = "X-Forwarded-Groups";
+          description = "Forwarded groups header name.";
+        };
+        adminGroup = lib.mkOption {
+          type = lib.types.str;
+          default = "servworks_admins";
+          description = "Forwarded group granting admin privileges.";
+        };
       };
     };
 
@@ -282,6 +392,12 @@ in
         default = null;
         description = "Optional bank binary cache / artifact store base URL for release links.";
       };
+
+      bankLfsCache = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional bank cache namespace used for Git LFS batch redirects (defaults to \"lfs\").";
+      };
     };
 
     grammars = lib.mkOption {
@@ -320,6 +436,12 @@ in
       };
     };
 
+    credentials = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "systemd LoadCredential entries (name -> host path) exposed under /run/credentials/veco.service/<name>.";
+    };
+
     extraSettings = lib.mkOption {
       type = tomlFormat.type;
       default = { };
@@ -328,6 +450,23 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = lib.all (path: lib.hasPrefix "/" path && !lib.hasPrefix "/nix/store/" path) (builtins.attrValues cfg.credentials);
+        message = "services.veco.credentials source files must be absolute runtime paths outside the Nix store.";
+      }
+      {
+        assertion = lib.all (path: path == null || (lib.hasPrefix "/" path && !lib.hasPrefix "/nix/store/" path)) [
+          cfg.environmentFile
+          cfg.auth.token.hs512SecretFile
+          cfg.auth.token.mldsa65SecretFile
+          cfg.auth.token.hs256SecretFile
+          cfg.auth.proxy.proxySecretFile
+        ];
+        message = "services.veco secret file paths (*SecretFile, environmentFile) must be absolute runtime paths outside /nix/store/.";
+      }
+    ];
+
     users.users.${cfg.user} = {
       isSystemUser = true;
       group = cfg.group;
@@ -341,7 +480,9 @@ in
       "d ${cfg.stateDir} 0750 ${cfg.user} ${cfg.group} -"
       "d ${cfg.stateDir}/grammars 0750 ${cfg.user} ${cfg.group} -"
       "d ${cfg.reposDir} 0750 ${cfg.user} ${cfg.group} -"
-    ] ++ lib.optional cfg.radicle.enable
+    ] ++ lib.optional unixSocketOutsideState
+      "d ${unixSocketDir} 0750 ${cfg.user} ${cfg.group} -"
+      ++ lib.optional cfg.radicle.enable
       "d ${cfg.radicle.home} 0750 ${cfg.user} ${cfg.group} -"
       ++ lib.concatLists (lib.mapAttrsToList (id: g: [
         "d ${cfg.stateDir}/grammars/${id} 0750 ${cfg.user} ${cfg.group} -"
@@ -363,7 +504,7 @@ in
       ];
 
       environment = {
-        VECO_CONFIG = "${configToml}";
+        VECO_SERVER_CONFIG = "${configToml}";
         RAD_HOME = toString cfg.radicle.home;
       };
 
@@ -376,14 +517,30 @@ in
         UMask = "0027";
         NoNewPrivileges = true;
         PrivateTmp = true;
+        PrivateDevices = true;
         ProtectSystem = "strict";
         ProtectHome = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        LockPersonality = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        RestrictNamespaces = true;
+        CapabilityBoundingSet = "";
+        SystemCallArchitectures = "native";
         ReadWritePaths = [
           cfg.stateDir
           cfg.reposDir
-        ] ++ lib.optional cfg.radicle.enable cfg.radicle.home;
+        ] ++ lib.optional unixSocketOutsideState unixSocketDir
+          ++ lib.optional cfg.radicle.enable cfg.radicle.home;
       } // lib.optionalAttrs (cfg.environmentFile != null) {
         EnvironmentFile = cfg.environmentFile;
+      } // lib.optionalAttrs (cfg.credentials != { }) {
+        LoadCredential = lib.mapAttrsToList (name: path: "${name}:${path}") cfg.credentials;
       };
     };
   };
