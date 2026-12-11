@@ -41,6 +41,19 @@ fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
+/// Validates a `GIT_PROTOCOL` header or env value against `version=0|1|2` (max 64 bytes).
+pub fn validate_git_protocol(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() > 64 {
+        return None;
+    }
+    if matches!(trimmed, "version=0" | "version=1" | "version=2") {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
 /// Populates environment variables passed to `git-receive-pack` so hooks enforce ACLs.
 pub fn hook_env_vars(
     cfg: &crate::config::VecoConfig,
@@ -62,24 +75,36 @@ pub fn hook_env_vars(
         ),
         ("VECO_REPO_PATH".to_string(), repo_path.canonical()),
         ("VECO_PRINCIPAL".to_string(), principal.label()),
+        (
+            "VECO_IS_ADMIN".to_string(),
+            if principal.is_admin() { "1" } else { "0" }.to_string(),
+        ),
     ];
 
     match principal {
         crate::auth::Principal::User {
-            token_scopes: Some(scopes),
+            token_scopes,
+            repo_grants,
             ..
         } => {
-            let csv = scopes
-                .iter()
-                .map(|s| {
-                    serde_json::to_string(s)
-                        .unwrap_or_default()
-                        .trim_matches('"')
-                        .to_string()
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            vars.push(("VECO_TOKEN_SCOPES".to_string(), csv));
+            if let Some(scopes) = token_scopes {
+                let csv = scopes
+                    .iter()
+                    .map(|s| {
+                        serde_json::to_string(s)
+                            .unwrap_or_default()
+                            .trim_matches('"')
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                vars.push(("VECO_TOKEN_SCOPES".to_string(), csv));
+            }
+            if let Some(grants) = repo_grants
+                && let Ok(encoded) = serde_json::to_string(grants)
+            {
+                vars.push(("VECO_JWT_REPOS".to_string(), encoded));
+            }
         }
         crate::auth::Principal::DeployKey {
             repo_uuid,

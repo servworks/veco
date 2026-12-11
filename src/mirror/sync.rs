@@ -12,7 +12,9 @@ use uuid::Uuid;
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::git::init_bare_git_dir;
-use crate::mirror::ssh::{apply_ssh_env, validate_remote_url};
+use crate::mirror::ssh::{
+    apply_ssh_env, strip_sensitive_env, validate_remote_url, validate_remote_url_basic,
+};
 use crate::path::RepoPath;
 use crate::store::{MirrorDirection, MirrorLink, MirrorSyncState, RepoRecord, StateStore};
 
@@ -47,7 +49,21 @@ pub fn sync_mirror_link(
     repo: &RepoRecord,
     link: &MirrorLink,
 ) -> Result<MirrorSyncReport> {
-    validate_remote_url(&link.remote_url)?;
+    sync_mirror_link_inner(cfg, store, repo, link, false)
+}
+
+pub(crate) fn sync_mirror_link_inner(
+    cfg: &VecoConfig,
+    store: &StateStore,
+    repo: &RepoRecord,
+    link: &MirrorLink,
+    allow_local_remotes: bool,
+) -> Result<MirrorSyncReport> {
+    if allow_local_remotes {
+        validate_remote_url_basic(&link.remote_url)?;
+    } else {
+        validate_remote_url(&link.remote_url)?;
+    }
     // Block mirror push on private repositories unless allow_private_push is set.
     if repo.private
         && !cfg.mirror.allow_private_push
@@ -97,9 +113,17 @@ pub fn sync_mirror_link(
         "refs/veco-local",
         cfg,
         false,
+        allow_local_remotes,
     )?;
     // Fetch remote heads into `refs/veco-remote/*`.
-    if let Err(err) = fetch_heads_into(&work_dir, &link.remote_url, "refs/veco-remote", cfg, true) {
+    if let Err(err) = fetch_heads_into(
+        &work_dir,
+        &link.remote_url,
+        "refs/veco-remote",
+        cfg,
+        true,
+        allow_local_remotes,
+    ) {
         let msg = err.to_string();
         update_link_state(
             store,
@@ -152,7 +176,15 @@ pub fn sync_mirror_link(
                     link.direction,
                     MirrorDirection::Push | MirrorDirection::TwoWay
                 ) {
-                    push_branch(&work_dir, &link.remote_url, l, &branch, cfg, true)?;
+                    push_branch(
+                        &work_dir,
+                        &link.remote_url,
+                        l,
+                        &branch,
+                        cfg,
+                        true,
+                        allow_local_remotes,
+                    )?;
                     pushed.push(branch.clone());
                     new_synced_refs.insert(branch, l.to_string());
                 } else {
@@ -171,6 +203,7 @@ pub fn sync_mirror_link(
                         &branch,
                         cfg,
                         false,
+                        allow_local_remotes,
                     )?;
                     pulled.push(branch.clone());
                     new_synced_refs.insert(branch, r.to_string());
@@ -189,7 +222,15 @@ pub fn sync_mirror_link(
                         link.direction,
                         MirrorDirection::Push | MirrorDirection::TwoWay
                     ) {
-                        push_branch(&work_dir, &link.remote_url, l, &branch, cfg, true)?;
+                        push_branch(
+                            &work_dir,
+                            &link.remote_url,
+                            l,
+                            &branch,
+                            cfg,
+                            true,
+                            allow_local_remotes,
+                        )?;
                         pushed.push(branch.clone());
                         new_synced_refs.insert(branch, l.to_string());
                     } else {
@@ -208,6 +249,7 @@ pub fn sync_mirror_link(
                             &branch,
                             cfg,
                             false,
+                            allow_local_remotes,
                         )?;
                         pulled.push(branch.clone());
                         new_synced_refs.insert(branch, r.to_string());
@@ -283,8 +325,20 @@ fn fetch_heads_into(
     dest_prefix: &str,
     cfg: &VecoConfig,
     use_ssh_env: bool,
+    allow_local_remotes: bool,
 ) -> Result<()> {
     let mut cmd = Command::new("git");
+    strip_sensitive_env(&mut cmd);
+    if use_ssh_env && !allow_local_remotes {
+        cmd.args([
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
+        ]);
+    } else {
+        cmd.args(["-c", "protocol.ext.allow=never"]);
+    }
     cmd.arg("--git-dir")
         .arg(work_dir)
         .arg("fetch")
@@ -294,7 +348,7 @@ fn fetch_heads_into(
         .arg(remote)
         .arg(format!("+refs/heads/*:{dest_prefix}/*"));
     if use_ssh_env {
-        apply_ssh_env(&mut cmd, cfg, remote)?;
+        apply_ssh_env(&mut cmd, cfg, remote, allow_local_remotes)?;
     }
     let out = cmd.output()?;
     if !out.status.success() {
@@ -317,8 +371,20 @@ fn push_branch(
     branch: &str,
     cfg: &VecoConfig,
     use_ssh_env: bool,
+    allow_local_remotes: bool,
 ) -> Result<()> {
     let mut cmd = Command::new("git");
+    strip_sensitive_env(&mut cmd);
+    if use_ssh_env && !allow_local_remotes {
+        cmd.args([
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
+        ]);
+    } else {
+        cmd.args(["-c", "protocol.ext.allow=never"]);
+    }
     cmd.arg("--git-dir")
         .arg(work_dir)
         .arg("push")
@@ -327,7 +393,7 @@ fn push_branch(
         .arg(target)
         .arg(format!("{commit_oid}:refs/heads/{branch}"));
     if use_ssh_env {
-        apply_ssh_env(&mut cmd, cfg, target)?;
+        apply_ssh_env(&mut cmd, cfg, target, allow_local_remotes)?;
     }
     let out = cmd.output()?;
     if !out.status.success() {

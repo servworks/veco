@@ -30,7 +30,7 @@ pub struct VecoConfig {
     pub radicle: RadicleConfig,
     /// Built-in 3-way Git mirroring settings.
     pub mirror: MirrorConfig,
-    /// CI integration settings (muros).
+    /// CI integration settings (cast).
     pub ci: CiConfig,
     /// Built-in maintenance scheduler settings.
     pub maint: MaintConfig,
@@ -62,20 +62,158 @@ pub struct ServerConfig {
     pub auth_max_failures_per_min: u32,
 }
 
-/// Authentication configuration supporting standalone and optional external OIDC/Kanidm login.
+/// Unified `[auth.token]` post-quantum JWS configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TokenAuthConfig {
+    /// Path to HS512 symmetric secret key file (>= 64 bytes raw or base64url).
+    #[serde(alias = "hs512-secret-file")]
+    pub hs512_secret_file: Option<PathBuf>,
+    /// Path to ML-DSA-65 private key file (32-byte seed or 4032-byte key, raw or base64url).
+    #[serde(alias = "mldsa65-secret-file")]
+    pub mldsa65_secret_file: Option<PathBuf>,
+    /// Path to ML-DSA-65 verify-only public key file (1952 bytes raw or base64url).
+    #[serde(alias = "mldsa65-pubkey-file")]
+    pub mldsa65_pubkey_file: Option<PathBuf>,
+    /// Optional legacy HS256 secret key file (>= 32 bytes, verify-only).
+    #[serde(alias = "hs256-secret-file")]
+    pub hs256_secret_file: Option<PathBuf>,
+    /// Optional expected `iss` claim (exact match when set).
+    pub issuer: Option<String>,
+    /// Optional expected `aud` claim (must appear in string or array `aud` when set).
+    pub audience: Option<String>,
+    /// Require every verified JWT `jti` to exist in `<state_dir>/jwt_tokens.json` (default false).
+    #[serde(alias = "require-registered-jti")]
+    pub require_registered_jti: bool,
+}
+
+/// Unified `[auth.proxy]` trusted reverse-proxy authentication configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyAuthConfig {
+    /// Peer IP addresses or CIDRs trusted to send forwarded identity headers.
+    #[serde(alias = "trusted-proxies")]
+    pub trusted_proxies: Vec<String>,
+    /// Trust proxy identity headers arriving over the local Unix domain socket.
+    #[serde(alias = "trusted-unix-socket")]
+    pub trusted_unix_socket: bool,
+    /// Optional file containing the shared secret expected in `X-Proxy-Secret` (or `X-Veco-Proxy-Secret`).
+    #[serde(alias = "proxy-secret-file")]
+    pub proxy_secret_file: Option<PathBuf>,
+    /// HTTP header carrying the authenticated username.
+    pub header: String,
+    /// HTTP header carrying comma-separated user groups.
+    #[serde(alias = "groups-header")]
+    pub groups_header: String,
+    /// External group granting global administrator rights.
+    #[serde(alias = "admin-group")]
+    pub admin_group: String,
+}
+
+impl Default for ProxyAuthConfig {
+    fn default() -> Self {
+        Self {
+            trusted_proxies: Vec::new(),
+            trusted_unix_socket: false,
+            proxy_secret_file: None,
+            header: "X-Forwarded-Preferred-Username".to_string(),
+            groups_header: "X-Forwarded-Groups".to_string(),
+            admin_group: oath::config::default_admin_group(),
+        }
+    }
+}
+
+impl ProxyAuthConfig {
+    /// Converts this serializable `veco` proxy config into `oath::config::ProxyAuthConfig`.
+    pub fn to_oath(&self) -> oath::config::ProxyAuthConfig {
+        oath::config::ProxyAuthConfig {
+            trusted_proxies: self.trusted_proxies.clone(),
+            trusted_unix_socket: self.trusted_unix_socket,
+            proxy_secret_file: self.proxy_secret_file.clone(),
+            header: self.header.clone(),
+            groups_header: self.groups_header.clone(),
+            admin_group: self.admin_group.clone(),
+        }
+    }
+}
+
+/// Authentication configuration supporting standalone PQ JWS, PATs, and optional reverse-proxy login.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthConfig {
-    /// Enable external reverse-proxy/OIDC login headers (users and login only).
+    /// Legacy toggle enabling external reverse-proxy/OIDC login headers.
+    #[serde(alias = "external-login")]
     pub external_login: bool,
-    /// Shared secret expected in `X-Veco-Proxy-Secret` when authenticating over TCP.
+    /// Legacy shared secret expected in `X-Proxy-Secret` / `X-Veco-Proxy-Secret` over TCP.
+    #[serde(alias = "proxy-secret")]
     pub proxy_secret: Option<String>,
-    /// External group name granting veco admin status on login.
+    /// Legacy external group name granting veco admin status on login.
+    #[serde(alias = "admin-group")]
     pub admin_group: String,
-    /// Trust proxy identity headers arriving over the local Unix domain socket.
+    /// Legacy flag trusting proxy identity headers arriving over the local Unix domain socket.
+    #[serde(alias = "trusted-unix-socket")]
     pub trusted_unix_socket: bool,
     /// Optional Kanidm base URL for external login metadata.
+    #[serde(alias = "kanidm-url")]
     pub kanidm_url: Option<String>,
+    /// Unified post-quantum JWS configuration (`[auth.token]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<TokenAuthConfig>,
+    /// Unified trusted reverse-proxy configuration (`[auth.proxy]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyAuthConfig>,
+}
+
+impl AuthConfig {
+    /// Returns whether reverse-proxy authentication is enabled via `[auth.proxy]` or legacy `external_login`.
+    pub fn proxy_enabled(&self) -> bool {
+        self.proxy.is_some() || self.external_login
+    }
+
+    /// Returns the effective username header name for reverse-proxy authentication.
+    pub fn proxy_user_header(&self) -> &str {
+        self.proxy
+            .as_ref()
+            .map(|p| p.header.as_str())
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or("X-Forwarded-Preferred-Username")
+    }
+
+    /// Returns the effective groups header name for reverse-proxy authentication.
+    pub fn proxy_groups_header(&self) -> &str {
+        self.proxy
+            .as_ref()
+            .map(|p| p.groups_header.as_str())
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or("X-Forwarded-Groups")
+    }
+
+    /// Validates authentication settings, enforcing mandatory `[auth.proxy]` trust anchors.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ref proxy) = self.proxy {
+            let has_secret_env = self
+                .proxy_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_anchor = !proxy.trusted_proxies.is_empty()
+                || proxy.trusted_unix_socket
+                || proxy.proxy_secret_file.is_some()
+                || has_secret_env;
+            if !has_anchor {
+                return Err(crate::error::VecoError::InvalidInput(
+                    "[auth.proxy] requires at least one trust anchor: trusted-proxies, trusted-unix-socket, or proxy-secret-file".into(),
+                ));
+            }
+            for entry in &proxy.trusted_proxies {
+                if oath::config::parse_ip_or_cidr(entry).is_err() {
+                    return Err(crate::error::VecoError::InvalidInput(format!(
+                        "invalid [auth.proxy] trusted-proxies entry: '{entry}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Radicle storage and node settings.
@@ -118,8 +256,10 @@ pub struct CiConfig {
     pub muros_url: Option<String>,
     /// Legacy alias for `cast_token` (`muros`).
     pub muros_token: Option<String>,
-    /// Optional `bank` binary cache / artifact store base URL for release artifact links.
+    /// Optional `bank` binary cache / artifact store base URL for release artifact links and Git LFS.
     pub bank_url: Option<String>,
+    /// Bank cache namespace used for Git LFS batch redirects (defaults to `"lfs"`).
+    pub bank_lfs_cache: Option<String>,
 }
 
 impl CiConfig {
@@ -132,6 +272,59 @@ impl CiConfig {
     pub fn effective_token(&self) -> Option<&str> {
         self.cast_token.as_deref().or(self.muros_token.as_deref())
     }
+
+    /// Validates CI and LFS cache configuration fields.
+    pub fn validate(&self) -> Result<()> {
+        for (field, raw_opt) in [
+            ("ci.cast_url", self.cast_url.as_deref()),
+            ("ci.muros_url", self.muros_url.as_deref()),
+            ("ci.bank_url", self.bank_url.as_deref()),
+        ] {
+            if let Some(raw) = raw_opt {
+                validate_service_base_url(field, raw)?;
+            }
+        }
+        if let Some(ref cache) = self.bank_lfs_cache {
+            crate::path::Segment::parse(cache).map_err(|_| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid ci.bank_lfs_cache segment: '{cache}'"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_service_base_url(field: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(crate::error::VecoError::InvalidInput(format!(
+            "invalid {field}: empty or contains control characters"
+        )));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| crate::error::VecoError::InvalidInput(format!("invalid {field}: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(crate::error::VecoError::InvalidInput(format!(
+            "invalid {field}: scheme must be http or https"
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(crate::error::VecoError::InvalidInput(format!(
+            "invalid {field}: missing host"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(crate::error::VecoError::InvalidInput(format!(
+            "invalid {field}: embedded credentials are not allowed"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(crate::error::VecoError::InvalidInput(format!(
+            "invalid {field}: query and fragment are not allowed"
+        )));
+    }
+    Ok(())
 }
 
 /// Maintenance scheduler configuration.
@@ -188,6 +381,8 @@ impl Default for AuthConfig {
             admin_group: "git_admins".to_string(),
             trusted_unix_socket: true,
             kanidm_url: None,
+            token: None,
+            proxy: None,
         }
     }
 }
@@ -242,31 +437,27 @@ impl VecoConfig {
     /// Loads configuration from an optional TOML file and applies `VECO_*` env overrides.
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut cfg = if let Some(p) = path {
-            if p.exists() {
-                let text = std::fs::read_to_string(p)?;
-                toml::from_str(&text)?
-            } else {
-                Self::default()
-            }
-        } else if let Ok(env_path) = std::env::var("VECO_CONFIG") {
-            let p = PathBuf::from(env_path);
-            if p.exists() {
-                let text = std::fs::read_to_string(&p)?;
-                toml::from_str(&text)?
-            } else {
-                Self::default()
-            }
+            load_server_config_file(p)?
+        } else if let Ok(env_path) = std::env::var("VECO_SERVER_CONFIG")
+            && !env_path.is_empty()
+        {
+            load_server_config_file(&PathBuf::from(env_path))?
+        } else if let Ok(env_path) = std::env::var("VECO_CONFIG")
+            && !env_path.is_empty()
+        {
+            load_server_config_file(&PathBuf::from(env_path))?
         } else {
             let default_path = PathBuf::from("/var/lib/veco/config.toml");
             if default_path.exists() {
-                let text = std::fs::read_to_string(&default_path)?;
-                toml::from_str(&text)?
+                load_server_config_file(&default_path)?
             } else {
                 Self::default()
             }
         };
 
         cfg.apply_env_overrides();
+        cfg.auth.validate()?;
+        cfg.ci.validate()?;
         Ok(cfg)
     }
 
@@ -320,6 +511,16 @@ impl VecoConfig {
         if let Ok(v) = std::env::var("VECO_EXTERNAL_LOGIN") {
             self.auth.external_login = matches!(v.as_str(), "1" | "true" | "yes" | "on");
         }
+        if let Ok(v) = std::env::var("VECO_CAST_URL")
+            && !v.is_empty()
+        {
+            self.ci.cast_url = Some(v);
+        }
+        if let Ok(v) = std::env::var("VECO_CAST_TOKEN")
+            && !v.is_empty()
+        {
+            self.ci.cast_token = Some(v);
+        }
         if let Ok(v) = std::env::var("VECO_MUROS_URL")
             && !v.is_empty()
         {
@@ -350,4 +551,23 @@ impl VecoConfig {
     pub fn policy_path(&self) -> PathBuf {
         self.state_dir.join("policy.toml")
     }
+}
+
+fn load_server_config_file(path: &Path) -> Result<VecoConfig> {
+    if !path.exists() {
+        return Err(crate::error::VecoError::NotFound(format!(
+            "server config file not found: {}",
+            path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(path)?;
+    let parsed: toml::Value = toml::from_str(&text)?;
+    let is_client_cfg = parsed.get("servers").is_some() || parsed.get("default_server").is_some();
+    if is_client_cfg {
+        return Err(crate::error::VecoError::InvalidInput(format!(
+            "config file '{}' is a client CLI config, not a server config (pass --server-config)",
+            path.display()
+        )));
+    }
+    Ok(toml::from_str(&text)?)
 }

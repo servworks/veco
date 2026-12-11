@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 axum = { version = "0.8", features = ["http2", "macros"] }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -34,15 +34,17 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 ipnet = "2"
 libloading = "0.8"
 memchr = "2"
+oath = { git = "https://github.com/servworks/gate.git", tag = "v0.2.0", features = ["flows", "ssh", "http", "tls", "client"] }
 rand = "0.9"
 rayon = "1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-ssh-key = { version = "0.6", features = ["crypto", "ecdsa", "alloc"] }
+ssh-key = { version = "0.6", features = ["crypto", "ed25519", "ecdsa", "rsa", "alloc"] }
+subtle = "2"
 tar = "0.4"
 tempfile = "3"
 thiserror = "2"
@@ -56,6 +58,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tree-sitter = "0.26"
 tree-sitter-highlight = "0.26"
+url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

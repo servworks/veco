@@ -22,12 +22,23 @@ pub use sync::{MirrorSyncReport, sync_mirror_link};
 pub struct MirrorEngine {
     config: VecoConfig,
     store: StateStore,
+    allow_local_remotes: bool,
 }
 
 impl MirrorEngine {
     /// Creates a new mirror engine.
     pub fn new(config: VecoConfig, store: StateStore) -> Self {
-        Self { config, store }
+        Self {
+            config,
+            store,
+            allow_local_remotes: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_local_remotes_for_tests(mut self) -> Self {
+        self.allow_local_remotes = true;
+        self
     }
 
     /// Adds a mirror link to a repository.
@@ -38,7 +49,11 @@ impl MirrorEngine {
         remote_url: &str,
         direction: MirrorDirection,
     ) -> Result<MirrorLink> {
-        validate_remote_url(remote_url)?;
+        if self.allow_local_remotes {
+            ssh::validate_remote_url_basic(remote_url)?;
+        } else {
+            validate_remote_url(remote_url)?;
+        }
         if name.trim().is_empty() || name.trim().starts_with('-') {
             return Err(VecoError::InvalidInput("invalid mirror name".into()));
         }
@@ -121,14 +136,20 @@ impl MirrorEngine {
             if !link.enabled {
                 continue;
             }
-            reports.push(sync_mirror_link(&self.config, &self.store, &rec, link)?);
+            reports.push(sync::sync_mirror_link_inner(
+                &self.config,
+                &self.store,
+                &rec,
+                link,
+                self.allow_local_remotes,
+            )?);
         }
         Ok(reports)
     }
 
     /// Probes a remote Git mirror URL.
     pub fn probe(&self, remote_url: &str) -> Result<ProbeReport> {
-        probe_remote(&self.config, remote_url)
+        ssh::probe_remote_inner(&self.config, remote_url, self.allow_local_remotes)
     }
 
     /// Sets or reads a user's default mirror namespace.
@@ -236,7 +257,7 @@ mod tests {
         )
         .unwrap();
 
-        let mirror = MirrorEngine::new(cfg.clone(), store.clone());
+        let mirror = MirrorEngine::new(cfg.clone(), store.clone()).with_local_remotes_for_tests();
         let probe = mirror.probe(remote_bare.to_str().unwrap()).unwrap();
         assert!(probe.reachable);
 

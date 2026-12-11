@@ -522,3 +522,47 @@ async fn russh_ssh_server_quick_commands_clone_push_and_archive() {
 
     ssh_task.abort();
 }
+
+#[tokio::test]
+async fn git_lfs_batch_redirects_to_bank_when_configured() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    cfg.ci.bank_url = Some("https://bank.example.org".to_owned());
+    cfg.ci.bank_lfs_cache = Some("assets".to_owned());
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store.create_user("acme", None, None, false, false).unwrap();
+    let state = AppState::new(cfg, store, EventBus::new(64));
+    state
+        .repos
+        .create_repo(
+            &RepoPath::parse("acme/demo").unwrap(),
+            Some(false),
+            None,
+            None,
+        )
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = serve_tcp(state, listener).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let res = client
+        .post(format!(
+            "http://{addr}/acme/demo.git/info/lfs/objects/batch"
+        ))
+        .json(&serde_json::json!({ "operation": "download", "objects": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        res.headers()["location"].to_str().unwrap(),
+        "https://bank.example.org/assets/lfs/acme/demo/objects/batch"
+    );
+    server.abort();
+}

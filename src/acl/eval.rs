@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::acl::{Effect, Policy, PolicyRule, compile_glob};
-use crate::auth::Principal;
+use crate::auth::{Principal, VecoRepoPermExt};
 use crate::error::Result;
 use crate::path::{RepoPath, is_internal_ref};
 use crate::store::{OrgRole, RepoRecord, StateStore, TeamPermission};
@@ -231,6 +231,34 @@ impl AclEngine {
             });
         }
 
+        // Invariant 4b: JWT `veco.repos` glob grant restriction (OR-merged across matching globs).
+        if !req.principal.is_admin()
+            && let Principal::User {
+                repo_grants: Some(grants),
+                ..
+            } = &req.principal
+            && !grants.is_empty()
+        {
+            let perm = crate::auth::jwt::eval_repo_grants(grants, &canonical_path);
+            if !perm.allows_action(&req.action) {
+                trace.push(TraceStep {
+                    source: "invariant:jwt-repos".to_string(),
+                    outcome: "deny".to_string(),
+                    detail: format!(
+                        "JWT repo grants do not permit '{}' on '{}'",
+                        req.action, canonical_path
+                    ),
+                });
+                return Ok(Decision {
+                    allowed: false,
+                    reason: DecisionReason::TokenScopeDenied,
+                    requirements,
+                    trace,
+                    effective_path: canonical_path,
+                });
+            }
+        }
+
         // Invariant 5: Deploy keys are strictly bound to one repo_uuid and ro/rw capability.
         if let Principal::DeployKey {
             repo_uuid,
@@ -417,6 +445,33 @@ impl AclEngine {
             });
         }
 
+        // Explicit JWT `veco.repos` grant (after passing all explicit deny rules and invariants).
+        if let Principal::User {
+            repo_grants: Some(grants),
+            ..
+        } = &req.principal
+            && !grants.is_empty()
+        {
+            let perm = crate::auth::jwt::eval_repo_grants(grants, &canonical_path);
+            if perm.allows_action(&req.action) {
+                trace.push(TraceStep {
+                    source: "jwt:repos".to_string(),
+                    outcome: "allow".to_string(),
+                    detail: format!(
+                        "allowed by OR-merged JWT repo grants on '{}'",
+                        canonical_path
+                    ),
+                });
+                return Ok(Decision {
+                    allowed: true,
+                    reason: DecisionReason::RuleAllow,
+                    requirements,
+                    trace,
+                    effective_path: canonical_path,
+                });
+            }
+        }
+
         // Organization team fallback permissions for repositories under that org.
         if let Principal::User { username, .. } = &req.principal
             && let Some(org) = self.store.get_org(&parent_path.owner().to_lower())?
@@ -515,12 +570,10 @@ impl AclEngine {
             Principal::Anonymous => {
                 ids.insert("anonymous".to_string());
             }
-            Principal::User {
-                username, is_admin, ..
-            } => {
+            Principal::User { username, .. } => {
                 let u = username.to_ascii_lowercase();
                 ids.insert(format!("user:{u}"));
-                if *is_admin {
+                if principal.is_admin() {
                     ids.insert("@admins".to_string());
                 }
                 if u == repo_owner {
@@ -737,7 +790,7 @@ private = true
 
 [groups]
 admins = ["user:bresilla"]
-ci = ["service:muros"]
+ci = ["service:cast"]
 
 [[rules]]
 id = "admins-all"
@@ -815,6 +868,7 @@ require_ci = true
             username: "alice".into(),
             is_admin: false,
             token_scopes: None,
+            repo_grants: None,
         };
         let push_dec = engine
             .evaluate(&AuthzRequest {
@@ -846,6 +900,7 @@ require_ci = true
             username: "bresilla".into(),
             is_admin: true,
             token_scopes: None,
+            repo_grants: None,
         };
         assert!(
             engine
@@ -878,6 +933,7 @@ require_ci = true
             username: "bresilla".into(),
             is_admin: true,
             token_scopes: Some(vec![TokenScope::RepoRead]),
+            repo_grants: None,
         };
         let scoped_dec = engine
             .evaluate(&AuthzRequest {

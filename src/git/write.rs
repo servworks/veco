@@ -408,13 +408,27 @@ pub fn hydrate_release_links(
     }
 }
 
-/// Validates an external release artifact link URL (`http` or `https` required).
+/// Validates an external release artifact or CI link URL (`http` or `https`, no credentials, max 2048 bytes).
 pub fn validate_release_link_url(raw: &str) -> Result<()> {
-    let parsed = reqwest::Url::parse(raw.trim())
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err(VecoError::InvalidInput(
+            "link URL must be between 1 and 2048 characters".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
         .map_err(|e| VecoError::InvalidInput(format!("invalid release link URL: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(VecoError::InvalidInput(
             "release link URL must use http or https".into(),
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(VecoError::InvalidInput("link URL missing host".into()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(VecoError::InvalidInput(
+            "link URL must not contain userinfo credentials".into(),
         ));
     }
     Ok(())

@@ -1,4 +1,4 @@
-//! `muros` CI push trigger and commit check status hydration (`ci_statuses`).
+//! `cast` CI push trigger and commit check status hydration (`ci_statuses`).
 
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use crate::events::{EventBus, VecoEvent};
 use crate::path::RepoPath;
 use crate::store::{CiStatusRecord, StateStore};
 
-/// Result of triggering a `muros` CI run.
+/// Result of triggering a `cast` CI run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CiTriggerReport {
     /// Repository canonical path.
@@ -22,13 +22,15 @@ pub struct CiTriggerReport {
     pub commit: String,
     /// Git ref name triggered.
     pub ref_name: String,
-    /// Whether `muros` accepted the trigger.
+    /// Whether `cast` accepted the trigger.
     pub triggered: bool,
     /// HTTP status or detail message.
     pub detail: String,
 }
 
-/// CI integration engine bridging veco pushes with `muros`.
+const MAX_CI_STATUSES_PER_REPO: usize = 500;
+
+/// CI integration engine bridging veco pushes with `cast`.
 #[derive(Debug, Clone)]
 pub struct CiEngine {
     config: VecoConfig,
@@ -42,6 +44,7 @@ impl CiEngine {
     pub fn new(config: VecoConfig, store: StateStore, bus: EventBus) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -62,6 +65,14 @@ impl CiEngine {
         target_url: Option<String>,
         description: &str,
     ) -> Result<CiStatusRecord> {
+        let commit_norm = commit.trim();
+        if !(7..=64).contains(&commit_norm.len())
+            || !commit_norm.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(VecoError::InvalidInput(format!(
+                "invalid commit SHA '{commit}' (expected 7..=64 hex characters)"
+            )));
+        }
         let state_norm = state.trim().to_ascii_lowercase();
         if !matches!(
             state_norm.as_str(),
@@ -71,6 +82,13 @@ impl CiEngine {
                 "invalid CI state '{state}' (expected pending|success|failure|error)"
             )));
         }
+        let normalized_url = match target_url {
+            Some(u) if !u.trim().is_empty() => {
+                crate::git::write::validate_release_link_url(&u)?;
+                Some(u.trim().to_string())
+            }
+            _ => None,
+        };
 
         let rec = self
             .store
@@ -78,10 +96,10 @@ impl CiEngine {
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo_path}")))?;
 
         let status = CiStatusRecord {
-            commit: commit.trim().to_string(),
+            commit: commit_norm.to_ascii_lowercase(),
             context: context.trim().to_string(),
             state: state_norm.clone(),
-            target_url,
+            target_url: normalized_url,
             description: description.to_string(),
             updated_at: Utc::now(),
         };
@@ -95,6 +113,11 @@ impl CiEngine {
                 *existing = status.clone();
             } else {
                 r.ci_statuses.push(status.clone());
+                if r.ci_statuses.len() > MAX_CI_STATUSES_PER_REPO {
+                    r.ci_statuses.sort_by_key(|s| s.updated_at);
+                    let excess = r.ci_statuses.len() - MAX_CI_STATUSES_PER_REPO;
+                    r.ci_statuses.drain(0..excess);
+                }
             }
             Ok(())
         })?;
@@ -122,7 +145,7 @@ impl CiEngine {
         if let Some(sha) = commit_filter {
             statuses.retain(|s| s.commit == sha || s.commit.starts_with(sha));
         }
-        statuses.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        statuses.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         Ok(statuses)
     }
 
@@ -163,15 +186,10 @@ impl CiEngine {
         let status = resp.status();
         let ok = status.is_success();
         if ok {
-            let context = if self.config.ci.cast_url.is_some() {
-                "cast"
-            } else {
-                "muros"
-            };
             let _ = self.record_status(
                 repo_path,
                 commit,
-                context,
+                "cast",
                 "pending",
                 Some(format!(
                     "{}/runs/{}",
@@ -252,7 +270,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn muros_trigger_and_ci_status_updates() {
+    async fn cast_trigger_and_ci_status_updates() {
         let tmp = tempdir().unwrap();
         let mut cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -260,7 +278,7 @@ mod tests {
         let app = Router::new().route("/api/v1/trigger", post(|| async { StatusCode::ACCEPTED }));
         let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        cfg.ci.muros_url = Some(format!("http://{addr}"));
+        cfg.ci.cast_url = Some(format!("http://{addr}"));
         let store = StateStore::open(&cfg.state_dir).unwrap();
         store.create_user("alice", None, None, true, false).unwrap();
         let bus = EventBus::default();
@@ -279,7 +297,7 @@ mod tests {
             "pending"
         );
 
-        ci.record_status(&rp, "deadbeef", "muros", "success", None, "passed")
+        ci.record_status(&rp, "deadbeef", "cast", "success", None, "passed")
             .unwrap();
         assert_eq!(
             ci.list_statuses(&rp, Some("deadbeef")).unwrap()[0].state,

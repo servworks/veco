@@ -1,7 +1,7 @@
 //! Async HMAC-SHA256 webhook dispatcher with SSRF IP/DNS guard, retries, delivery log, and replay.
 
 use std::fs;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -68,10 +68,13 @@ pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
         "172.16.0.0/12",
         "192.0.0.0/24",
         "192.168.0.0/16",
+        "198.18.0.0/15",
         "224.0.0.0/4",
         "240.0.0.0/4",
+        "::/96",
         "::/128",
         "::1/128",
+        "64:ff9b::/96",
         "fc00::/7",
         "fe80::/10",
         "ff00::/8",
@@ -93,10 +96,13 @@ pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
 
 /// Validates a webhook target URL against SSRF (scheme + resolved IP check).
 pub fn validate_webhook_url(raw_url: &str) -> Result<()> {
-    validate_webhook_url_inner(raw_url, false)
+    validate_webhook_url_inner(raw_url, false).map(|_| ())
 }
 
-fn validate_webhook_url_inner(raw_url: &str, require_dns_resolution: bool) -> Result<()> {
+fn validate_webhook_url_inner(
+    raw_url: &str,
+    require_dns_resolution: bool,
+) -> Result<(String, Vec<SocketAddr>)> {
     let parsed = reqwest::Url::parse(raw_url)
         .map_err(|e| VecoError::InvalidInput(format!("invalid webhook URL: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -120,14 +126,13 @@ fn validate_webhook_url_inner(raw_url: &str, require_dns_resolution: bool) -> Re
                 "SSRF guard blocked private/internal IP: {ip}"
             )));
         }
-        return Ok(());
+        return Ok((bare_host.to_string(), vec![SocketAddr::new(ip, port)]));
     }
     // Resolve hostname via system DNS and verify every resolved IP is public.
     match (bare_host, port).to_socket_addrs() {
         Ok(addrs) => {
-            let mut count = 0usize;
+            let mut validated = Vec::new();
             for addr in addrs {
-                count += 1;
                 if is_blocked_ssrf_ip(addr.ip()) {
                     return Err(VecoError::Forbidden(format!(
                         "SSRF guard blocked resolved private IP {} for host {}",
@@ -135,21 +140,20 @@ fn validate_webhook_url_inner(raw_url: &str, require_dns_resolution: bool) -> Re
                         host
                     )));
                 }
+                validated.push(addr);
             }
-            if require_dns_resolution && count == 0 {
+            if require_dns_resolution && validated.is_empty() {
                 return Err(VecoError::Forbidden(format!(
                     "SSRF guard: DNS returned no addresses for {host}"
                 )));
             }
+            Ok((bare_host.to_string(), validated))
         }
-        Err(_) if require_dns_resolution => {
-            return Err(VecoError::Forbidden(format!(
-                "SSRF guard: failed to resolve webhook host {host}"
-            )));
-        }
-        Err(_) => {}
+        Err(_) if require_dns_resolution => Err(VecoError::Forbidden(format!(
+            "SSRF guard: failed to resolve webhook host {host}"
+        ))),
+        Err(_) => Ok((bare_host.to_string(), Vec::new())),
     }
-    Ok(())
 }
 
 /// Webhook management and asynchronous delivery engine.
@@ -337,23 +341,33 @@ impl WebhookEngine {
         Ok(out)
     }
 
-    /// Replays a previously logged webhook delivery by its delivery UUID.
-    pub async fn replay_delivery(&self, delivery_id: Uuid) -> Result<WebhookDelivery> {
+    /// Replays a previously logged webhook delivery scoped strictly to `repo_uuid` and an active webhook.
+    pub async fn replay_delivery(
+        &self,
+        repo_uuid: Uuid,
+        delivery_id: Uuid,
+    ) -> Result<WebhookDelivery> {
         let orig = self
-            .list_deliveries(None, 0)?
+            .list_deliveries(Some(repo_uuid), 0)?
             .into_iter()
-            .find(|d| d.id == delivery_id)
+            .find(|d| d.id == delivery_id && d.repo_uuid == repo_uuid)
             .ok_or_else(|| VecoError::NotFound(format!("delivery not found: {delivery_id}")))?;
-        let wh = WebhookConfig {
-            id: orig.webhook_id,
-            url: orig.url.clone(),
-            events: vec![orig.event.clone()],
-            active: true,
-            content_type: "application/json".to_string(),
-            created_at: Utc::now(),
-        };
+        let repo = self
+            .store
+            .get_repo_by_uuid(repo_uuid)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo_uuid}")))?;
+        let wh = repo
+            .webhooks
+            .iter()
+            .find(|w| w.id == orig.webhook_id && w.active)
+            .ok_or_else(|| {
+                VecoError::NotFound(format!(
+                    "webhook not found or inactive: {}",
+                    orig.webhook_id
+                ))
+            })?;
         Ok(self
-            .deliver_once_with_retries(orig.repo_uuid, &wh, &orig.event, &orig.payload)
+            .deliver_once_with_retries(repo_uuid, wh, &orig.event, &orig.payload)
             .await)
     }
 
@@ -438,25 +452,58 @@ impl WebhookEngine {
     ) -> WebhookDelivery {
         let delivery_id = Uuid::new_v4();
 
-        if self.enforce_ssrf
-            && let Err(e) = validate_webhook_url_inner(&wh.url, true)
-        {
-            let rec = WebhookDelivery {
-                id: delivery_id,
-                repo_uuid,
-                webhook_id: wh.id,
-                url: wh.url.clone(),
-                event: event_name.to_string(),
-                payload: payload.to_string(),
-                status_code: None,
-                success: false,
-                attempts: 0,
-                error: Some(e.to_string()),
-                timestamp: Utc::now(),
-            };
-            let _ = self.log_delivery(&rec);
-            return rec;
-        }
+        let pinned_client = if self.enforce_ssrf {
+            match validate_webhook_url_inner(&wh.url, true) {
+                Ok((bare_host, validated_addrs)) => {
+                    let mut builder = Client::builder()
+                        .timeout(Duration::from_secs(15))
+                        .redirect(reqwest::redirect::Policy::none());
+                    if bare_host.parse::<IpAddr>().is_err() {
+                        builder = builder.resolve_to_addrs(&bare_host, &validated_addrs);
+                    }
+                    match builder.build() {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            let rec = WebhookDelivery {
+                                id: delivery_id,
+                                repo_uuid,
+                                webhook_id: wh.id,
+                                url: wh.url.clone(),
+                                event: event_name.to_string(),
+                                payload: payload.to_string(),
+                                status_code: None,
+                                success: false,
+                                attempts: 0,
+                                error: Some(e.to_string()),
+                                timestamp: Utc::now(),
+                            };
+                            let _ = self.log_delivery(&rec);
+                            return rec;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let rec = WebhookDelivery {
+                        id: delivery_id,
+                        repo_uuid,
+                        webhook_id: wh.id,
+                        url: wh.url.clone(),
+                        event: event_name.to_string(),
+                        payload: payload.to_string(),
+                        status_code: None,
+                        success: false,
+                        attempts: 0,
+                        error: Some(e.to_string()),
+                        timestamp: Utc::now(),
+                    };
+                    let _ = self.log_delivery(&rec);
+                    return rec;
+                }
+            }
+        } else {
+            None
+        };
+        let delivery_http = pinned_client.as_ref().unwrap_or(&self.http);
 
         let secret = self
             .store
@@ -477,8 +524,7 @@ impl WebhookEngine {
 
         for attempt in 1..=3u32 {
             attempts = attempt;
-            let mut req = self
-                .http
+            let mut req = delivery_http
                 .post(&wh.url)
                 .header("Content-Type", &wh.content_type)
                 .header("X-Veco-Event", event_name)
@@ -640,7 +686,10 @@ mod tests {
         assert_eq!(delivery.attempts, 2);
         assert_eq!(delivery.status_code, Some(200));
 
-        let replayed = engine.replay_delivery(delivery.id).await.unwrap();
+        let replayed = engine
+            .replay_delivery(delivery.repo_uuid, delivery.id)
+            .await
+            .unwrap();
         assert!(replayed.success);
         assert_eq!(replayed.attempts, 1);
 

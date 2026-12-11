@@ -132,6 +132,7 @@ impl RepoManager {
                 }
             });
 
+        write::validate_ref_short_name(&branch)?;
         init_bare_git_dir(&disk_path, &branch)?;
 
         let now = Utc::now();
@@ -820,6 +821,7 @@ impl RepoManager {
 
 /// Initializes a plain bare Git directory with `transfer.hideRefs` protecting internal namespaces.
 pub fn init_bare_git_dir(disk_path: &Path, default_branch: &str) -> Result<()> {
+    write::validate_ref_short_name(default_branch)?;
     if let Some(parent) = disk_path.parent() {
         fs::create_dir_all(parent)?;
     }

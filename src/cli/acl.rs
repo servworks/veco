@@ -151,6 +151,7 @@ pub fn resolve_principal(raw: &str, store: &StateStore) -> Result<Principal> {
         username: username.to_ascii_lowercase(),
         is_admin,
         token_scopes: None,
+        repo_grants: None,
     })
 }
 

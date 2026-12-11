@@ -155,7 +155,7 @@ pub enum WebhookAction {
 // CI CLI
 // -----------------------------------------------------------------------------
 
-/// CI (`muros`) management command.
+/// CI (`cast`) management command.
 #[derive(Debug, Args)]
 pub struct CiCmd {
     /// CI subcommand.
@@ -174,7 +174,7 @@ pub enum CiAction {
         #[arg(long)]
         commit: Option<String>,
     },
-    /// Trigger a `muros` CI run for a commit.
+    /// Trigger a `cast` CI run for a commit.
     Trigger {
         /// Repository path.
         repo: String,
@@ -192,8 +192,8 @@ pub enum CiAction {
         /// Commit SHA.
         #[arg(long)]
         commit: String,
-        /// Check context name (e.g. `muros/build`).
-        #[arg(long, default_value = "muros")]
+        /// Check context name (e.g. `cast/build`).
+        #[arg(long, default_value = "cast")]
         context: String,
         /// Status state (`pending`, `success`, `failure`, `error`).
         #[arg(long)]
@@ -464,7 +464,12 @@ pub async fn handle_webhook(
             Ok(())
         }
         WebhookAction::Replay { delivery_id } => {
-            let d = eng.replay_delivery(delivery_id).await?;
+            let orig = eng
+                .list_deliveries(None, 0)?
+                .into_iter()
+                .find(|d| d.id == delivery_id)
+                .ok_or_else(|| VecoError::NotFound(format!("delivery not found: {delivery_id}")))?;
+            let d = eng.replay_delivery(orig.repo_uuid, delivery_id).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
             } else {
@@ -711,7 +716,10 @@ pub async fn handle_events_remote(
     }
     let url = url.trim_end_matches(['?', '&']).to_string();
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let mut req = client.get(&url).header("accept", "text/event-stream");
     if let Some(tok) = token {
         req = req.bearer_auth(tok);

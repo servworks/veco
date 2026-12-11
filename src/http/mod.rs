@@ -1,5 +1,6 @@
-//! Axum HTTP and Unix-socket server hosting Smart HTTP Git, `/api/v1/veco/*`, and `/api/v1/*` compat shim.
+//! Axum HTTP and Unix-socket server hosting Smart HTTP Git, `/api/v1/auth/*`, `/api/v1/veco/*`, and `/api/v1/*` compat shim.
 
+pub mod api_auth;
 pub mod api_compat;
 pub mod api_veco;
 pub mod metrics;
@@ -9,31 +10,53 @@ pub mod schema;
 pub mod smart_git;
 
 use std::fs;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Extension, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{ConnectInfo, Extension, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use base64::Engine;
+use ipnet::IpNet;
+use oath::config::parse_ip_or_cidr;
+use oath::proxy::{AuthScheme, parse_authorization_header, resolve_client_ip};
 use serde_json::json;
+use tokio::sync::Semaphore;
 
-use crate::auth::external::parse_forwarded_groups;
-use crate::auth::{AuthService, ExternalAuthAdapter, ExternalLoginHeaders, Principal};
+use crate::auth::{
+    AuthMethod, AuthService, CliLoginStore, ExternalAuthAdapter, JwtEngine, Principal,
+    SshChallengeStore,
+};
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::events::EventBus;
 use crate::git::RepoManager;
 use crate::radicle::RadicleEngine;
-use crate::store::StateStore;
+use crate::store::{StateStore, TokenScope};
 
 /// Marker extension distinguishing trusted local Unix-socket requests from TCP requests.
 #[derive(Debug, Clone, Copy)]
 pub struct ViaUnixSocket(pub bool);
+
+/// Marker extension carrying the TCP peer IP address when available.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PeerIp(pub Option<IpAddr>);
+
+/// Extracted authentication principal and the mechanism that produced it.
+#[derive(Debug, Clone)]
+pub struct AuthContext {
+    /// Authenticated or anonymous principal.
+    pub principal: Principal,
+    /// Mechanism used to authenticate this request.
+    pub method: AuthMethod,
+    /// Expiration timestamp (Unix seconds) when authenticated via an expiring JWT.
+    pub expires_at: Option<i64>,
+}
 
 /// Shared application state injected into all Axum handlers.
 #[derive(Clone)]
@@ -44,8 +67,14 @@ pub struct AppState {
     pub store: StateStore,
     /// Local authentication service.
     pub auth: AuthService,
-    /// Optional external OIDC/Kanidm login adapter.
+    /// Post-quantum Compact JWS signer, verifier, and token revocation ledger.
+    pub jwt: JwtEngine,
+    /// Optional trusted reverse-proxy / Kanidm login adapter.
     pub external_auth: ExternalAuthAdapter,
+    /// In-memory 60-second single-use store for `--web` CLI login codes.
+    pub cli_logins: CliLoginStore,
+    /// In-memory 60-second single-use store for `--ssh` login challenges.
+    pub ssh_challenges: SshChallengeStore,
     /// Bare repository and folder manager.
     pub repos: RepoManager,
     /// Native Radicle COB and P2P sync engine.
@@ -56,11 +85,25 @@ pub struct AppState {
     pub metrics: Arc<metrics::MetricsRegistry>,
     /// Per-IP sliding-window rate limiter and auth brute-force guard.
     pub ratelimit: Arc<ratelimit::RateLimiter>,
+    /// Concurrency limit for spawned Smart HTTP Git subprocesses.
+    pub git_semaphore: Arc<Semaphore>,
+    /// Concurrency limit for in-process repository archive generation.
+    pub archive_semaphore: Arc<Semaphore>,
+    /// Concurrency limit for active SSE event subscribers.
+    pub sse_semaphore: Arc<Semaphore>,
 }
 
+const MAX_CONCURRENT_GIT_PROCS: usize = 64;
+const MAX_CONCURRENT_ARCHIVES: usize = 16;
+const MAX_CONCURRENT_SSE_SUBSCRIBERS: usize = 256;
+const API_REQUEST_TIMEOUT_SECS: u64 = 30;
+
 impl AppState {
-    /// Constructs an `AppState` from configuration, store, and event bus.
-    pub fn new(config: VecoConfig, store: StateStore, bus: EventBus) -> Self {
+    /// Constructs an `AppState`, validating auth and CI configuration and loading JWS keys.
+    pub fn try_new(config: VecoConfig, store: StateStore, bus: EventBus) -> Result<Self> {
+        config.auth.validate()?;
+        config.ci.validate()?;
+        let jwt = JwtEngine::from_config(config.auth.token.as_ref(), &config.state_dir)?;
         let auth = AuthService::new(store.clone());
         let external_auth = ExternalAuthAdapter::new(config.auth.clone(), store.clone());
         let repos = RepoManager::new(config.clone(), store.clone(), bus.clone());
@@ -70,17 +113,28 @@ impl AppState {
             config.server.rate_limit_rpm,
             config.server.auth_max_failures_per_min,
         );
-        Self {
+        Ok(Self {
             config,
             store,
             auth,
+            jwt,
             external_auth,
+            cli_logins: CliLoginStore::new(),
+            ssh_challenges: SshChallengeStore::new(),
             repos,
             radicle,
             bus,
             metrics,
             ratelimit,
-        }
+            git_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GIT_PROCS)),
+            archive_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARCHIVES)),
+            sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_SUBSCRIBERS)),
+        })
+    }
+
+    /// Constructs an `AppState` from valid configuration, store, and event bus.
+    pub fn new(config: VecoConfig, store: StateStore, bus: EventBus) -> Self {
+        Self::try_new(config, store, bus).expect("valid veco auth configuration")
     }
 }
 
@@ -112,89 +166,178 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Extracts the authenticated `Principal` from `Authorization` (Bearer/token/Basic) or external OIDC proxy headers.
+/// Extracts the authenticated `Principal` without peer IP context (Unix socket or legacy callers).
 pub fn extract_principal(
     headers: &HeaderMap,
     via_unix_socket: bool,
     state: &AppState,
 ) -> Result<Principal> {
-    if let Some(auth_val) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = auth_val.trim();
-        if let Some(tok) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-            .or_else(|| trimmed.strip_prefix("token "))
-            .or_else(|| trimmed.strip_prefix("Token "))
-        {
-            return state.auth.authenticate_token(tok);
-        }
-        if let Some(b64) = trimmed
-            .strip_prefix("Basic ")
-            .or_else(|| trimmed.strip_prefix("basic "))
-        {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(b64.trim())
-                .map_err(|_| VecoError::Unauthorized("invalid Basic auth header".into()))?;
-            let creds = String::from_utf8(decoded)
-                .map_err(|_| VecoError::Unauthorized("non-UTF8 Basic auth".into()))?;
-            let (user_part, pass_part) = creds.split_once(':').unwrap_or((&creds, ""));
-            // Support either `username:PAT` or `PAT:` (token in username slot).
-            let token_candidate = if !pass_part.is_empty() {
-                pass_part
-            } else {
-                user_part
-            };
-            return state.auth.authenticate_token(token_candidate);
-        }
+    Ok(extract_auth_context(headers, via_unix_socket, None, state)?.principal)
+}
+
+/// Extracts the authenticated `Principal` with TCP peer IP context.
+pub fn extract_principal_with_peer(
+    headers: &HeaderMap,
+    via_unix_socket: bool,
+    peer_ip: Option<IpAddr>,
+    state: &AppState,
+) -> Result<Principal> {
+    Ok(extract_auth_context(headers, via_unix_socket, peer_ip, state)?.principal)
+}
+
+/// Evaluates unified authentication precedence: strict `Authorization` -> `[auth.proxy]` -> anonymous.
+pub fn extract_auth_context(
+    headers: &HeaderMap,
+    via_unix_socket: bool,
+    peer_ip: Option<IpAddr>,
+    state: &AppState,
+) -> Result<AuthContext> {
+    if let Some(auth_res) = parse_authorization_header(headers) {
+        let scheme = auth_res
+            .map_err(|()| VecoError::Unauthorized("malformed Authorization header".into()))?;
+        let token = match scheme {
+            AuthScheme::Bearer(tok) | AuthScheme::Token(tok) => tok.to_string(),
+            AuthScheme::Basic { user, pass } => {
+                let candidate = if !pass.is_empty() { pass } else { user };
+                if candidate.is_empty() {
+                    return Err(VecoError::Unauthorized(
+                        "empty Basic auth credential".into(),
+                    ));
+                }
+                candidate
+            }
+        };
+        return authenticate_bearer_or_pat(token, state);
     }
 
-    if state.config.auth.external_login
-        && let Some(fwd_user) = headers
-            .get("x-forwarded-preferred-username")
-            .and_then(|v| v.to_str().ok())
+    if let Some(principal) =
+        state
+            .external_auth
+            .extract_from_headers(headers, via_unix_socket, peer_ip)?
     {
-        let groups = headers
-            .get("x-forwarded-groups")
-            .and_then(|v| v.to_str().ok())
-            .map(parse_forwarded_groups)
-            .unwrap_or_default();
-        let email = headers
-            .get("x-forwarded-email")
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
-        let display_name = headers
-            .get("x-forwarded-user")
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
-        let proxy_secret = headers
-            .get("x-veco-proxy-secret")
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
-        return state.external_auth.authenticate(&ExternalLoginHeaders {
-            username: fwd_user.to_string(),
-            email,
-            display_name,
-            groups,
-            proxy_secret,
-            via_unix_socket,
+        return Ok(AuthContext {
+            principal,
+            method: AuthMethod::Proxy,
+            expires_at: None,
         });
     }
 
-    Ok(Principal::Anonymous)
+    Ok(AuthContext {
+        principal: Principal::Anonymous,
+        method: AuthMethod::Anonymous,
+        expires_at: None,
+    })
 }
 
-/// Builds the complete Axum router combining `/metrics`, `/api/v1/veco/*`, `/api/v1/*`, and Smart HTTP Git fallback.
+fn authenticate_bearer_or_pat(token: String, state: &AppState) -> Result<AuthContext> {
+    if token.starts_with("veco_") {
+        let (principal, expires_at) = state.auth.authenticate_token_with_expiry(&token)?;
+        return Ok(AuthContext {
+            principal,
+            method: AuthMethod::Pat,
+            expires_at,
+        });
+    }
+
+    if token.split('.').count() == 3 {
+        let verified = state.jwt.verify(&token)?;
+        let exp = verified.claims.exp as i64;
+        if verified.claims.sub.len() > 256
+            || verified
+                .claims
+                .sub
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(VecoError::Unauthorized("invalid JWT subject".into()));
+        }
+        let seg = crate::path::Segment::parse(&verified.claims.sub)
+            .map_err(|_| VecoError::Unauthorized("invalid JWT subject".into()))?;
+        let username = seg.to_lower();
+
+        if state.store.get_org(&username)?.is_some() {
+            return Err(VecoError::Unauthorized(
+                "JWT subject conflicts with organization namespace".into(),
+            ));
+        }
+
+        let sw = verified.claims.servworks;
+        let is_admin = sw.admin;
+
+        let (token_scopes, repo_grants) = if is_admin {
+            (None, None)
+        } else if let Some(vc) = sw.veco {
+            let scopes = if vc.scopes.is_empty() {
+                None
+            } else {
+                let parsed: Result<Vec<TokenScope>> =
+                    vc.scopes.iter().map(|s| TokenScope::parse(s)).collect();
+                Some(parsed.map_err(|e| VecoError::Unauthorized(e.to_string()))?)
+            };
+            let repos = if vc.repos.is_empty() {
+                None
+            } else {
+                Some(vc.repos)
+            };
+            (scopes, repos)
+        } else {
+            (None, None)
+        };
+
+        // Provision external JWT users and sync admin changes on unscoped tokens.
+        if let Some(existing) = state.store.get_user(&username)? {
+            if existing.external
+                && token_scopes.is_none()
+                && repo_grants.is_none()
+                && existing.is_admin != is_admin
+            {
+                state.store.update_user(&username, |u| {
+                    u.is_admin = is_admin;
+                    Ok(())
+                })?;
+            }
+        } else if let Err(err) = state
+            .store
+            .create_user(&username, None, None, is_admin, true)
+            && state.store.get_user(&username)?.is_none()
+        {
+            return Err(VecoError::Unauthorized(format!(
+                "failed to provision JWT user: {err}"
+            )));
+        }
+
+        return Ok(AuthContext {
+            principal: Principal::User {
+                username,
+                is_admin,
+                token_scopes,
+                repo_grants,
+            },
+            method: AuthMethod::Jwt,
+            expires_at: Some(exp),
+        });
+    }
+
+    let (principal, expires_at) = state.auth.authenticate_token_with_expiry(&token)?;
+    Ok(AuthContext {
+        principal,
+        method: AuthMethod::Pat,
+        expires_at,
+    })
+}
+
+/// Builds the complete Axum router combining `/metrics`, `/api/v1/auth/*`, `/api/v1/veco/*`, `/api/v1/*`, and Smart HTTP Git fallback.
 pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
     let json_api = Router::new()
         .route("/metrics", get(metrics::metrics_handler))
+        .merge(api_auth::router())
         .merge(api_veco::router())
         .merge(api_compat::router())
+        .layer(middleware::from_fn(api_timeout_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024));
 
     Router::new()
+        .merge(api_veco::sse_router())
         .merge(json_api)
         .fallback(smart_git_fallback)
         .layer(middleware::from_fn_with_state(
@@ -205,15 +348,71 @@ pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
         .with_state(state)
 }
 
+async fn api_timeout_middleware(req: Request<Body>, next: Next) -> Response {
+    if req.uri().path().ends_with("/-/archive") {
+        return next.run(req).await;
+    }
+    match tokio::time::timeout(Duration::from_secs(API_REQUEST_TIMEOUT_SECS), next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            axum::Json(json!({
+                "error": "request timed out",
+                "code": "timeout",
+                "status": 504,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// Returns whether the request carries `Sec-Fetch-Site: cross-site`.
+pub fn is_cross_site_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+}
+
+/// Resolves the canonical client IP or peer key for rate limiting and per-IP quotas.
+pub fn resolve_peer_key(headers: &HeaderMap, peer_ip: Option<IpAddr>, state: &AppState) -> String {
+    let trusted_proxies = state
+        .config
+        .auth
+        .proxy
+        .as_ref()
+        .map(|p| p.trusted_proxies.as_slice())
+        .unwrap_or(&[]);
+    extract_peer_key(headers, peer_ip, trusted_proxies)
+}
+
 async fn rate_limit_and_metrics_middleware(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     state.metrics.inc_http_request();
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    req.extensions_mut().insert(PeerIp(peer_ip));
+
     let had_auth_header = req.headers().contains_key(header::AUTHORIZATION);
-    let peer_key = extract_peer_key(req.headers());
+    let had_proxy_secret_header = req.headers().contains_key("x-proxy-secret")
+        || req.headers().contains_key("x-veco-proxy-secret");
+    let has_cookie_header = req.headers().contains_key(header::COOKIE);
+    let has_proxy_user_header = state.config.auth.proxy_enabled()
+        && req
+            .headers()
+            .contains_key(state.config.auth.proxy_user_header());
+    let is_auth_exchange_path = matches!(
+        req.uri().path(),
+        "/api/v1/auth/cli-exchange" | "/api/v1/auth/ssh/verify"
+    );
+
+    let peer_key = resolve_peer_key(req.headers(), peer_ip, &state);
 
     if !via_unix.0
         && let Err(retry_secs) = state.ratelimit.check_request(&peer_key)
@@ -235,38 +434,69 @@ async fn rate_limit_and_metrics_middleware(
         return resp;
     }
 
+    let is_state_changing = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if is_state_changing
+        && is_cross_site_request(req.headers())
+        && !had_auth_header
+        && (has_proxy_user_header || has_cookie_header)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "error": "cross-site state-changing request rejected",
+                "code": "forbidden",
+                "status": 403,
+            })),
+        )
+            .into_response();
+    }
+
     let resp = next.run(req).await;
-    if !via_unix.0 && had_auth_header && resp.status() == StatusCode::UNAUTHORIZED {
+    if !via_unix.0
+        && resp.status() == StatusCode::UNAUTHORIZED
+        && (had_auth_header || had_proxy_secret_header || is_auth_exchange_path)
+    {
         state.metrics.inc_http_auth_failure();
         state.ratelimit.record_auth_failure(&peer_key);
     }
     resp
 }
 
-fn extract_peer_key(headers: &HeaderMap) -> String {
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return xff.to_string();
+fn extract_peer_key(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    trusted_proxies: &[String],
+) -> String {
+    let Some(peer) = peer_ip else {
+        return "tcp-client".to_string();
+    };
+    let trusted_nets: Vec<IpNet> = trusted_proxies
+        .iter()
+        .filter_map(|entry| parse_ip_or_cidr(entry).ok())
+        .collect();
+    if headers.contains_key("x-forwarded-for") {
+        return resolve_client_ip(Some(peer), headers, &trusted_nets).to_string();
     }
-    if let Some(real_ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let canon_peer = peer.to_canonical();
+    if trusted_nets.iter().any(|net| net.contains(&canon_peer))
+        && let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
-        return real_ip.to_string();
+        return real_ip
+            .parse::<IpAddr>()
+            .map(|ip| ip.to_canonical().to_string())
+            .unwrap_or_else(|_| real_ip.to_string());
     }
-    "tcp-client".to_string()
+    canon_peer.to_string()
 }
 
 async fn smart_git_fallback(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
     req: Request<Body>,
 ) -> Response {
     let method = req.method().clone();
@@ -275,15 +505,21 @@ async fn smart_git_fallback(
     let query = uri.query().map(ToString::to_string);
     let headers = req.headers().clone();
     let body = req.into_body();
-    smart_git::handle_smart_git(state, method, path, query, headers, via_unix.0, body).await
+    smart_git::handle_smart_git(
+        state, method, path, query, headers, via_unix.0, peer_ip.0, body,
+    )
+    .await
 }
 
 /// Serves the HTTP API and Smart HTTP Git over a TCP listener.
 pub async fn serve_tcp(state: AppState, listener: tokio::net::TcpListener) -> Result<()> {
     let app = build_router(state, false);
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| VecoError::Internal(format!("HTTP TCP server error: {e}")))
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| VecoError::Internal(format!("HTTP TCP server error: {e}")))
 }
 
 /// Serves the HTTP API and Smart HTTP Git over a TCP listener with graceful shutdown.
@@ -296,10 +532,13 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let app = build_router(state, false);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| VecoError::Internal(format!("HTTP TCP server error: {e}")))
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .map_err(|e| VecoError::Internal(format!("HTTP TCP server error: {e}")))
 }
 
 /// Serves the HTTP JSON API over a local Unix domain socket.

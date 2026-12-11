@@ -8,12 +8,12 @@ use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::acl::{AclEngine, AuthzRequest, Policy};
+use crate::acl::{AclEngine, AuditLog, AuthzRequest, Policy};
 use crate::auth::Principal;
 use crate::error::{Result, VecoError};
 use crate::git::read::list_tags;
 use crate::git::write::CommitAuthor;
-use crate::http::{ApiError, AppState, ViaUnixSocket, extract_principal};
+use crate::http::{ApiError, AppState, PeerIp, ViaUnixSocket, extract_principal_with_peer};
 use crate::path::RepoPath;
 use crate::radicle::{CobStore, Issue, IssueState};
 use crate::store::RepoRecord;
@@ -138,9 +138,11 @@ fn to_compat_issue(issue: &Issue) -> Value {
 async fn get_current_user(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    let is_admin = principal.is_admin();
     let Principal::User { username, .. } = principal else {
         return Err(VecoError::Unauthorized("authentication required".into()).into());
     };
@@ -153,7 +155,7 @@ async fn get_current_user(
         "username": user.username,
         "full_name": user.display_name,
         "email": user.email,
-        "is_admin": user.is_admin,
+        "is_admin": is_admin,
         "created": user.created_at,
     })))
 }
@@ -161,10 +163,11 @@ async fn get_current_user(
 async fn create_user_repo(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
     Json(payload): Json<CreateRepoPayload>,
 ) -> std::result::Result<(StatusCode, Json<CompatRepo>), ApiError> {
-    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let Principal::User { ref username, .. } = principal else {
         return Err(VecoError::Unauthorized("authentication required".into()).into());
     };
@@ -189,11 +192,12 @@ async fn create_user_repo(
 async fn create_org_repo(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
     Path(org): Path<String>,
     headers: HeaderMap,
     Json(payload): Json<CreateRepoPayload>,
 ) -> std::result::Result<(StatusCode, Json<CompatRepo>), ApiError> {
-    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let rp = RepoPath::parse(&format!("{org}/{}", payload.name))?;
     check_acl(&state, &principal, "repo:create", &rp)?;
     let rec = state.repos.create_repo(
@@ -215,17 +219,18 @@ async fn create_org_repo(
 async fn search_repos_compat(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
     Query(q): Query<SearchQuery>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let policy = Policy::load_or_default(&state.config.policy_path())?;
     let acl = AclEngine::new(policy, state.store.clone());
 
     let needle = q.q.trim().to_ascii_lowercase();
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let page = q.page.unwrap_or(1).max(1);
-    let skip = (page - 1) * limit;
+    let skip = (page - 1).saturating_mul(limit);
 
     let mut visible = Vec::new();
     for rec in state.store.list_repos()? {
@@ -264,13 +269,14 @@ async fn search_repos_compat(
 async fn repo_wildcard_get(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
     Path(raw_path): Path<String>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let trimmed = raw_path.trim_matches('/');
 
-    if let Some(repo_str) = trimmed.strip_suffix("/tags") {
+    if let Some(repo_str) = trimmed.strip_suffix("/tags").filter(|s| s.contains('/')) {
         let rp = RepoPath::parse(repo_str)?;
         check_acl(&state, &principal, "repo:read", &rp)?;
         let tags = list_tags(&rp.bare_disk_path(&state.config.repos_dir))?;
@@ -288,7 +294,7 @@ async fn repo_wildcard_get(
         return Ok(Json(Value::Array(out)));
     }
 
-    if let Some(repo_str) = trimmed.strip_suffix("/issues") {
+    if let Some(repo_str) = trimmed.strip_suffix("/issues").filter(|s| s.contains('/')) {
         let rp = RepoPath::parse(repo_str)?;
         check_acl(&state, &principal, "issue:read", &rp)?;
         let issues = CobStore::list_issues(&rp.bare_disk_path(&state.config.repos_dir), None)?;
@@ -312,13 +318,14 @@ async fn repo_wildcard_get(
 async fn repo_wildcard_post(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
     Path(raw_path): Path<String>,
     headers: HeaderMap,
     Json(payload): Json<CreateIssuePayload>,
 ) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
-    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let trimmed = raw_path.trim_matches('/');
-    let Some(repo_str) = trimmed.strip_suffix("/issues") else {
+    let Some(repo_str) = trimmed.strip_suffix("/issues").filter(|s| s.contains('/')) else {
         return Err(VecoError::NotFound(format!("unsupported endpoint: {trimmed}")).into());
     };
     let rp = RepoPath::parse(repo_str)?;
@@ -352,11 +359,12 @@ async fn repo_wildcard_post(
 async fn repo_wildcard_patch(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
     Path(raw_path): Path<String>,
     headers: HeaderMap,
     Json(payload): Json<PatchIssuePayload>,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let principal = extract_principal(&headers, via_unix.0, &state)?;
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let trimmed = raw_path.trim_matches('/');
     let Some((repo_str, issue_num)) = trimmed.rsplit_once("/issues/") else {
         return Err(VecoError::NotFound(format!("unsupported patch endpoint: {trimmed}")).into());
@@ -412,7 +420,11 @@ fn check_acl(state: &AppState, principal: &Principal, action: &str, rp: &RepoPat
         ref_name: None,
         repo: None,
     })?;
+    let _ = AuditLog::new(&state.config.state_dir).record(&principal.label(), action, None, &dec);
     if !dec.allowed {
+        if matches!(principal, Principal::Anonymous) {
+            return Err(VecoError::Unauthorized("authentication required".into()));
+        }
         return Err(match dec.reason {
             crate::acl::DecisionReason::ArchivedLock => {
                 VecoError::Locked("repository is archived".into())

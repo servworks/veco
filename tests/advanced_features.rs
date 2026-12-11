@@ -802,6 +802,10 @@ async fn sse_live_events_acl_isolation_metrics_and_rate_limit() {
     let tmp = tempdir().unwrap();
     let mut cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
     cfg.server.rate_limit_rpm = 8;
+    cfg.auth.proxy = Some(veco::config::ProxyAuthConfig {
+        trusted_proxies: vec!["127.0.0.1".to_string()],
+        ..veco::config::ProxyAuthConfig::default()
+    });
     let store = StateStore::open(&cfg.state_dir).unwrap();
     store
         .create_user("alice", None, None, false, false)
@@ -945,10 +949,9 @@ async fn sse_live_events_acl_isolation_metrics_and_rate_limit() {
         "expected 429 Too Many Requests after exceeding rate_limit_rpm"
     );
 
-    // Prometheus `/metrics` endpoint reflects requests, rate-limited responses, and live gauges.
+    // Prometheus `/metrics` endpoint reflects requests, rate-limited responses, and live gauges (loopback scrape).
     let metrics_text = http
         .get(format!("{base_url}/metrics"))
-        .header("x-forwarded-for", "198.51.100.99")
         .send()
         .await
         .unwrap()

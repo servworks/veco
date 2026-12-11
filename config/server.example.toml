@@ -1,0 +1,35 @@
+# Veco server configuration example (`veco serve --server-config /etc/veco/server.toml`).
+
+repos_dir = "/var/lib/veco/repos"
+state_dir = "/var/lib/veco/state"
+
+[server]
+http_listen = "127.0.0.1:7777"
+ssh_listen = "0.0.0.0:2222"
+unix_socket = "/var/lib/veco/state/veco.sock"
+ssh_host_key = "/var/lib/veco/state/ssh_host_ed25519_key"
+
+[auth.token]
+# hs512-secret-file = "/run/credentials/veco.service/token-hs512"
+# mldsa65-secret-file = "/run/credentials/veco.service/token-mldsa65"
+# mldsa65-pubkey-file = "/etc/veco/token-mldsa65.pub"
+# hs256-secret-file = "/run/credentials/veco.service/token-hs256"
+# issuer = "https://auth.servworks.dev/"
+audience = "veco"
+require-registered-jti = false
+
+# [auth.proxy]
+# trusted-proxies = ["127.0.0.1", "::1"]
+# trusted-unix-socket = true
+# proxy-secret-file = "/run/credentials/veco.service/proxy-secret"
+# header = "X-Forwarded-Preferred-Username"
+# groups-header = "X-Forwarded-Groups"
+# admin-group = "servworks_admins"
+
+[ci]
+# cast_url = "https://cast.example.org"
+# bank_url = "https://bank.example.org"
+# bank_lfs_cache = "lfs"
+
+[radicle]
+enabled = false

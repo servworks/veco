@@ -24,13 +24,23 @@ pub struct RemoteClient {
 }
 
 impl RemoteClient {
-    /// Creates a new remote client targeting `base_url` with an optional PAT.
+    /// Creates a new remote client targeting `base_url` with an optional bearer token and `redirect::Policy::none()`.
     pub fn new(base_url: &str, token: Option<String>) -> Self {
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
-            http: Client::new(),
+            http,
         }
+    }
+
+    /// Creates a validated remote client enforcing HTTPS for non-loopback hosts unless `insecure_http` is set.
+    pub fn try_new(base_url: &str, token: Option<String>, insecure_http: bool) -> Result<Self> {
+        let normalized = crate::cli::config::validate_server_url(base_url, insecure_http)?;
+        Ok(Self::new(&normalized, token))
     }
 
     /// Returns the normalized server base URL.

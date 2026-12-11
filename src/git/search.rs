@@ -13,6 +13,18 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VecoError};
 use crate::git::read::{commit_to_info, is_binary_bytes, open_gix, resolve_commit_oid};
 
+/// Maximum allowed length in bytes of a search query.
+pub const MAX_SEARCH_QUERY_BYTES: usize = 512;
+
+/// Maximum compiled regex and DFA size in bytes (256 KiB).
+const MAX_REGEX_BYTES: usize = 256 * 1024;
+
+/// Maximum blob size in bytes inspected during code search (1 MiB).
+const MAX_SEARCH_BLOB_BYTES: u64 = 1024 * 1024;
+
+/// Maximum number of commits inspected per repository during commit search.
+const MAX_COMMIT_WALK_DEPTH: usize = 10_000;
+
 /// Search query parameters.
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -65,9 +77,16 @@ impl Matcher {
                 "search query must not be empty".to_string(),
             ));
         }
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(VecoError::InvalidInput(format!(
+                "search query exceeds {MAX_SEARCH_QUERY_BYTES} byte limit"
+            )));
+        }
         if is_regex {
             let re = RegexBuilder::new(query)
                 .case_insensitive(true)
+                .size_limit(MAX_REGEX_BYTES)
+                .dfa_size_limit(MAX_REGEX_BYTES)
                 .build()
                 .map_err(|e| VecoError::InvalidInput(format!("invalid regex: {e}")))?;
             Ok(Self::Regex(re))
@@ -148,10 +167,15 @@ fn search_single_repo_code(
         if counter.load(Ordering::Relaxed) >= limit {
             break;
         }
+        if let Ok(hdr) = repo.find_header(blob_oid)
+            && hdr.size() > MAX_SEARCH_BLOB_BYTES
+        {
+            continue;
+        }
         let Ok(blob) = repo.find_blob(blob_oid) else {
             continue;
         };
-        if is_binary_bytes(&blob.data) {
+        if blob.data.len() as u64 > MAX_SEARCH_BLOB_BYTES || is_binary_bytes(&blob.data) {
             continue;
         }
         let Ok(text) = std::str::from_utf8(&blob.data) else {
@@ -222,8 +246,8 @@ fn search_single_repo_commits(
     };
 
     let mut matches = Vec::new();
-    for item in walk {
-        if counter.load(Ordering::Relaxed) >= limit {
+    for (walked, item) in walk.enumerate() {
+        if walked >= MAX_COMMIT_WALK_DEPTH || counter.load(Ordering::Relaxed) >= limit {
             break;
         }
         let Ok(info) = item else { continue };

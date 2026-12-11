@@ -12,6 +12,12 @@ use zip::write::SimpleFileOptions;
 use crate::error::{Result, VecoError};
 use crate::git::read::{open_gix, resolve_commit_oid};
 
+/// Default maximum total uncompressed bytes permitted in a generated archive (256 MiB).
+pub const DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Default maximum number of entries permitted in a generated archive.
+pub const DEFAULT_MAX_ARCHIVE_ENTRIES: usize = 50_000;
+
 /// Supported archive formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
@@ -58,12 +64,31 @@ pub fn validate_archive_ref(bare_dir: &Path, rev: Option<&str>) -> Result<String
     Ok(oid.to_string())
 }
 
-/// Builds a `.tar.gz` or `.zip` archive in memory (or streaming writer) from `gix` tree objects.
+/// Builds a `.tar.gz` or `.zip` archive in memory from `gix` tree objects using default size and entry limits.
 pub fn build_archive_bytes(
     bare_dir: &Path,
     rev: Option<&str>,
     prefix: &str,
     format: ArchiveFormat,
+) -> Result<Vec<u8>> {
+    build_archive_bytes_with_limits(
+        bare_dir,
+        rev,
+        prefix,
+        format,
+        DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+        DEFAULT_MAX_ARCHIVE_ENTRIES,
+    )
+}
+
+/// Builds a `.tar.gz` or `.zip` archive in memory while enforcing hard uncompressed byte and entry caps.
+pub fn build_archive_bytes_with_limits(
+    bare_dir: &Path,
+    rev: Option<&str>,
+    prefix: &str,
+    format: ArchiveFormat,
+    max_uncompressed_bytes: u64,
+    max_entries: usize,
 ) -> Result<Vec<u8>> {
     let repo = open_gix(bare_dir)?;
     let oid = resolve_commit_oid(&repo, rev)?
@@ -74,7 +99,16 @@ pub fn build_archive_bytes(
     let root_tree = commit.tree().map_err(|e| VecoError::Git(e.to_string()))?;
 
     let mut files = Vec::new();
-    collect_archive_files(&repo, &root_tree, prefix.trim_matches('/'), &mut files)?;
+    let mut total_bytes: u64 = 0;
+    collect_archive_files(
+        &repo,
+        &root_tree,
+        prefix.trim_matches('/'),
+        &mut files,
+        &mut total_bytes,
+        max_uncompressed_bytes,
+        max_entries,
+    )?;
 
     match format {
         ArchiveFormat::TarGz => {
@@ -136,6 +170,9 @@ fn collect_archive_files(
     tree: &gix::Tree<'_>,
     prefix: &str,
     out: &mut Vec<ArchiveEntry>,
+    total_bytes: &mut u64,
+    max_uncompressed_bytes: u64,
+    max_entries: usize,
 ) -> Result<()> {
     for item in tree.iter() {
         let entry = item.map_err(|e| VecoError::Git(e.to_string()))?;
@@ -150,44 +187,52 @@ fn collect_archive_files(
                 let sub = repo
                     .find_tree(entry.oid())
                     .map_err(|e| VecoError::Git(e.to_string()))?;
-                collect_archive_files(repo, &sub, &full, out)?;
+                collect_archive_files(
+                    repo,
+                    &sub,
+                    &full,
+                    out,
+                    total_bytes,
+                    max_uncompressed_bytes,
+                    max_entries,
+                )?;
             }
-            EntryKind::Blob => {
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
+                if out.len() >= max_entries {
+                    return Err(VecoError::InvalidInput(format!(
+                        "archive exceeds maximum entry limit of {max_entries}"
+                    )));
+                }
+                let header = repo
+                    .find_header(entry.oid())
+                    .map_err(|e| VecoError::Git(e.to_string()))?;
+                let next_total = total_bytes.saturating_add(header.size());
+                if next_total > max_uncompressed_bytes {
+                    return Err(VecoError::InvalidInput(format!(
+                        "archive exceeds maximum uncompressed size limit of {max_uncompressed_bytes} bytes"
+                    )));
+                }
                 let data = repo
                     .find_blob(entry.oid())
                     .map_err(|e| VecoError::Git(e.to_string()))?
                     .data
                     .clone();
+                let actual_total = total_bytes.saturating_add(data.len() as u64);
+                if actual_total > max_uncompressed_bytes {
+                    return Err(VecoError::InvalidInput(format!(
+                        "archive exceeds maximum uncompressed size limit of {max_uncompressed_bytes} bytes"
+                    )));
+                }
+                *total_bytes = actual_total;
+                let (unix_mode, is_symlink) = match entry.mode().kind() {
+                    EntryKind::BlobExecutable => (0o755, false),
+                    EntryKind::Link => (0o777, true),
+                    _ => (0o644, false),
+                };
                 out.push(ArchiveEntry {
                     path: full,
-                    unix_mode: 0o644,
-                    is_symlink: false,
-                    data,
-                });
-            }
-            EntryKind::BlobExecutable => {
-                let data = repo
-                    .find_blob(entry.oid())
-                    .map_err(|e| VecoError::Git(e.to_string()))?
-                    .data
-                    .clone();
-                out.push(ArchiveEntry {
-                    path: full,
-                    unix_mode: 0o755,
-                    is_symlink: false,
-                    data,
-                });
-            }
-            EntryKind::Link => {
-                let data = repo
-                    .find_blob(entry.oid())
-                    .map_err(|e| VecoError::Git(e.to_string()))?
-                    .data
-                    .clone();
-                out.push(ArchiveEntry {
-                    path: full,
-                    unix_mode: 0o777,
-                    is_symlink: true,
+                    unix_mode,
+                    is_symlink,
                     data,
                 });
             }

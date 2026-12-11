@@ -1,5 +1,6 @@
 //! Streaming Smart HTTP Git transport (`info/refs`, `git-upload-pack`, `git-receive-pack`) with gzip and protocol v2.
 
+use std::net::IpAddr;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -10,16 +11,22 @@ use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use crate::acl::{AclEngine, AuditLog, AuthzRequest, Policy};
-use crate::auth::Principal;
+use crate::auth::{AuthMethod, Principal};
 use crate::error::VecoError;
-use crate::hooks::{hook_env_vars, install_repo_hooks};
-use crate::http::{AppState, extract_principal};
-use crate::path::RepoPath;
+use crate::hooks::{hook_env_vars, install_repo_hooks, validate_git_protocol};
+use crate::http::{AppState, extract_auth_context, is_cross_site_request};
+use crate::path::{RepoPath, Segment};
+
+const MAX_LFS_BATCH_BODY_BYTES: usize = 64 * 1024;
+const MAX_UPLOAD_PACK_BODY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_GIT_STDERR_BYTES: usize = 64 * 1024;
 
 /// Dispatches Smart HTTP Git requests for arbitrary nested repository paths.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_smart_git(
     state: AppState,
     method: Method,
@@ -27,15 +34,22 @@ pub async fn handle_smart_git(
     query: Option<String>,
     headers: HeaderMap,
     via_unix: bool,
+    peer_ip: Option<IpAddr>,
     body: Body,
 ) -> Response {
     let trimmed = raw_path.trim_start_matches('/');
 
     if method == Method::GET
         && let Some(raw_resp) =
-            crate::http::raw::handle_raw_shortcut(&state, &raw_path, &headers, via_unix)
+            crate::http::raw::handle_raw_shortcut(&state, &raw_path, &headers, via_unix, peer_ip)
     {
         return raw_resp;
+    }
+
+    if method == Method::POST
+        && let Some(repo_part) = trimmed.strip_suffix("/info/lfs/objects/batch")
+    {
+        return handle_lfs_batch_redirect(state, repo_part, headers, via_unix, peer_ip, body).await;
     }
 
     let (repo_part, endpoint) = if let Some(prefix) = trimmed.strip_suffix("/info/refs") {
@@ -84,10 +98,11 @@ pub async fn handle_smart_git(
         _ => unreachable!(),
     };
 
-    let principal = match extract_principal(&headers, via_unix, &state) {
-        Ok(p) => p,
+    let ctx = match extract_auth_context(&headers, via_unix, peer_ip, &state) {
+        Ok(c) => c,
         Err(_) => return unauthorized_challenge(),
     };
+    let principal = ctx.principal;
 
     let action = if service == "git-receive-pack" {
         "repo:write"
@@ -128,6 +143,16 @@ pub async fn handle_smart_git(
     let bare_dir = rp.bare_disk_path(&state.config.repos_dir);
     if !bare_dir.exists() {
         if service == "git-receive-pack" && state.config.server.push_to_create && !rp.is_wiki() {
+            if method == Method::GET
+                && ctx.method == AuthMethod::Proxy
+                && is_cross_site_request(&headers)
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "cross-site push-to-create request rejected",
+                )
+                    .into_response();
+            }
             let create_dec = match acl.evaluate(&AuthzRequest {
                 principal: principal.clone(),
                 action: "repo:create".to_string(),
@@ -174,6 +199,7 @@ pub async fn handle_smart_git(
     let git_protocol = headers
         .get("git-protocol")
         .and_then(|v| v.to_str().ok())
+        .and_then(validate_git_protocol)
         .map(ToString::to_string);
 
     let envs = hook_env_vars(&state.config, &rp, &principal);
@@ -184,19 +210,51 @@ pub async fn handle_smart_git(
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
 
+    let permit = match state.git_semaphore.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many concurrent git subprocesses",
+            )
+                .into_response();
+        }
+    };
+
+    let git_timeout = Duration::from_secs(state.config.server.git_http_timeout_secs);
+
     if endpoint == "info/refs" {
-        return serve_info_refs(&service, &bare_dir, &envs, git_protocol.as_deref()).await;
+        let resp = serve_info_refs(
+            &service,
+            &bare_dir,
+            &envs,
+            git_protocol.as_deref(),
+            git_timeout,
+        )
+        .await;
+        drop(permit);
+        return resp;
     }
+
+    let max_body_bytes = if service == "git-upload-pack" {
+        state
+            .config
+            .server
+            .max_upload_bytes
+            .min(MAX_UPLOAD_PACK_BODY_BYTES)
+    } else {
+        state.config.server.max_upload_bytes
+    };
 
     if let Some(cl) = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-        && cl > state.config.server.max_upload_bytes
+        && cl > max_body_bytes
     {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
-            "upload exceeds max_upload_bytes",
+            "upload exceeds allowed request body limit",
         )
             .into_response();
     }
@@ -213,8 +271,9 @@ pub async fn handle_smart_git(
         git_protocol.as_deref(),
         body,
         is_gzip,
-        state.config.server.max_upload_bytes,
-        Duration::from_secs(state.config.server.git_http_timeout_secs),
+        max_body_bytes,
+        git_timeout,
+        permit,
     )
     .await
 }
@@ -224,9 +283,13 @@ async fn serve_info_refs(
     bare_dir: &std::path::Path,
     envs: &[(String, String)],
     git_protocol: Option<&str>,
+    timeout: Duration,
 ) -> Response {
     let mut cmd = Command::new(service);
-    cmd.arg("--stateless-rpc")
+    cmd.env_remove("VECO_PROXY_SECRET")
+        .env_remove("VECO_CAST_TOKEN")
+        .env_remove("VECO_MUROS_TOKEN")
+        .arg("--stateless-rpc")
         .arg("--advertise-refs")
         .arg(bare_dir)
         .stdout(Stdio::piped())
@@ -235,13 +298,16 @@ async fn serve_info_refs(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    if let Some(proto) = git_protocol {
+    if let Some(proto) = git_protocol.and_then(validate_git_protocol) {
         cmd.env("GIT_PROTOCOL", proto);
     }
 
-    let out = match cmd.output().await {
-        Ok(o) => o,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let out = match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(_) => {
+            return (StatusCode::GATEWAY_TIMEOUT, "git info/refs timed out").into_response();
+        }
     };
     if !out.status.success() {
         return (
@@ -277,9 +343,13 @@ async fn serve_rpc_pack(
     is_gzip: bool,
     max_upload_bytes: u64,
     timeout: Duration,
+    permit: OwnedSemaphorePermit,
 ) -> Response {
     let mut cmd = Command::new(service);
-    cmd.arg("--stateless-rpc")
+    cmd.env_remove("VECO_PROXY_SECRET")
+        .env_remove("VECO_CAST_TOKEN")
+        .env_remove("VECO_MUROS_TOKEN")
+        .arg("--stateless-rpc")
         .arg(bare_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -288,7 +358,7 @@ async fn serve_rpc_pack(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    if let Some(proto) = git_protocol {
+    if let Some(proto) = git_protocol.and_then(validate_git_protocol) {
         cmd.env("GIT_PROTOCOL", proto);
     }
 
@@ -297,7 +367,8 @@ async fn serve_rpc_pack(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
 
-    let (Some(mut child_stdin), Some(child_stdout)) = (child.stdin.take(), child.stdout.take())
+    let (Some(mut child_stdin), Some(child_stdout), Some(mut child_stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -305,6 +376,22 @@ async fn serve_rpc_pack(
         )
             .into_response();
     };
+
+    // Drain child stderr concurrently with a bounded capture buffer to avoid pipe deadlocks.
+    let stderr_task = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = child_stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if captured.len() < MAX_GIT_STDERR_BYTES {
+                let take = (MAX_GIT_STDERR_BYTES - captured.len()).min(n);
+                captured.extend_from_slice(&buf[..take]);
+            }
+        }
+        captured
+    });
 
     // Stream request body (with optional transparent gzip decompression and byte cap) into git stdin.
     let write_task = tokio::spawn(async move {
@@ -348,22 +435,45 @@ async fn serve_rpc_pack(
         Ok::<(), std::io::Error>(())
     });
 
-    // Wait for input streaming + guard child lifetime with timeout while streaming stdout.
+    // Guard child lifetime with timeout while streaming stdout and aborting immediately on input error.
     let (tx, rx) = tokio::io::duplex(65536);
     tokio::spawn(async move {
+        let _permit = permit;
         let mut tx = tx;
         let mut out_reader = child_stdout;
+        let write_abort = write_task.abort_handle();
+        let stderr_abort = stderr_task.abort_handle();
         let work = async {
-            let (copy_res, write_res) =
-                tokio::join!(tokio::io::copy(&mut out_reader, &mut tx), write_task);
-            if matches!(write_res, Ok(Err(_)) | Err(_)) {
-                let _ = child.start_kill();
+            let mut write_fut = std::pin::pin!(write_task);
+            let mut copy_fut = std::pin::pin!(tokio::io::copy(&mut out_reader, &mut tx));
+            let mut write_done = false;
+            let mut copy_done = false;
+            while !(write_done && copy_done) {
+                tokio::select! {
+                    w = &mut write_fut, if !write_done => {
+                        write_done = true;
+                        if matches!(w, Ok(Err(_)) | Err(_)) {
+                            let _ = child.start_kill();
+                            break;
+                        }
+                    }
+                    c = &mut copy_fut, if !copy_done => {
+                        copy_done = true;
+                        if c.is_err() {
+                            let _ = child.start_kill();
+                            break;
+                        }
+                    }
+                }
             }
             let _ = child.wait().await;
-            copy_res
+            let _ = stderr_task.await;
         };
         if tokio::time::timeout(timeout, work).await.is_err() {
+            write_abort.abort();
+            stderr_abort.abort();
             let _ = child.start_kill();
+            let _ = child.wait().await;
         }
     });
 
@@ -378,6 +488,120 @@ async fn serve_rpc_pack(
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     resp
+}
+
+async fn handle_lfs_batch_redirect(
+    state: AppState,
+    repo_part: &str,
+    headers: HeaderMap,
+    via_unix: bool,
+    peer_ip: Option<IpAddr>,
+    body: Body,
+) -> Response {
+    let Some(bank_url) = state.config.ci.bank_url.as_deref() else {
+        return (StatusCode::NOT_FOUND, "Git LFS bank backend not configured").into_response();
+    };
+    let rp = match RepoPath::parse_transport(repo_part) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let ctx = match extract_auth_context(&headers, via_unix, peer_ip, &state) {
+        Ok(c) => c,
+        Err(_) => return unauthorized_challenge(),
+    };
+    let principal = ctx.principal;
+
+    let bytes = match axum::body::to_bytes(body, MAX_LFS_BATCH_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "LFS batch request exceeds 64 KiB limit",
+            )
+                .into_response();
+        }
+    };
+    let payload: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid LFS batch JSON").into_response(),
+    };
+    let action = match payload.get("operation").and_then(|v| v.as_str()) {
+        Some("download") => "repo:read",
+        Some("upload") => "repo:write",
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "invalid LFS operation (expected download or upload)",
+            )
+                .into_response();
+        }
+    };
+
+    let policy = match Policy::load_or_default(&state.config.policy_path()) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let acl = AclEngine::new(policy, state.store.clone());
+    let decision = match acl.evaluate(&AuthzRequest {
+        principal: principal.clone(),
+        action: action.to_string(),
+        path: rp.clone(),
+        ref_name: None,
+        repo: None,
+    }) {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let _ =
+        AuditLog::new(&state.config.state_dir).record(&principal.label(), action, None, &decision);
+
+    if !decision.allowed {
+        if matches!(principal, Principal::Anonymous) {
+            return unauthorized_challenge();
+        }
+        let code = if decision.reason == crate::acl::DecisionReason::ArchivedLock {
+            StatusCode::LOCKED
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return (code, format!("access denied: {:?}", decision.reason)).into_response();
+    }
+
+    let rec = match state.store.get_repo_by_path(&rp) {
+        Ok(Some(r))
+            if RepoPath::parse(&r.path)
+                .is_ok_and(|stored| stored.bare_disk_path(&state.config.repos_dir).exists()) =>
+        {
+            r
+        }
+        Ok(_) => {
+            if matches!(principal, Principal::Anonymous) {
+                return unauthorized_challenge();
+            }
+            return (StatusCode::NOT_FOUND, "repository not found").into_response();
+        }
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    let lfs_cache = state
+        .config
+        .ci
+        .bank_lfs_cache
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lfs");
+    if Segment::parse(lfs_cache).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "invalid bank_lfs_cache").into_response();
+    }
+    let slug = &rec.path;
+    let target = format!(
+        "{}/{lfs_cache}/lfs/{slug}/objects/batch",
+        bank_url.trim_end_matches('/')
+    );
+    match HeaderValue::from_str(&target) {
+        Ok(loc) => (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, loc)]).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "invalid bank_url").into_response(),
+    }
 }
 
 fn unauthorized_challenge() -> Response {
