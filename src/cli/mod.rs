@@ -1006,7 +1006,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Webhook(cmd) => ops::handle_webhook(cmd, &cfg, &store, cli.json).await,
         Command::Ci(cmd) => ops::handle_ci(cmd, &cfg, &store, &bus, &actor, cli.json).await,
         Command::Doctor => ops::handle_doctor(&cfg, &store, cli.json),
-        Command::Maint(cmd) => ops::handle_maint(cmd, &cfg, &store, cli.json),
+        Command::Maint(cmd) => ops::handle_maint(cmd, &cfg, &store, cli.json).await,
         Command::Events(cmd) => ops::handle_events_local(&cmd, &cfg, cli.json),
         Command::Completions { shell } => {
             let mut cmd = Cli::command();
@@ -1062,6 +1062,7 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     };
 
     let state = crate::http::AppState::try_new(cfg.clone(), store.clone(), bus.clone())?;
+    let auth_bg_tasks = state.jwt.spawn_background_tasks();
 
     let rad_task = state.radicle.clone().spawn_event_listener(bus.clone());
     let mirror_task =
@@ -1135,6 +1136,9 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     webhook_task.abort();
     ci_task.abort();
     maint_task.abort();
+    for handle in auth_bg_tasks {
+        handle.abort();
+    }
     if let Some(node) = embedded_radicle {
         let _ = tokio::task::spawn_blocking(move || node.shutdown()).await;
     }

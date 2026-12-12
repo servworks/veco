@@ -295,7 +295,8 @@ impl ExternalAuthAdapter {
     }
 
     fn read_cached_secret_file(&self, path: &Path) -> Result<String> {
-        let meta = fs::metadata(path)?;
+        let resolved = oath::config::resolve_credential_path(path);
+        let meta = fs::metadata(&resolved)?;
         let modified = meta.modified().ok();
         let len = meta.len();
         if let Ok(guard) = self.secret_cache.lock()
@@ -305,7 +306,7 @@ impl ExternalAuthAdapter {
         {
             return Ok(cached.value.clone());
         }
-        let value = fs::read_to_string(path)?.trim().to_string();
+        let value = fs::read_to_string(&resolved)?.trim().to_string();
         if let Ok(mut guard) = self.secret_cache.lock() {
             *guard = Some(CachedProxySecret {
                 modified,

@@ -54,6 +54,7 @@ fn setup_jwt_cfg(tmp: &std::path::Path) -> (VecoConfig, StateStore, AppState) {
         issuer: Some("https://auth.test/".into()),
         audience: Some("veco".into()),
         require_registered_jti: false,
+        ..TokenAuthConfig::default()
     });
     cfg.auth.proxy = Some(ProxyAuthConfig {
         trusted_proxies: vec!["127.0.0.1".into(), "10.0.0.0/8".into()],

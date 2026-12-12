@@ -59,6 +59,7 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
         issuer: Some("https://auth.servworks.dev/".to_string()),
         audience: Some("veco".to_string()),
         require_registered_jti: false,
+        ..TokenAuthConfig::default()
     });
     cfg.auth.proxy = Some(ProxyAuthConfig {
         trusted_proxies: vec!["127.0.0.1".to_string(), "::1".to_string()],

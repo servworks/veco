@@ -6,15 +6,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::acl::Policy;
-use crate::config::VecoConfig;
+use crate::config::{S3BackupConfig, VecoConfig};
 use crate::error::{Result, VecoError};
 use crate::git::RepoManager;
 use crate::path::RepoPath;
@@ -86,6 +87,9 @@ pub struct BackupReport {
     pub sha256: String,
     /// Number of archive entries verified upon read-back.
     pub entries_verified: usize,
+    /// Optional uploaded S3 object URI (`s3://<bucket>/<key>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_uri: Option<String>,
 }
 
 /// Runs comprehensive health checks across config, disk layout, policy, repos, and Git/Radicle binaries.
@@ -397,7 +401,279 @@ pub fn create_verified_backup(cfg: &VecoConfig, output: &Path) -> Result<BackupR
         bytes: total_bytes,
         sha256,
         entries_verified,
+        s3_uri: None,
     })
+}
+
+/// Resolved S3 SigV4 credentials for backup uploads.
+#[derive(Debug, Clone)]
+pub struct S3Credentials {
+    /// S3 access key identifier.
+    pub access_key_id: String,
+    /// S3 secret access key.
+    pub secret_access_key: String,
+    /// Optional ephemeral session token.
+    pub session_token: Option<String>,
+}
+
+/// Signed S3 SigV4 `PUT` headers produced by [`sign_s3_v4_put`].
+#[derive(Debug, Clone)]
+pub struct SignedS3PutHeaders {
+    /// Canonical `Host` header value.
+    pub host: String,
+    /// `x-amz-date` UTC timestamp (`YYYYMMDDTHHMMSSZ`).
+    pub amz_date: String,
+    /// `x-amz-content-sha256` lowercase hex payload digest.
+    pub content_sha256: String,
+    /// Optional `x-amz-security-token` value.
+    pub security_token: Option<String>,
+    /// Computed SigV4 `Authorization` header value.
+    pub authorization: String,
+}
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn s3_uri_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.as_bytes() {
+        let b = *byte;
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if out.starts_with('/') {
+        out
+    } else {
+        format!("/{out}")
+    }
+}
+
+/// Computes pure-Rust S3 Signature Version 4 headers for a `PUT` object request.
+pub fn sign_s3_v4_put(
+    url: &url::Url,
+    region: &str,
+    creds: &S3Credentials,
+    payload_sha256: &str,
+    now: DateTime<Utc>,
+) -> Result<SignedS3PutHeaders> {
+    let host_raw = url
+        .host_str()
+        .ok_or_else(|| VecoError::InvalidInput("S3 upload URL missing host".into()))?;
+    let host = match (url.scheme(), url.port()) {
+        ("http", Some(80)) | ("https", Some(443)) | (_, None) => host_raw.to_string(),
+        (_, Some(port)) => format!("{host_raw}:{port}"),
+    };
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let canonical_uri = s3_uri_encode_path(url.path());
+    let payload_hash = payload_sha256.trim().to_ascii_lowercase();
+
+    let (canonical_headers, signed_headers) = if let Some(ref tok) = creds.session_token {
+        (
+            format!(
+                "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\nx-amz-security-token:{tok}\n"
+            ),
+            "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
+        )
+    } else {
+        (
+            format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"),
+            "host;x-amz-content-sha256;x-amz-date",
+        )
+    };
+
+    let canonical_request =
+        format!("PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let canonical_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_hash}");
+
+    let k_date = hmac_sha256_bytes(
+        format!("AWS4{}", creds.secret_access_key).as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256_bytes(&k_date, region.as_bytes());
+    let k_service = hmac_sha256_bytes(&k_region, b"s3");
+    let k_signing = hmac_sha256_bytes(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256_bytes(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        creds.access_key_id
+    );
+
+    Ok(SignedS3PutHeaders {
+        host,
+        amz_date,
+        content_sha256: payload_hash,
+        security_token: creds.session_token.clone(),
+        authorization,
+    })
+}
+
+async fn resolve_s3_credentials(
+    client: &reqwest::Client,
+    s3: &S3BackupConfig,
+) -> Result<S3Credentials> {
+    if let (Some(ak_path), Some(sk_path)) = (&s3.access_key_file, &s3.secret_key_file) {
+        let ak = oath::config::load_secret_file(ak_path, "backup.s3.access_key_file")
+            .map_err(|e| VecoError::InvalidInput(e.to_string()))?;
+        let sk = oath::config::load_secret_file(sk_path, "backup.s3.secret_key_file")
+            .map_err(|e| VecoError::InvalidInput(e.to_string()))?;
+        return Ok(S3Credentials {
+            access_key_id: ak.to_string(),
+            secret_access_key: sk.to_string(),
+            session_token: None,
+        });
+    }
+    if let Some(ref cred_url) = s3.credentials_url
+        && !cred_url.trim().is_empty()
+    {
+        let mut req = client.post(cred_url.trim());
+        if let Some(ref tok_path) = s3.token_file {
+            let tok = oath::config::load_secret_file(tok_path, "backup.s3.token_file")
+                .map_err(|e| VecoError::InvalidInput(e.to_string()))?;
+            req = req.bearer_auth(tok.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| VecoError::Internal(format!("S3 credentials exchange failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(VecoError::Internal(format!(
+                "S3 credentials endpoint returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| VecoError::Internal(format!("decoding S3 credentials response: {e}")))?;
+        let ak = val
+            .get("access_key_id")
+            .or_else(|| val.get("access_key"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                VecoError::Internal("S3 credentials response missing access_key_id".into())
+            })?
+            .to_string();
+        let sk = val
+            .get("secret_access_key")
+            .or_else(|| val.get("secret_key"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                VecoError::Internal("S3 credentials response missing secret_access_key".into())
+            })?
+            .to_string();
+        let session_token = val
+            .get("session_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned);
+        return Ok(S3Credentials {
+            access_key_id: ak,
+            secret_access_key: sk,
+            session_token,
+        });
+    }
+    Err(VecoError::InvalidInput(
+        "S3 backup upload requires access_key_file + secret_key_file or credentials_url".into(),
+    ))
+}
+
+/// Uploads a verified backup archive to an S3-compatible endpoint using pure-Rust SigV4 `PUT`.
+pub async fn upload_backup_to_s3(
+    s3: &S3BackupConfig,
+    archive_path: &Path,
+    archive_sha256: &str,
+) -> Result<String> {
+    s3.validate()?;
+    let endpoint = s3.endpoint.trim().trim_end_matches('/');
+    let bucket = s3.bucket.trim().trim_matches('/');
+    if endpoint.is_empty() || bucket.is_empty() {
+        return Err(VecoError::InvalidInput(
+            "S3 backup upload requires non-empty endpoint and bucket".into(),
+        ));
+    }
+    let filename = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| VecoError::InvalidInput("invalid backup filename".into()))?;
+    let prefix = s3.prefix.trim().trim_matches('/');
+    let key = if prefix.is_empty() {
+        filename.to_string()
+    } else {
+        format!("{prefix}/{filename}")
+    };
+
+    let target_url = if s3.force_path_style {
+        url::Url::parse(&format!("{endpoint}/{bucket}/{key}"))
+            .map_err(|e| VecoError::InvalidInput(format!("invalid S3 path-style URL: {e}")))?
+    } else {
+        let mut parsed = url::Url::parse(endpoint)
+            .map_err(|e| VecoError::InvalidInput(format!("invalid S3 endpoint URL: {e}")))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| VecoError::InvalidInput("S3 endpoint missing host".into()))?
+            .to_string();
+        parsed
+            .set_host(Some(&format!("{bucket}.{host}")))
+            .map_err(|e| VecoError::InvalidInput(format!("invalid S3 virtual-host URL: {e}")))?;
+        parsed.set_path(&format!("/{key}"));
+        parsed
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| VecoError::Internal(format!("building S3 HTTP client: {e}")))?;
+
+    let creds = resolve_s3_credentials(&client, s3).await?;
+    let region = if s3.region.trim().is_empty() {
+        "us-east-1"
+    } else {
+        s3.region.trim()
+    };
+    let signed = sign_s3_v4_put(&target_url, region, &creds, archive_sha256, Utc::now())?;
+    let payload = fs::read(archive_path)?;
+
+    let mut req = client
+        .put(target_url.as_str())
+        .header("host", &signed.host)
+        .header("content-type", "application/gzip")
+        .header("x-amz-content-sha256", &signed.content_sha256)
+        .header("x-amz-date", &signed.amz_date)
+        .header("authorization", &signed.authorization)
+        .body(payload);
+    if let Some(ref tok) = signed.security_token {
+        req = req.header("x-amz-security-token", tok);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| VecoError::Internal(format!("S3 PUT upload failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(VecoError::Internal(format!(
+            "S3 backup upload returned HTTP {}: {}",
+            status.as_u16(),
+            text.trim()
+        )));
+    }
+
+    Ok(format!("s3://{bucket}/{key}"))
 }
 
 /// Spawns the built-in background maintenance scheduler (`gc`, `commit-graph`, `trash-prune`).

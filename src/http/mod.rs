@@ -91,6 +91,8 @@ pub struct AppState {
     pub archive_semaphore: Arc<Semaphore>,
     /// Concurrency limit for active SSE event subscribers.
     pub sse_semaphore: Arc<Semaphore>,
+    /// Optional RFC 8693 token exchanger for proxying Git LFS batch requests.
+    pub lfs_exchanger: Option<Arc<oath::client::TokenExchanger>>,
 }
 
 const MAX_CONCURRENT_GIT_PROCS: usize = 64;
@@ -103,6 +105,8 @@ impl AppState {
     pub fn try_new(config: VecoConfig, store: StateStore, bus: EventBus) -> Result<Self> {
         config.auth.validate()?;
         config.ci.validate()?;
+        config.webhooks.validate()?;
+        config.backup.validate()?;
         let jwt = JwtEngine::from_config(config.auth.token.as_ref(), &config.state_dir)?;
         let auth = AuthService::new(store.clone());
         let external_auth = ExternalAuthAdapter::new(config.auth.clone(), store.clone());
@@ -113,6 +117,28 @@ impl AppState {
             config.server.rate_limit_rpm,
             config.server.auth_max_failures_per_min,
         );
+        let lfs_exchanger = if let Some(ref exchange_url) = config.ci.bank_token_exchange_url
+            && !exchange_url.trim().is_empty()
+            && let Some(subject_token) = config.ci.load_bank_token()?
+        {
+            let audience = config
+                .ci
+                .bank_token_audience
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("bank");
+            let exchanger = oath::client::TokenExchanger::new(
+                exchange_url.trim(),
+                subject_token,
+                audience,
+                None,
+            )
+            .map_err(|e| VecoError::Internal(format!("initializing LFS token exchanger: {e}")))?;
+            Some(Arc::new(exchanger))
+        } else {
+            None
+        };
         Ok(Self {
             config,
             store,
@@ -129,6 +155,7 @@ impl AppState {
             git_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GIT_PROCS)),
             archive_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARCHIVES)),
             sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_SUBSCRIBERS)),
+            lfs_exchanger,
         })
     }
 
@@ -326,9 +353,11 @@ fn authenticate_bearer_or_pat(token: String, state: &AppState) -> Result<AuthCon
     })
 }
 
-/// Builds the complete Axum router combining `/metrics`, `/api/v1/auth/*`, `/api/v1/veco/*`, `/api/v1/*`, and Smart HTTP Git fallback.
+/// Builds the complete Axum router combining `/healthz`, `/readyz`, `/metrics`, `/api/v1/auth/*`, `/api/v1/veco/*`, `/api/v1/*`, and Smart HTTP Git fallback.
 pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
     let json_api = Router::new()
+        .route("/healthz", get(healthz_handler))
+        .route("/readyz", get(readyz_handler))
         .route("/metrics", get(metrics::metrics_handler))
         .merge(api_auth::router())
         .merge(api_veco::router())
@@ -346,6 +375,42 @@ pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
         ))
         .layer(Extension(ViaUnixSocket(via_unix_socket)))
         .with_state(state)
+}
+
+async fn healthz_handler() -> Response {
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "status": "ok",
+            "service": "veco",
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+    )
+        .into_response()
+}
+
+async fn readyz_handler(State(state): State<AppState>) -> Response {
+    let state_ok = state.config.state_dir.is_dir() && state.store.list_repos().is_ok();
+    let repos_ok = state.config.repos_dir.is_dir();
+    let ready = state_ok && repos_ok;
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        axum::Json(json!({
+            "status": if ready { "ready" } else { "degraded" },
+            "service": "veco",
+            "version": env!("CARGO_PKG_VERSION"),
+            "checks": {
+                "state_store": if state_ok { "ok" } else { "error" },
+                "repos_dir": if repos_ok { "ok" } else { "error" },
+            },
+        })),
+    )
+        .into_response()
 }
 
 async fn api_timeout_middleware(req: Request<Body>, next: Next) -> Response {

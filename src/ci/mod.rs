@@ -76,10 +76,10 @@ impl CiEngine {
         let state_norm = state.trim().to_ascii_lowercase();
         if !matches!(
             state_norm.as_str(),
-            "pending" | "success" | "failure" | "error"
+            "pending" | "success" | "failure" | "error" | "warning"
         ) {
             return Err(VecoError::InvalidInput(format!(
-                "invalid CI state '{state}' (expected pending|success|failure|error)"
+                "invalid CI state '{state}' (expected pending|success|failure|error|warning)"
             )));
         }
         let normalized_url = match target_url {
@@ -167,15 +167,46 @@ impl CiEngine {
             });
         };
 
-        let endpoint = format!("{}/api/v1/trigger", build_url.trim_end_matches('/'));
-        let mut req = self.http.post(&endpoint).json(&json!({
-            "repo": repo_path.canonical(),
-            "commit": commit,
-            "ref": ref_name,
-            "actor": actor,
-            "clone_url": format!("https://{}/{}.git", self.config.domain, repo_path.canonical()),
-        }));
-        if let Some(tok) = self.config.ci.effective_token() {
+        let base = build_url.trim_end_matches('/');
+        let trigger_format = self
+            .config
+            .ci
+            .trigger_format
+            .as_deref()
+            .unwrap_or("cast_v1")
+            .trim()
+            .to_ascii_lowercase();
+        let token = self.config.ci.load_effective_token()?;
+
+        let (endpoint, body) = if trigger_format == "legacy" {
+            (
+                format!("{base}/api/v1/trigger"),
+                json!({
+                    "repo": repo_path.canonical(),
+                    "commit": commit,
+                    "ref": ref_name,
+                    "actor": actor,
+                    "clone_url": format!("https://{}/{}.git", self.config.domain, repo_path.canonical()),
+                }),
+            )
+        } else {
+            let kind = if ref_name.starts_with("refs/tags/") {
+                "tag"
+            } else {
+                "push"
+            };
+            (
+                format!("{base}/api/v1/repos/{}/triggers", repo_path.canonical()),
+                json!({
+                    "kind": kind,
+                    "ref": ref_name,
+                    "commit": commit,
+                }),
+            )
+        };
+
+        let mut req = self.http.post(&endpoint).json(&body);
+        if let Some(ref tok) = token {
             req = req.bearer_auth(tok);
         }
 
@@ -185,17 +216,25 @@ impl CiEngine {
             .map_err(|e| VecoError::Internal(format!("cast trigger failed: {e}")))?;
         let status = resp.status();
         let ok = status.is_success();
+        let run_id = if ok {
+            resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+                v.get("run_id")
+                    .or_else(|| v.get("id"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+            })
+        } else {
+            None
+        };
         if ok {
+            let run_ref = run_id.as_deref().unwrap_or(commit);
             let _ = self.record_status(
                 repo_path,
                 commit,
                 "cast",
                 "pending",
-                Some(format!(
-                    "{}/runs/{}",
-                    build_url.trim_end_matches('/'),
-                    commit
-                )),
+                Some(format!("{base}/runs/{run_ref}")),
                 "triggered by veco",
             );
         }
@@ -273,12 +312,38 @@ mod tests {
     async fn cast_trigger_and_ci_status_updates() {
         let tmp = tempdir().unwrap();
         let mut cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+        let token_path = tmp.path().join("cast.token");
+        std::fs::write(&token_path, "secret-ci-token\n").unwrap();
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = Router::new().route("/api/v1/trigger", post(|| async { StatusCode::ACCEPTED }));
+        let app = Router::new()
+            .route(
+                "/api/v1/repos/alice/app/triggers",
+                post(
+                    |headers: axum::http::HeaderMap,
+                     axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        assert_eq!(
+                            headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("Bearer secret-ci-token")
+                        );
+                        assert_eq!(body["kind"], "push");
+                        assert_eq!(body["ref"], "refs/heads/main");
+                        assert_eq!(body["commit"], "deadbeef");
+                        (
+                            StatusCode::ACCEPTED,
+                            axum::Json(json!({ "run_id": "run-uuid-42" })),
+                        )
+                    },
+                ),
+            )
+            .route("/api/v1/trigger", post(|| async { StatusCode::ACCEPTED }));
         let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         cfg.ci.cast_url = Some(format!("http://{addr}"));
+        cfg.ci.cast_token_file = Some(token_path);
         let store = StateStore::open(&cfg.state_dir).unwrap();
         store.create_user("alice", None, None, true, false).unwrap();
         let bus = EventBus::default();
@@ -286,16 +351,27 @@ mod tests {
         let rp = RepoPath::parse("alice/app").unwrap();
         mgr.create_repo(&rp, Some(false), None, None).unwrap();
 
-        let ci = CiEngine::new(cfg, store, bus);
+        let ci = CiEngine::new(cfg.clone(), store.clone(), bus.clone());
         let rep = ci
             .trigger(&rp, "deadbeef", "refs/heads/main", "alice")
             .await
             .unwrap();
         assert!(rep.triggered);
+        let statuses = ci.list_statuses(&rp, Some("deadbeef")).unwrap();
+        assert_eq!(statuses[0].state, "pending");
         assert_eq!(
-            ci.list_statuses(&rp, Some("deadbeef")).unwrap()[0].state,
-            "pending"
+            statuses[0].target_url.as_deref(),
+            Some(format!("http://{addr}/runs/run-uuid-42").as_str())
         );
+
+        let mut legacy_cfg = cfg;
+        legacy_cfg.ci.trigger_format = Some("legacy".to_string());
+        let legacy_ci = CiEngine::new(legacy_cfg, store, bus);
+        let legacy_rep = legacy_ci
+            .trigger(&rp, "cafebabe", "refs/heads/main", "alice")
+            .await
+            .unwrap();
+        assert!(legacy_rep.triggered);
 
         ci.record_status(&rp, "deadbeef", "cast", "success", None, "passed")
             .unwrap();

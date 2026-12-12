@@ -598,10 +598,159 @@ async fn handle_lfs_batch_redirect(
         "{}/{lfs_cache}/lfs/{slug}/objects/batch",
         bank_url.trim_end_matches('/')
     );
+    if state.config.ci.lfs_proxy_enabled() {
+        return proxy_lfs_batch_request(&state, &target, &headers, bytes).await;
+    }
     match HeaderValue::from_str(&target) {
         Ok(loc) => (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, loc)]).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "invalid bank_url").into_response(),
     }
+}
+
+async fn proxy_lfs_batch_request(
+    state: &AppState,
+    target_url: &str,
+    client_headers: &HeaderMap,
+    body_bytes: axum::body::Bytes,
+) -> Response {
+    const MAX_LFS_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+    let upstream_token = if let Some(ref exchanger) = state.lfs_exchanger {
+        match exchanger.get_token().await {
+            Ok(tok) => tok,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("LFS token exchange failed: {e}"),
+                )
+                    .into_response();
+            }
+        }
+    } else if let Some(ref exchange_url) = state.config.ci.bank_token_exchange_url
+        && !exchange_url.trim().is_empty()
+    {
+        let subject_token = match oath::proxy::parse_authorization_header(client_headers) {
+            Some(Ok(
+                oath::proxy::AuthScheme::Bearer(tok) | oath::proxy::AuthScheme::Token(tok),
+            )) => tok.to_string(),
+            _ => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    "LFS token exchange requires ci.bank_token_file or caller Bearer token",
+                )
+                    .into_response();
+            }
+        };
+        let audience = state
+            .config
+            .ci
+            .bank_token_audience
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("bank");
+        let exchanger = match oath::client::TokenExchanger::new(
+            exchange_url.trim(),
+            subject_token,
+            audience,
+            None,
+        ) {
+            Ok(ex) => ex,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("LFS token exchange init failed: {e}"),
+                )
+                    .into_response();
+            }
+        };
+        match exchanger.get_token().await {
+            Ok(tok) => tok,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("LFS token exchange failed: {e}"),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        match state.config.ci.load_bank_token() {
+            Ok(Some(tok)) => tok,
+            Ok(None) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "LFS proxy enabled without configured token",
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+        }
+    };
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("building LFS HTTP client: {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    let upstream = match client
+        .post(target_url)
+        .header(header::CONTENT_TYPE, "application/vnd.git-lfs+json")
+        .header(header::ACCEPT, "application/vnd.git-lfs+json")
+        .bearer_auth(upstream_token)
+        .body(body_bytes.to_vec())
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("upstream LFS batch request failed: {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| HeaderValue::from_str(s).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("application/vnd.git-lfs+json"));
+
+    let mut resp_bytes = Vec::new();
+    let mut upstream = upstream;
+    while let Ok(Some(chunk)) = upstream.chunk().await {
+        if resp_bytes.len().saturating_add(chunk.len()) > MAX_LFS_RESPONSE_BYTES {
+            return (
+                StatusCode::BAD_GATEWAY,
+                "upstream LFS batch response exceeded 8 MiB limit",
+            )
+                .into_response();
+        }
+        resp_bytes.extend_from_slice(&chunk);
+    }
+
+    let mut resp = Response::new(Body::from(resp_bytes));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, content_type);
+    resp
 }
 
 fn unauthorized_challenge() -> Response {
