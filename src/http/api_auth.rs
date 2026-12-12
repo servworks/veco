@@ -353,7 +353,7 @@ async fn list_ssh_keys(
             SshKeyKind::Deploy { .. } => None,
         })
         .collect();
-    Ok(Json(Value::Array(items)))
+    Ok(Json(json!({ "ssh_keys": items })))
 }
 
 async fn delete_ssh_key(
@@ -362,7 +362,7 @@ async fn delete_ssh_key(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<StatusCode, ApiError> {
     let ctx = extract_auth_context(&headers, via_unix.0, peer_ip.0, &state)?;
     let is_admin = ctx.principal.is_admin();
     let Principal::User {
@@ -403,13 +403,8 @@ async fn delete_ssh_key(
         return Err(VecoError::Forbidden("cannot delete another user's SSH key".into()).into());
     }
 
-    let removed = state.store.delete_ssh_key(&target.id.to_string())?;
-    Ok(Json(json!({
-        "id": removed.id,
-        "name": removed.title,
-        "fingerprint": removed.fingerprint,
-        "subject": owner,
-    })))
+    let _ = state.store.delete_ssh_key(&target.id.to_string())?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize, Default)]

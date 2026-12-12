@@ -32,6 +32,8 @@ pub struct VecoConfig {
     pub mirror: MirrorConfig,
     /// CI integration settings (cast).
     pub ci: CiConfig,
+    /// Generic Git LFS backend settings (`[lfs]`).
+    pub lfs: LfsConfig,
     /// Webhook delivery and SSRF policy settings.
     pub webhooks: WebhooksConfig,
     /// Backup and optional S3 upload settings.
@@ -339,9 +341,9 @@ pub struct CiConfig {
     #[serde(alias = "cast-token")]
     pub cast_token: Option<String>,
     /// Optional path to a file containing the bearer token sent to `cast` (resolved via `$CREDENTIALS_DIRECTORY`).
-    #[serde(alias = "cast-token-file")]
+    #[serde(alias = "cast-token-file", alias = "token_file", alias = "token-file")]
     pub cast_token_file: Option<PathBuf>,
-    /// Direct CI trigger request format (`"cast_v1"` default, or `"legacy"`).
+    /// Direct CI trigger request format (`"cast_v1"` default, `"gitea_webhook"`, or `"legacy"`).
     #[serde(alias = "trigger-format")]
     pub trigger_format: Option<String>,
     /// Legacy alias for `cast_url` (`muros`).
@@ -440,9 +442,9 @@ impl CiConfig {
         }
         if let Some(ref fmt) = self.trigger_format {
             let norm = fmt.trim().to_ascii_lowercase();
-            if !matches!(norm.as_str(), "cast_v1" | "legacy") {
+            if !matches!(norm.as_str(), "gitea_webhook" | "cast_v1" | "legacy") {
                 return Err(crate::error::VecoError::InvalidInput(format!(
-                    "invalid ci.trigger_format '{fmt}' (expected cast_v1 or legacy)"
+                    "invalid ci.trigger_format '{fmt}' (expected gitea_webhook, cast_v1, or legacy)"
                 )));
             }
         }
@@ -450,6 +452,51 @@ impl CiConfig {
             crate::path::Segment::parse(cache).map_err(|_| {
                 crate::error::VecoError::InvalidInput(format!(
                     "invalid ci.bank_lfs_cache segment: '{cache}'"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Generic Git LFS backend configuration (`[lfs]`), taking precedence over legacy `ci.bank_*` fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LfsConfig {
+    /// Upstream Git LFS server base URL (e.g. `https://lfs.example.com`).
+    pub endpoint: Option<String>,
+    /// Optional cache namespace segment (defaults to `"lfs"`).
+    pub cache: Option<String>,
+    /// Optional path to bearer/subject token file for proxying Git LFS batch requests (resolved via `$CREDENTIALS_DIRECTORY`).
+    #[serde(alias = "token-file")]
+    pub token_file: Option<PathBuf>,
+    /// Optional RFC 8693 token-exchange URL for minting short-lived LFS bearer tokens.
+    #[serde(alias = "token-exchange-url")]
+    pub token_exchange_url: Option<String>,
+    /// Optional target audience requested during Git LFS RFC 8693 token exchange (defaults to `"bank"`).
+    #[serde(alias = "token-audience")]
+    pub token_audience: Option<String>,
+}
+
+impl LfsConfig {
+    /// Validates generic `[lfs]` endpoint, cache segment, and token-exchange URL.
+    pub fn validate(&self) -> Result<()> {
+        for (field, raw_opt) in [
+            ("lfs.endpoint", self.endpoint.as_deref()),
+            ("lfs.token_exchange_url", self.token_exchange_url.as_deref()),
+        ] {
+            if let Some(raw) = raw_opt
+                && !raw.trim().is_empty()
+            {
+                validate_service_base_url(field, raw)?;
+            }
+        }
+        if let Some(ref cache) = self.cache
+            && !cache.is_empty()
+        {
+            crate::path::Segment::parse(cache).map_err(|_| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid lfs.cache segment: '{cache}'"
                 ))
             })?;
         }
@@ -615,6 +662,7 @@ impl Default for VecoConfig {
             radicle: RadicleConfig::default(),
             mirror: MirrorConfig::default(),
             ci: CiConfig::default(),
+            lfs: LfsConfig::default(),
             webhooks: WebhooksConfig::default(),
             backup: BackupConfig::default(),
             maint: MaintConfig::default(),
@@ -730,6 +778,7 @@ impl VecoConfig {
         cfg.apply_env_overrides();
         cfg.auth.validate()?;
         cfg.ci.validate()?;
+        cfg.lfs.validate()?;
         cfg.webhooks.validate()?;
         cfg.backup.validate()?;
         Ok(cfg)
@@ -837,6 +886,80 @@ impl VecoConfig {
     /// Returns the path to `policy.toml` inside `state_dir`.
     pub fn policy_path(&self) -> PathBuf {
         self.state_dir.join("policy.toml")
+    }
+
+    /// Returns the effective Git LFS backend base URL (`lfs.endpoint` preferred, falling back to `ci.bank_url`).
+    pub fn effective_lfs_endpoint(&self) -> Option<&str> {
+        self.lfs
+            .endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.ci.bank_url.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+
+    /// Returns the effective Git LFS cache namespace (`lfs.cache` preferred, falling back to `ci.bank_lfs_cache` or `"lfs"`).
+    pub fn effective_lfs_cache(&self) -> &str {
+        self.lfs
+            .cache
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.ci.bank_lfs_cache.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("lfs")
+    }
+
+    /// Returns the effective Git LFS token file path (`lfs.token_file` preferred, falling back to `ci.bank_token_file`).
+    pub fn effective_lfs_token_file(&self) -> Option<&Path> {
+        self.lfs
+            .token_file
+            .as_deref()
+            .or(self.ci.bank_token_file.as_deref())
+    }
+
+    /// Returns the effective Git LFS RFC 8693 token-exchange URL (`lfs.token_exchange_url` preferred, falling back to `ci.bank_token_exchange_url`).
+    pub fn effective_lfs_token_exchange_url(&self) -> Option<&str> {
+        self.lfs
+            .token_exchange_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.ci
+                    .bank_token_exchange_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+    }
+
+    /// Returns the effective Git LFS token-exchange audience (`lfs.token_audience` preferred, falling back to `ci.bank_token_audience` or `"bank"`).
+    pub fn effective_lfs_token_audience(&self) -> &str {
+        self.lfs
+            .token_audience
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.ci
+                    .bank_token_audience
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("bank")
+    }
+
+    /// Returns whether Git LFS batch requests should be proxied with an upstream bearer token rather than redirected.
+    pub fn lfs_proxy_enabled(&self) -> bool {
+        self.effective_lfs_token_file().is_some()
+            || self.effective_lfs_token_exchange_url().is_some()
+    }
+
+    /// Loads an optional static Git LFS bearer/subject token honoring `$CREDENTIALS_DIRECTORY`.
+    pub fn load_lfs_token(&self) -> Result<Option<String>> {
+        if let Some(path) = self.effective_lfs_token_file() {
+            let secret = oath::config::load_secret_file(path, "lfs.token_file")
+                .map_err(|e| crate::error::VecoError::InvalidInput(e.to_string()))?;
+            return Ok(Some(secret.to_string()));
+        }
+        Ok(None)
     }
 }
 

@@ -105,6 +105,7 @@ impl AppState {
     pub fn try_new(config: VecoConfig, store: StateStore, bus: EventBus) -> Result<Self> {
         config.auth.validate()?;
         config.ci.validate()?;
+        config.lfs.validate()?;
         config.webhooks.validate()?;
         config.backup.validate()?;
         let jwt = JwtEngine::from_config(config.auth.token.as_ref(), &config.state_dir)?;
@@ -117,17 +118,10 @@ impl AppState {
             config.server.rate_limit_rpm,
             config.server.auth_max_failures_per_min,
         );
-        let lfs_exchanger = if let Some(ref exchange_url) = config.ci.bank_token_exchange_url
-            && !exchange_url.trim().is_empty()
-            && let Some(subject_token) = config.ci.load_bank_token()?
+        let lfs_exchanger = if let Some(exchange_url) = config.effective_lfs_token_exchange_url()
+            && let Some(subject_token) = config.load_lfs_token()?
         {
-            let audience = config
-                .ci
-                .bank_token_audience
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("bank");
+            let audience = config.effective_lfs_token_audience();
             let exchanger = oath::client::TokenExchanger::new(
                 exchange_url.trim(),
                 subject_token,
@@ -184,9 +178,11 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status =
             StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let code = self.0.code();
         let body = json!({
-            "error": self.0.to_string(),
-            "code": self.0.code(),
+            "error": code,
+            "message": self.0.to_string(),
+            "code": code,
             "status": status.as_u16(),
         });
         (status, axum::Json(body)).into_response()
@@ -353,9 +349,10 @@ fn authenticate_bearer_or_pat(token: String, state: &AppState) -> Result<AuthCon
     })
 }
 
-/// Builds the complete Axum router combining `/healthz`, `/readyz`, `/metrics`, `/api/v1/auth/*`, `/api/v1/veco/*`, `/api/v1/*`, and Smart HTTP Git fallback.
+/// Builds the complete Axum router combining `/health`, `/healthz`, `/readyz`, `/metrics`, `/api/v1/auth/*`, `/api/v1/veco/*`, `/api/v1/*`, and Smart HTTP Git fallback.
 pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
     let json_api = Router::new()
+        .route("/health", get(healthz_handler))
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
         .route("/metrics", get(metrics::metrics_handler))
@@ -422,7 +419,8 @@ async fn api_timeout_middleware(req: Request<Body>, next: Next) -> Response {
         Err(_) => (
             StatusCode::GATEWAY_TIMEOUT,
             axum::Json(json!({
-                "error": "request timed out",
+                "error": "timeout",
+                "message": "request timed out",
                 "code": "timeout",
                 "status": 504,
             })),
@@ -486,7 +484,8 @@ async fn rate_limit_and_metrics_middleware(
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             axum::Json(json!({
-                "error": "rate limit exceeded",
+                "error": "rate_limited",
+                "message": "rate limit exceeded",
                 "code": "rate_limited",
                 "status": 429,
                 "retry_after_secs": retry_secs,
@@ -508,7 +507,8 @@ async fn rate_limit_and_metrics_middleware(
         return (
             StatusCode::FORBIDDEN,
             axum::Json(json!({
-                "error": "cross-site state-changing request rejected",
+                "error": "forbidden",
+                "message": "cross-site state-changing request rejected",
                 "code": "forbidden",
                 "status": 403,
             })),

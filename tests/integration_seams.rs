@@ -776,3 +776,419 @@ async fn generic_s3_sigv4_backup_upload() {
 
     s3_srv.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multipart_release_asset_upload_download_and_percent2f_nested_repo() {
+    let tmp = tempdir().unwrap();
+    let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    fs::create_dir_all(&cfg.repos_dir).unwrap();
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store
+        .create_user(
+            "alice",
+            Some("Alice"),
+            Some("alice@example.com"),
+            true,
+            false,
+        )
+        .unwrap();
+    let auth = AuthService::new(store.clone());
+    let (tok, _) = auth
+        .create_token("alice", "rel", vec![TokenScope::Admin], None)
+        .unwrap();
+
+    let state = AppState::try_new(cfg.clone(), store.clone(), EventBus::default()).unwrap();
+    let rp = RepoPath::parse("alice/team/app").unwrap();
+    state
+        .repos
+        .create_repo(&rp, Some(false), Some("nested"), None)
+        .unwrap();
+
+    let bare = rp.bare_disk_path(&cfg.repos_dir);
+    let author = CommitAuthor {
+        name: "alice".into(),
+        email: "alice@example.com".into(),
+    };
+    let c1 = write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "main".into(),
+            file_path: "README.md".into(),
+            content: b"# nested\n".to_vec(),
+            message: "init".into(),
+            author,
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let srv = tokio::spawn(serve_tcp(state, listener));
+
+    let http = reqwest::Client::new();
+
+    // Create release via URL-encoded `%2F` nested repo path.
+    let rel_resp = http
+        .post(format!("{base_url}/api/v1/repos/alice%2Fteam/app/releases"))
+        .bearer_auth(&tok)
+        .json(&json!({
+            "tag_name": "v1.0.0",
+            "target_commitish": c1.commit_oid,
+            "name": "v1.0.0",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rel_resp.status().as_u16(), 201);
+    let rel_json: Value = rel_resp.json().await.unwrap();
+    let rel_id = rel_json["id"].as_u64().unwrap();
+
+    // Upload binary release asset via multipart/form-data.
+    let payload_bytes = b"binary-tarball-payload-0123456789".to_vec();
+    let boundary = "veco-test-boundary-999";
+    let mut mp = Vec::new();
+    mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    mp.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"attachment\"; filename=\"app-v1.tar.gz\"\r\n",
+    );
+    mp.extend_from_slice(b"Content-Type: application/gzip\r\n\r\n");
+    mp.extend_from_slice(&payload_bytes);
+    mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let up_resp = http
+        .post(format!(
+            "{base_url}/api/v1/repos/alice%2Fteam/app/releases/{rel_id}/assets?name=app-v1.tar.gz"
+        ))
+        .bearer_auth(&tok)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(mp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status().as_u16(), 201);
+    let up_json: Value = up_resp.json().await.unwrap();
+    assert_eq!(up_json["name"], "app-v1.tar.gz");
+    assert_eq!(up_json["size"].as_u64(), Some(payload_bytes.len() as u64));
+    let expected_sha = up_json["sha256"].as_str().unwrap().to_string();
+    assert_eq!(expected_sha.len(), 64);
+
+    // Verify file persisted under <state_dir>/release_assets/<repo>/<tag>/<name>.
+    let stored_path = cfg
+        .state_dir
+        .join("release_assets/alice/team/app/v1.0.0/app-v1.tar.gz");
+    assert_eq!(fs::read(&stored_path).unwrap(), payload_bytes);
+
+    // Download asset back via GET /api/v1/repos/.../releases/{id}/assets/{name}.
+    let dl_resp = http
+        .get(format!(
+            "{base_url}/api/v1/repos/alice%2Fteam/app/releases/{rel_id}/assets/app-v1.tar.gz"
+        ))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status().as_u16(), 200);
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("x-checksum-sha256")
+            .and_then(|v| v.to_str().ok()),
+        Some(expected_sha.as_str())
+    );
+    assert_eq!(
+        dl_resp.bytes().await.unwrap().as_ref(),
+        payload_bytes.as_slice()
+    );
+
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci_patch_change_trigger_and_gitea_webhook_format() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    fs::create_dir_all(&cfg.repos_dir).unwrap();
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store
+        .create_user("alice", None, Some("alice@example.com"), true, false)
+        .unwrap();
+    let bus = EventBus::default();
+    let mgr = veco::git::RepoManager::new(cfg.clone(), store.clone(), bus.clone());
+    let rp = RepoPath::parse("alice/app").unwrap();
+    mgr.create_repo(&rp, Some(false), None, None).unwrap();
+
+    let bare = rp.bare_disk_path(&cfg.repos_dir);
+    let author = CommitAuthor {
+        name: "alice".into(),
+        email: "alice@example.com".into(),
+    };
+    let c1 = write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "main".into(),
+            file_path: "a.txt".into(),
+            content: b"1\n".to_vec(),
+            message: "base".into(),
+            author: author.clone(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    create_branch(&bare, "feat/ci", &c1.commit_oid).unwrap();
+    let c2 = write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "feat/ci".into(),
+            file_path: "b.txt".into(),
+            content: b"2\n".to_vec(),
+            message: "head".into(),
+            author: author.clone(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    let patch = CobStore::create_patch(
+        &bare,
+        &NewPatchRequest {
+            title: "CI patch".into(),
+            description: "desc".into(),
+            base_branch: "main".into(),
+            head_branch: "feat/ci".into(),
+            labels: vec![],
+            draft: false,
+            author,
+        },
+    )
+    .unwrap();
+
+    // 1. cast_v1 patch trigger sends kind="change" with change.{id,base_ref,head_ref}.
+    let seen_change: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let seen_ch_clone = Arc::clone(&seen_change);
+    let seen_hook: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_hk_clone = Arc::clone(&seen_hook);
+    let hook_secret = "ci-hook-secret".to_string();
+    let hs_clone = hook_secret.clone();
+
+    let ci_app = Router::new()
+        .route(
+            "/api/v1/repos/alice/app/triggers",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let s = Arc::clone(&seen_ch_clone);
+                async move {
+                    *s.lock().await = Some(body);
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(json!({ "run_id": "r-change-1" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/gitea-hook",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let s = Arc::clone(&seen_hk_clone);
+                let sec = hs_clone.clone();
+                async move {
+                    let ev = headers
+                        .get("x-gitea-event")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let sig = headers
+                        .get("x-gitea-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert_eq!(sig, sign_hmac_sha256(&sec, &body));
+                    let val: Value = serde_json::from_slice(&body).unwrap();
+                    s.lock().await.push((ev, val));
+                    StatusCode::ACCEPTED
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, ci_app).await.unwrap() });
+
+    cfg.ci.cast_url = Some(format!("http://{addr}"));
+    let ci = veco::ci::CiEngine::new(cfg.clone(), store.clone(), bus.clone());
+    let pull_ref = format!("refs/pull/{}/head", patch.number);
+    let rep = ci
+        .trigger(&rp, &c2.commit_oid, &pull_ref, "alice")
+        .await
+        .unwrap();
+    assert!(rep.triggered);
+    let ch_body = seen_change
+        .lock()
+        .await
+        .clone()
+        .expect("change trigger body");
+    assert_eq!(ch_body["kind"], "change");
+    assert_eq!(ch_body["ref"], pull_ref);
+    assert_eq!(ch_body["commit"], c2.commit_oid);
+    assert_eq!(ch_body["change"]["id"], patch.number.to_string());
+    assert_eq!(ch_body["change"]["base_ref"], "refs/heads/main");
+    assert_eq!(ch_body["change"]["head_ref"], "refs/heads/feat/ci");
+
+    // 2. gitea_webhook trigger format delivers signed Gitea push + pull_request webhooks.
+    let tok_path = tmp.path().join("ci.secret");
+    fs::write(&tok_path, format!("{hook_secret}\n")).unwrap();
+    let mut wh_cfg = cfg;
+    wh_cfg.ci.cast_url = Some(format!("http://{addr}/gitea-hook"));
+    wh_cfg.ci.cast_token_file = Some(tok_path);
+    wh_cfg.ci.trigger_format = Some("gitea_webhook".into());
+    let wh_ci = veco::ci::CiEngine::new(wh_cfg, store, bus);
+    assert!(
+        wh_ci
+            .trigger(&rp, &c1.commit_oid, "refs/heads/main", "alice")
+            .await
+            .unwrap()
+            .triggered
+    );
+    assert!(
+        wh_ci
+            .trigger(&rp, &c2.commit_oid, &pull_ref, "alice")
+            .await
+            .unwrap()
+            .triggered
+    );
+    let hooks = seen_hook.lock().await;
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0].0, "push");
+    assert_eq!(hooks[0].1["after"], c1.commit_oid);
+    assert_eq!(hooks[1].0, "pull_request");
+    assert_eq!(hooks[1].1["number"], patch.number);
+    assert_eq!(hooks[1].1["pull_request"]["head"]["sha"], c2.commit_oid);
+
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generic_lfs_config_section_and_ssh_keys_health_error_envelope() {
+    let tmp = tempdir().unwrap();
+    let lfs_tok_path = tmp.path().join("lfs.token");
+    fs::write(&lfs_tok_path, "generic-lfs-token\n").unwrap();
+
+    let mock_lfs = Router::new().route(
+        "/blobs/lfs/alice/app/objects/batch",
+        post(|headers: HeaderMap| async move {
+            assert_eq!(
+                headers.get("authorization").and_then(|v| v.to_str().ok()),
+                Some("Bearer generic-lfs-token")
+            );
+            (
+                StatusCode::OK,
+                [("content-type", "application/vnd.git-lfs+json")],
+                r#"{"transfer":"basic","objects":[]}"#,
+            )
+        }),
+    );
+    let lfs_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lfs_addr = lfs_listener.local_addr().unwrap();
+    let lfs_srv = tokio::spawn(async move { axum::serve(lfs_listener, mock_lfs).await.unwrap() });
+
+    // Configure ONLY generic [lfs] (no ci.bank_* fields).
+    let mut cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    fs::create_dir_all(&cfg.repos_dir).unwrap();
+    cfg.lfs.endpoint = Some(format!("http://{lfs_addr}"));
+    cfg.lfs.cache = Some("blobs".into());
+    cfg.lfs.token_file = Some(lfs_tok_path);
+
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store.create_user("alice", None, None, true, false).unwrap();
+    let auth = AuthService::new(store.clone());
+    let (admin_pat, _) = auth
+        .create_token("alice", "admin", vec![TokenScope::Admin], None)
+        .unwrap();
+    let state = AppState::try_new(cfg, store, EventBus::default()).unwrap();
+    state
+        .repos
+        .create_repo(
+            &RepoPath::parse("alice/app").unwrap(),
+            Some(true),
+            None,
+            None,
+        )
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let srv = tokio::spawn(serve_tcp(state, listener));
+
+    let http = reqwest::Client::new();
+
+    // 1. Generic [lfs] endpoint proxies LFS batch cleanly.
+    let lfs_resp = http
+        .post(format!("{base_url}/alice/app.git/info/lfs/objects/batch"))
+        .basic_auth("alice", Some(&admin_pat))
+        .json(&json!({ "operation": "download", "objects": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lfs_resp.status().as_u16(), 200);
+
+    // 2. /health alias matches /healthz.
+    let health = http.get(format!("{base_url}/health")).send().await.unwrap();
+    assert_eq!(health.status().as_u16(), 200);
+    let h_json: Value = health.json().await.unwrap();
+    assert_eq!(h_json["status"], "ok");
+    assert_eq!(h_json["service"], "veco");
+
+    // 3. Normalized /api/v1/auth/ssh-keys: GET returns {"ssh_keys":[...]} and DELETE returns 204.
+    let kp = ssh_key::private::Ed25519Keypair::from_seed(&[77u8; 32]);
+    let pub_line = ssh_key::PublicKey::from(kp.public).to_openssh().unwrap();
+    let add_resp = http
+        .post(format!("{base_url}/api/v1/auth/ssh-keys"))
+        .bearer_auth(&admin_pat)
+        .json(&json!({ "name": "laptop", "public_key": pub_line }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status().as_u16(), 201);
+    let key_id = add_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let list_json: Value = http
+        .get(format!("{base_url}/api/v1/auth/ssh-keys"))
+        .bearer_auth(&admin_pat)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_json["ssh_keys"].as_array().unwrap().len(), 1);
+
+    let del_resp = http
+        .delete(format!("{base_url}/api/v1/auth/ssh-keys/{key_id}"))
+        .bearer_auth(&admin_pat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status().as_u16(), 204);
+    assert!(del_resp.bytes().await.unwrap().is_empty());
+
+    // 4. Uniform JSON error envelope includes {"error":"<code>","message":"<detail>"}.
+    let err_resp = http
+        .get(format!("{base_url}/api/v1/auth/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_resp.status().as_u16(), 401);
+    let err_json: Value = err_resp.json().await.unwrap();
+    assert_eq!(err_json["error"], "unauthorized");
+    assert!(err_json["message"].as_str().is_some_and(|s| !s.is_empty()));
+
+    srv.abort();
+    lfs_srv.abort();
+}

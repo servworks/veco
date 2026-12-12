@@ -320,7 +320,7 @@ effect = "allow"
             .await
             .unwrap()
             .status(),
-        200
+        204
     );
 
     srv.abort();

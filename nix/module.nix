@@ -133,6 +133,23 @@ let
           bank_token_audience = cfg.ci.bankTokenAudience;
         };
 
+      lfs =
+        lib.optionalAttrs (cfg.lfs.endpoint != null) {
+          endpoint = cfg.lfs.endpoint;
+        }
+        // lib.optionalAttrs (cfg.lfs.cache != null) {
+          cache = cfg.lfs.cache;
+        }
+        // lib.optionalAttrs (cfg.lfs.tokenFile != null) {
+          token_file = toString cfg.lfs.tokenFile;
+        }
+        // lib.optionalAttrs (cfg.lfs.tokenExchangeUrl != null) {
+          token_exchange_url = cfg.lfs.tokenExchangeUrl;
+        }
+        // lib.optionalAttrs (cfg.lfs.tokenAudience != null) {
+          token_audience = cfg.lfs.tokenAudience;
+        };
+
       webhooks = {
         allowed_cidrs = cfg.webhooks.allowedCidrs;
       };
@@ -500,9 +517,9 @@ in
       };
 
       triggerFormat = lib.mkOption {
-        type = lib.types.nullOr (lib.types.enum [ "cast_v1" "legacy" ]);
+        type = lib.types.nullOr (lib.types.enum [ "gitea_webhook" "cast_v1" "legacy" ]);
         default = null;
-        description = "Direct CI trigger payload format (cast_v1 default, or legacy).";
+        description = "Direct CI trigger payload format (cast_v1 default, gitea_webhook, or legacy).";
       };
 
       murosUrl = lib.mkOption {
@@ -536,6 +553,34 @@ in
       };
 
       bankTokenAudience = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional audience requested during Git LFS RFC 8693 token exchange (defaults to \"bank\").";
+      };
+    };
+
+    lfs = {
+      endpoint = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional generic Git LFS backend base URL (preferred over ci.bankUrl).";
+      };
+      cache = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Git LFS cache namespace segment (defaults to \"lfs\").";
+      };
+      tokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime path outside /nix/store to bearer/subject token file for Git LFS proxying.";
+      };
+      tokenExchangeUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional RFC 8693 token-exchange URL for short-lived Git LFS bearer tokens.";
+      };
+      tokenAudience = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = "Optional audience requested during Git LFS RFC 8693 token exchange (defaults to \"bank\").";
@@ -667,6 +712,7 @@ in
           cfg.mirror.sshKeyFile
           cfg.ci.castTokenFile
           cfg.ci.bankTokenFile
+          cfg.lfs.tokenFile
           cfg.backup.s3.accessKeyFile
           cfg.backup.s3.secretKeyFile
           cfg.backup.s3.tokenFile

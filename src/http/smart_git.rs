@@ -498,8 +498,8 @@ async fn handle_lfs_batch_redirect(
     peer_ip: Option<IpAddr>,
     body: Body,
 ) -> Response {
-    let Some(bank_url) = state.config.ci.bank_url.as_deref() else {
-        return (StatusCode::NOT_FOUND, "Git LFS bank backend not configured").into_response();
+    let Some(lfs_endpoint) = state.config.effective_lfs_endpoint() else {
+        return (StatusCode::NOT_FOUND, "Git LFS backend not configured").into_response();
     };
     let rp = match RepoPath::parse_transport(repo_part) {
         Ok(p) => p,
@@ -583,27 +583,21 @@ async fn handle_lfs_batch_redirect(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
 
-    let lfs_cache = state
-        .config
-        .ci
-        .bank_lfs_cache
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("lfs");
+    let lfs_cache = state.config.effective_lfs_cache();
     if Segment::parse(lfs_cache).is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "invalid bank_lfs_cache").into_response();
+        return (StatusCode::INTERNAL_SERVER_ERROR, "invalid lfs cache").into_response();
     }
     let slug = &rec.path;
     let target = format!(
         "{}/{lfs_cache}/lfs/{slug}/objects/batch",
-        bank_url.trim_end_matches('/')
+        lfs_endpoint.trim_end_matches('/')
     );
-    if state.config.ci.lfs_proxy_enabled() {
+    if state.config.lfs_proxy_enabled() {
         return proxy_lfs_batch_request(&state, &target, &headers, bytes).await;
     }
     match HeaderValue::from_str(&target) {
         Ok(loc) => (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, loc)]).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "invalid bank_url").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "invalid lfs endpoint").into_response(),
     }
 }
 
@@ -626,9 +620,7 @@ async fn proxy_lfs_batch_request(
                     .into_response();
             }
         }
-    } else if let Some(ref exchange_url) = state.config.ci.bank_token_exchange_url
-        && !exchange_url.trim().is_empty()
-    {
+    } else if let Some(exchange_url) = state.config.effective_lfs_token_exchange_url() {
         let subject_token = match oath::proxy::parse_authorization_header(client_headers) {
             Some(Ok(
                 oath::proxy::AuthScheme::Bearer(tok) | oath::proxy::AuthScheme::Token(tok),
@@ -636,19 +628,12 @@ async fn proxy_lfs_batch_request(
             _ => {
                 return (
                     StatusCode::BAD_GATEWAY,
-                    "LFS token exchange requires ci.bank_token_file or caller Bearer token",
+                    "LFS token exchange requires lfs.token_file or caller Bearer token",
                 )
                     .into_response();
             }
         };
-        let audience = state
-            .config
-            .ci
-            .bank_token_audience
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("bank");
+        let audience = state.config.effective_lfs_token_audience();
         let exchanger = match oath::client::TokenExchanger::new(
             exchange_url.trim(),
             subject_token,
@@ -675,7 +660,7 @@ async fn proxy_lfs_batch_request(
             }
         }
     } else {
-        match state.config.ci.load_bank_token() {
+        match state.config.load_lfs_token() {
             Ok(Some(tok)) => tok,
             Ok(None) => {
                 return (

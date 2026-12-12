@@ -435,7 +435,7 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
         .unwrap();
     assert!(list_keys.status.success());
     let listed: Value = serde_json::from_slice(&list_keys.stdout).unwrap();
-    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed["ssh_keys"].as_array().unwrap().len(), 1);
 
     let revoke_key = Command::new(veco_bin)
         .args([

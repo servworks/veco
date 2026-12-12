@@ -153,6 +153,11 @@ impl JwtTokenLedger {
         lock_file(&self.state_dir, "jwt_tokens")
     }
 
+    /// Returns the path where the background revocation poller persists its cursor (`<state_dir>/revocation.cursor`).
+    pub fn revocation_cursor_path(&self) -> PathBuf {
+        self.state_dir.join("revocation.cursor")
+    }
+
     /// Records a newly minted token in the ledger and prunes expired non-tombstone entries.
     pub fn record(&self, entry: JwtTokenEntry) -> Result<JwtTokenEntry> {
         let _lock = FileLock::exclusive(&self.lock_path())?;
@@ -394,13 +399,15 @@ impl JwtEngine {
         }
         if let Some(ref revocations_url) = self.revocations_url {
             let ledger = self.ledger.clone();
+            let cursor_path = self.ledger.revocation_cursor_path();
             let cfg = oath::revocation::RevocationPollerConfig {
                 url: revocations_url.clone(),
                 bearer_token: None,
                 interval: std::time::Duration::from_secs(60),
             };
-            handles.push(oath::revocation::spawn_revocation_poller(
+            handles.push(oath::revocation::spawn_revocation_poller_with_cursor(
                 cfg,
+                Some(cursor_path),
                 move |entries| {
                     let ledger = ledger.clone();
                     async move {

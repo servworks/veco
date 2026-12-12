@@ -989,8 +989,9 @@ async fn h3_h4_h5_h9_m1_m2_m3_http_hardening_and_limits() {
         .unwrap();
     assert_eq!(list_auth_err.status(), 403);
     let list_auth_body: Value = list_auth_err.json().await.unwrap();
+    assert_eq!(list_auth_body["error"], "forbidden");
     assert!(
-        list_auth_body["error"].as_str().unwrap().contains("list"),
+        list_auth_body["message"].as_str().unwrap().contains("list"),
         "expected 'list' error message, got: {list_auth_body}"
     );
     assert_eq!(
