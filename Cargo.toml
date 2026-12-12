@@ -1,6 +1,6 @@
 [package]
 name = "veco"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Unified Git, Radicle & Forge Engine"
 license = "MIT"
@@ -34,7 +34,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 ipnet = "2"
 libloading = "0.8"
 memchr = "2"
-oath = { path = "../gate/oath", features = ["full"] }
+oath = { git = "https://github.com/servworks/gate.git", tag = "v0.3.0", features = ["full"] }
 radicle = "0.25.1"
 radicle-node = "0.21.1"
 rand = "0.9"

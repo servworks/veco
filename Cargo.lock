@@ -4020,6 +4020,7 @@ dependencies = [
 [[package]]
 name = "oath"
 version = "0.3.0"
+source = "git+https://github.com/servworks/gate.git?tag=v0.3.0#fa43ad389b2e5b1fcc036eef173cf788e4887a20"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6674,7 +6675,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "veco"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-compression",
  "axum",
