@@ -218,6 +218,9 @@ pub struct LoginArgs {
     /// Path to SSH private key identity for `--ssh` login.
     #[arg(long)]
     pub identity: Option<PathBuf>,
+    /// Optional identity issuer URL for shared `oath` CLI session caching (`$XDG_CONFIG_HOME/oath/sessions.toml`).
+    #[arg(long)]
+    pub issuer: Option<String>,
     /// Allow plain `http://` for non-loopback hosts.
     #[arg(long)]
     pub insecure_http: bool,
@@ -1006,7 +1009,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Webhook(cmd) => ops::handle_webhook(cmd, &cfg, &store, cli.json).await,
         Command::Ci(cmd) => ops::handle_ci(cmd, &cfg, &store, &bus, &actor, cli.json).await,
         Command::Doctor => ops::handle_doctor(&cfg, &store, cli.json),
-        Command::Maint(cmd) => ops::handle_maint(cmd, &cfg, &store, cli.json),
+        Command::Maint(cmd) => ops::handle_maint(cmd, &cfg, &store, cli.json).await,
         Command::Events(cmd) => ops::handle_events_local(&cmd, &cfg, cli.json),
         Command::Completions { shell } => {
             let mut cmd = Cli::command();
@@ -1062,6 +1065,7 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     };
 
     let state = crate::http::AppState::try_new(cfg.clone(), store.clone(), bus.clone())?;
+    let auth_bg_tasks = state.jwt.spawn_background_tasks();
 
     let rad_task = state.radicle.clone().spawn_event_listener(bus.clone());
     let mirror_task =
@@ -1135,6 +1139,9 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     webhook_task.abort();
     ci_task.abort();
     maint_task.abort();
+    for handle in auth_bg_tasks {
+        handle.abort();
+    }
     if let Some(node) = embedded_radicle {
         let _ = tokio::task::spawn_blocking(move || node.shutdown()).await;
     }
@@ -2002,38 +2009,41 @@ async fn handle_login(
     }
     let normalized_url = config::validate_server_url(&args.url, args.insecure_http)?;
 
-    let (token, auth_detail) = if args.web {
-        let resp = config::run_web_login(&normalized_url, args.insecure_http).await?;
-        let tok = resp
-            .get("token")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| VecoError::Internal("server response missing token".into()))?
-            .to_string();
-        (Some(tok), Some(resp))
+    let token = if args.web {
+        Some(config::run_web_login(&normalized_url, args.insecure_http).await?)
     } else if args.ssh {
-        let resp = config::run_ssh_login(
-            &normalized_url,
-            args.identity.as_deref(),
-            args.insecure_http,
+        Some(
+            config::run_ssh_login(
+                &normalized_url,
+                args.identity.as_deref(),
+                args.insecure_http,
+            )
+            .await?,
         )
-        .await?;
-        let tok = resp
-            .get("token")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| VecoError::Internal("server response missing token".into()))?
-            .to_string();
-        (Some(tok), Some(resp))
     } else {
-        let tok = config::resolve_direct_login_token(args.token.as_deref(), env_token)?;
-        (tok, None)
+        config::resolve_direct_login_token(args.token.as_deref(), env_token)?
     };
 
     let cfg_path = config::resolve_config_path(config_override)?;
     let mut client_cfg = config::load_client_config(&cfg_path)?;
     let parsed_url = url::Url::parse(&normalized_url)
         .map_err(|e| VecoError::InvalidInput(format!("invalid server URL: {e}")))?;
-    let profile = config::ServerProfile::new(parsed_url, token.clone(), args.insecure_http)
+    let mut profile = config::ServerProfile::new(parsed_url, token.clone(), args.insecure_http)
         .map_err(|e| VecoError::InvalidInput(e.to_string()))?;
+    let issuer = args
+        .issuer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref iss) = issuer {
+        profile.issuer = Some(iss.clone());
+        if let Some(ref tok) = token
+            && tok.split('.').count() == 3
+        {
+            let _ = config::OathSessionStore::save_default_jwt(iss, tok);
+        }
+    }
     client_cfg.servers.insert(name.to_string(), profile);
     if args.set_default || client_cfg.default_server.is_none() {
         client_cfg
@@ -2047,9 +2057,9 @@ async fn handle_login(
             "server": name,
             "url": normalized_url,
             "default_server": client_cfg.default_server,
+            "issuer": issuer,
             "authenticated": token.is_some(),
             "config_path": cfg_path,
-            "exchange": auth_detail,
         }));
     }
     println!(
@@ -2146,7 +2156,11 @@ async fn handle_remote_ssh_key(
             if json {
                 return emit_json(&resp);
             }
-            if let Some(arr) = resp.as_array() {
+            if let Some(arr) = resp
+                .get("ssh_keys")
+                .and_then(serde_json::Value::as_array)
+                .or_else(|| resp.as_array())
+            {
                 for k in arr {
                     println!(
                         "{}  {:<16}  {:<16}  {}",
@@ -2160,20 +2174,16 @@ async fn handle_remote_ssh_key(
             Ok(())
         }
         SshKeyAction::Revoke { id } => {
-            let resp = rc
+            let _ = rc
                 .delete_json(&format!(
                     "/api/v1/auth/ssh-keys/{}",
                     client::url_encode(&id)
                 ))
                 .await?;
             if json {
-                return emit_json(&resp);
+                return emit_json(&serde_json::json!({ "revoked": id }));
             }
-            println!(
-                "revoked ssh key {} ({})",
-                resp["id"].as_str().unwrap_or(&id),
-                resp["fingerprint"].as_str().unwrap_or("-"),
-            );
+            println!("revoked ssh key {id}");
             Ok(())
         }
     }

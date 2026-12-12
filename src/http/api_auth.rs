@@ -2,11 +2,15 @@
 
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use oath::token::{TokenExchangeResponse, WhoamiResponse};
+use oath::token::{
+    REVOCATION_SIGNATURE_HEADER, RevocationWebhookPayload, TokenExchangeResponse, WhoamiResponse,
+    verify_revocation_webhook,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -34,6 +38,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/auth/ssh-keys/{id}", delete(delete_ssh_key))
         .route("/api/v1/auth/ssh/challenge", post(ssh_challenge))
         .route("/api/v1/auth/ssh/verify", post(ssh_verify))
+        .route("/api/v1/internal/revocations", post(internal_revocation))
 }
 
 async fn auth_whoami(
@@ -348,7 +353,7 @@ async fn list_ssh_keys(
             SshKeyKind::Deploy { .. } => None,
         })
         .collect();
-    Ok(Json(Value::Array(items)))
+    Ok(Json(json!({ "ssh_keys": items })))
 }
 
 async fn delete_ssh_key(
@@ -357,7 +362,7 @@ async fn delete_ssh_key(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<StatusCode, ApiError> {
     let ctx = extract_auth_context(&headers, via_unix.0, peer_ip.0, &state)?;
     let is_admin = ctx.principal.is_admin();
     let Principal::User {
@@ -398,13 +403,8 @@ async fn delete_ssh_key(
         return Err(VecoError::Forbidden("cannot delete another user's SSH key".into()).into());
     }
 
-    let removed = state.store.delete_ssh_key(&target.id.to_string())?;
-    Ok(Json(json!({
-        "id": removed.id,
-        "name": removed.title,
-        "fingerprint": removed.fingerprint,
-        "subject": owner,
-    })))
+    let _ = state.store.delete_ssh_key(&target.id.to_string())?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize, Default)]
@@ -479,4 +479,53 @@ async fn ssh_verify(
         alg: entry.alg,
         expires_at: u64::try_from(entry.expires_at).unwrap_or(0),
     }))
+}
+
+async fn internal_revocation(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> std::result::Result<Json<Value>, ApiError> {
+    if let Some(sig_hdr) = headers
+        .get(REVOCATION_SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        let Some(secret) = state.jwt.revocation_webhook_secret()? else {
+            return Err(VecoError::Unauthorized(
+                "revocation webhook secret is not configured".into(),
+            )
+            .into());
+        };
+        if !verify_revocation_webhook(secret.as_bytes(), &body, sig_hdr) {
+            return Err(
+                VecoError::Unauthorized("invalid revocation webhook signature".into()).into(),
+            );
+        }
+    } else {
+        let ctx = extract_auth_context(&headers, via_unix.0, peer_ip.0, &state)?;
+        if matches!(ctx.principal, Principal::Anonymous) {
+            return Err(VecoError::Unauthorized("authentication required".into()).into());
+        }
+        if !ctx.principal.is_admin() {
+            return Err(VecoError::Forbidden(
+                "administrator privileges required for /api/v1/internal/revocations".into(),
+            )
+            .into());
+        }
+    }
+
+    let payload: RevocationWebhookPayload = serde_json::from_slice(&body)
+        .map_err(|e| VecoError::InvalidInput(format!("invalid revocation payload: {e}")))?;
+    let entry = state.jwt.ledger().revoke_tombstone(
+        &payload.jti,
+        payload.subject.as_deref(),
+        payload.expires_at,
+    )?;
+    Ok(Json(json!({
+        "status": "revoked",
+        "jti": entry.jti,
+        "revoked": entry.revoked,
+    })))
 }

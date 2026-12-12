@@ -42,9 +42,13 @@ let
         || cfg.auth.token.mldsa65SecretFile != null
         || cfg.auth.token.mldsa65PubkeyFile != null
         || cfg.auth.token.hs256SecretFile != null
+        || cfg.auth.token.jwksUrl != null
+        || cfg.auth.token.revocationsUrl != null
+        || cfg.auth.token.revocationWebhookSecretFile != null
       ) {
         token = {
           require_registered_jti = cfg.auth.token.requireRegisteredJti;
+          jwks_refresh_secs = cfg.auth.token.jwksRefreshSecs;
         } // lib.optionalAttrs (cfg.auth.token.hs512SecretFile != null) {
           hs512_secret_file = toString cfg.auth.token.hs512SecretFile;
         } // lib.optionalAttrs (cfg.auth.token.mldsa65SecretFile != null) {
@@ -53,6 +57,12 @@ let
           mldsa65_pubkey_file = toString cfg.auth.token.mldsa65PubkeyFile;
         } // lib.optionalAttrs (cfg.auth.token.hs256SecretFile != null) {
           hs256_secret_file = toString cfg.auth.token.hs256SecretFile;
+        } // lib.optionalAttrs (cfg.auth.token.jwksUrl != null) {
+          jwks_url = cfg.auth.token.jwksUrl;
+        } // lib.optionalAttrs (cfg.auth.token.revocationsUrl != null) {
+          revocations_url = cfg.auth.token.revocationsUrl;
+        } // lib.optionalAttrs (cfg.auth.token.revocationWebhookSecretFile != null) {
+          revocation_webhook_secret_file = toString cfg.auth.token.revocationWebhookSecretFile;
         } // lib.optionalAttrs (cfg.auth.token.issuer != null) {
           issuer = cfg.auth.token.issuer;
         } // lib.optionalAttrs (cfg.auth.token.audience != null) {
@@ -98,6 +108,12 @@ let
         lib.optionalAttrs (cfg.ci.castUrl != null) {
           cast_url = cfg.ci.castUrl;
         }
+        // lib.optionalAttrs (cfg.ci.castTokenFile != null) {
+          cast_token_file = toString cfg.ci.castTokenFile;
+        }
+        // lib.optionalAttrs (cfg.ci.triggerFormat != null) {
+          trigger_format = cfg.ci.triggerFormat;
+        }
         // lib.optionalAttrs (cfg.ci.murosUrl != null) {
           muros_url = cfg.ci.murosUrl;
         }
@@ -106,7 +122,55 @@ let
         }
         // lib.optionalAttrs (cfg.ci.bankLfsCache != null) {
           bank_lfs_cache = cfg.ci.bankLfsCache;
+        }
+        // lib.optionalAttrs (cfg.ci.bankTokenFile != null) {
+          bank_token_file = toString cfg.ci.bankTokenFile;
+        }
+        // lib.optionalAttrs (cfg.ci.bankTokenExchangeUrl != null) {
+          bank_token_exchange_url = cfg.ci.bankTokenExchangeUrl;
+        }
+        // lib.optionalAttrs (cfg.ci.bankTokenAudience != null) {
+          bank_token_audience = cfg.ci.bankTokenAudience;
         };
+
+      lfs =
+        lib.optionalAttrs (cfg.lfs.endpoint != null) {
+          endpoint = cfg.lfs.endpoint;
+        }
+        // lib.optionalAttrs (cfg.lfs.cache != null) {
+          cache = cfg.lfs.cache;
+        }
+        // lib.optionalAttrs (cfg.lfs.tokenFile != null) {
+          token_file = toString cfg.lfs.tokenFile;
+        }
+        // lib.optionalAttrs (cfg.lfs.tokenExchangeUrl != null) {
+          token_exchange_url = cfg.lfs.tokenExchangeUrl;
+        }
+        // lib.optionalAttrs (cfg.lfs.tokenAudience != null) {
+          token_audience = cfg.lfs.tokenAudience;
+        };
+
+      webhooks = {
+        allowed_cidrs = cfg.webhooks.allowedCidrs;
+      };
+
+      backup = lib.optionalAttrs (cfg.backup.s3.endpoint != null && cfg.backup.s3.bucket != null) {
+        s3 = {
+          endpoint = cfg.backup.s3.endpoint;
+          bucket = cfg.backup.s3.bucket;
+          prefix = cfg.backup.s3.prefix;
+          region = cfg.backup.s3.region;
+          force_path_style = cfg.backup.s3.forcePathStyle;
+        } // lib.optionalAttrs (cfg.backup.s3.accessKeyFile != null) {
+          access_key_file = toString cfg.backup.s3.accessKeyFile;
+        } // lib.optionalAttrs (cfg.backup.s3.secretKeyFile != null) {
+          secret_key_file = toString cfg.backup.s3.secretKeyFile;
+        } // lib.optionalAttrs (cfg.backup.s3.credentialsUrl != null) {
+          credentials_url = cfg.backup.s3.credentialsUrl;
+        } // lib.optionalAttrs (cfg.backup.s3.tokenFile != null) {
+          token_file = toString cfg.backup.s3.tokenFile;
+        };
+      };
 
       maint = {
         gc_interval_hours = cfg.maint.gcIntervalHours;
@@ -279,6 +343,26 @@ in
           default = null;
           description = "Optional runtime path outside /nix/store to legacy HS256 verify-only secret file.";
         };
+        jwksUrl = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional dynamic PQ JWKS discovery URL (/.well-known/servworks-pq-jwks.json).";
+        };
+        jwksRefreshSecs = lib.mkOption {
+          type = lib.types.ints.unsigned;
+          default = 300;
+          description = "Refresh interval in seconds for dynamic PQ JWKS polling.";
+        };
+        revocationsUrl = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional upstream revocation feed URL polled periodically.";
+        };
+        revocationWebhookSecretFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional runtime path outside /nix/store to HMAC-SHA256 secret file verifying POST /api/v1/internal/revocations.";
+        };
         issuer = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
           default = null;
@@ -426,6 +510,18 @@ in
         description = "Optional cast (Nix + non-Nix) build server base URL.";
       };
 
+      castTokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime path outside /nix/store to bearer token file for CI triggers.";
+      };
+
+      triggerFormat = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum [ "gitea_webhook" "cast_v1" "legacy" ]);
+        default = null;
+        description = "Direct CI trigger payload format (cast_v1 default, gitea_webhook, or legacy).";
+      };
+
       murosUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -442,6 +538,110 @@ in
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = "Optional bank cache namespace used for Git LFS batch redirects (defaults to \"lfs\").";
+      };
+
+      bankTokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime path outside /nix/store to bearer/subject token file for Git LFS batch proxying.";
+      };
+
+      bankTokenExchangeUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional RFC 8693 token-exchange URL used to mint short-lived Git LFS bearer tokens.";
+      };
+
+      bankTokenAudience = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional audience requested during Git LFS RFC 8693 token exchange (defaults to \"bank\").";
+      };
+    };
+
+    lfs = {
+      endpoint = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional generic Git LFS backend base URL (preferred over ci.bankUrl).";
+      };
+      cache = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Git LFS cache namespace segment (defaults to \"lfs\").";
+      };
+      tokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime path outside /nix/store to bearer/subject token file for Git LFS proxying.";
+      };
+      tokenExchangeUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional RFC 8693 token-exchange URL for short-lived Git LFS bearer tokens.";
+      };
+      tokenAudience = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional audience requested during Git LFS RFC 8693 token exchange (defaults to \"bank\").";
+      };
+    };
+
+    webhooks = {
+      allowedCidrs = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Explicit IP addresses or CIDR ranges permitted for outbound webhook delivery despite the default SSRF private-IP blocklist.";
+      };
+    };
+
+    backup = {
+      s3 = {
+        endpoint = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional generic S3-compatible endpoint URL for veco maint backup uploads.";
+        };
+        bucket = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Target S3 bucket for veco maint backup uploads.";
+        };
+        prefix = lib.mkOption {
+          type = lib.types.str;
+          default = "";
+          description = "Optional S3 object key prefix for backup uploads.";
+        };
+        region = lib.mkOption {
+          type = lib.types.str;
+          default = "us-east-1";
+          description = "SigV4 signing region for S3 backup uploads.";
+        };
+        forcePathStyle = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Use path-style URLs ({endpoint}/{bucket}/{key}) for S3 backup uploads.";
+        };
+        accessKeyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional runtime path outside /nix/store to S3 access key ID file.";
+        };
+        secretKeyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional runtime path outside /nix/store to S3 secret access key file.";
+        };
+        credentialsUrl = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional ephemeral S3 credentials exchange URL.";
+        };
+        tokenFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional runtime path outside /nix/store to bearer token file for credentialsUrl.";
+        };
       };
     };
 
@@ -506,9 +706,16 @@ in
           cfg.auth.token.hs512SecretFile
           cfg.auth.token.mldsa65SecretFile
           cfg.auth.token.hs256SecretFile
+          cfg.auth.token.revocationWebhookSecretFile
           cfg.auth.proxy.proxySecretFile
           cfg.radicle.passphraseFile
           cfg.mirror.sshKeyFile
+          cfg.ci.castTokenFile
+          cfg.ci.bankTokenFile
+          cfg.lfs.tokenFile
+          cfg.backup.s3.accessKeyFile
+          cfg.backup.s3.secretKeyFile
+          cfg.backup.s3.tokenFile
         ];
         message = "services.veco secret file paths (*SecretFile, passphraseFile, sshKeyFile, environmentFile) must be absolute runtime paths outside /nix/store/.";
       }

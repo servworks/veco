@@ -7,12 +7,22 @@ use tracing_subscriber::EnvFilter;
 async fn main() {
     oath::tls::install_pq_crypto_provider();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    match oath::observability::resolve_log_format("VECO") {
+        oath::observability::LogFormat::Json => {
+            tracing_subscriber::fmt()
+                .json()
+                .with_env_filter(env_filter)
+                .with_writer(std::io::stderr)
+                .init();
+        }
+        oath::observability::LogFormat::Pretty => {
+            tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_writer(std::io::stderr)
+                .init();
+        }
+    }
 
     let cli = veco::cli::Cli::parse();
     let json = cli.json;

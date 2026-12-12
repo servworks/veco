@@ -1350,7 +1350,8 @@ async fn parse_response(resp: reqwest::Response) -> Result<Value> {
     let msg = serde_json::from_str::<Value>(&text)
         .ok()
         .and_then(|v| {
-            v.get("error")
+            v.get("message")
+                .or_else(|| v.get("error"))
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
         })

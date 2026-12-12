@@ -11,7 +11,7 @@ use crate::error::{Result, VecoError};
 use crate::events::EventBus;
 use crate::maint::{
     compute_stats, create_verified_backup, prune_trash, run_commit_graph, run_doctor, run_fsck,
-    run_gc,
+    run_gc, upload_backup_to_s3,
 };
 use crate::mirror::{MirrorEngine, trust_host_key};
 use crate::path::RepoPath;
@@ -245,10 +245,34 @@ pub enum MaintAction {
         #[arg(long)]
         days: Option<u64>,
     },
-    /// Create and verify a `.tar.gz` backup of `state_dir` and `repos_dir`.
+    /// Create and verify a `.tar.gz` backup of `state_dir` and `repos_dir` (with optional S3 upload).
     Backup {
         /// Output `.tar.gz` file path.
         output: PathBuf,
+        /// Optional S3-compatible endpoint URL override (e.g. `https://s3.example.com`).
+        #[arg(long)]
+        s3_endpoint: Option<String>,
+        /// Optional S3 target bucket override.
+        #[arg(long)]
+        s3_bucket: Option<String>,
+        /// Optional S3 object key prefix override.
+        #[arg(long)]
+        s3_prefix: Option<String>,
+        /// Optional S3 signing region override (defaults to `us-east-1`).
+        #[arg(long)]
+        s3_region: Option<String>,
+        /// Optional path to file containing S3 access key ID.
+        #[arg(long)]
+        s3_access_key_file: Option<PathBuf>,
+        /// Optional path to file containing S3 secret access key.
+        #[arg(long)]
+        s3_secret_key_file: Option<PathBuf>,
+        /// Optional ephemeral S3 credential exchange URL.
+        #[arg(long)]
+        s3_credentials_url: Option<String>,
+        /// Optional path to Bearer token file for `--s3-credentials-url`.
+        #[arg(long)]
+        s3_token_file: Option<PathBuf>,
     },
     /// Idempotently import existing bare repos and optional legacy `.forge/` metadata.
     ImportLegacy {
@@ -577,7 +601,12 @@ pub fn handle_doctor(cfg: &VecoConfig, store: &StateStore, json: bool) -> Result
 }
 
 /// Handles `veco maint ...`.
-pub fn handle_maint(cmd: MaintCmd, cfg: &VecoConfig, store: &StateStore, json: bool) -> Result<()> {
+pub async fn handle_maint(
+    cmd: MaintCmd,
+    cfg: &VecoConfig,
+    store: &StateStore,
+    json: bool,
+) -> Result<()> {
     match cmd.action {
         MaintAction::Gc { repo } => {
             let rp = repo.as_deref().map(RepoPath::parse).transpose()?;
@@ -622,10 +651,68 @@ pub fn handle_maint(cmd: MaintCmd, cfg: &VecoConfig, store: &StateStore, json: b
             }
             Ok(())
         }
-        MaintAction::Backup { output } => {
-            let rep = create_verified_backup(cfg, &output)?;
+        MaintAction::Backup {
+            output,
+            s3_endpoint,
+            s3_bucket,
+            s3_prefix,
+            s3_region,
+            s3_access_key_file,
+            s3_secret_key_file,
+            s3_credentials_url,
+            s3_token_file,
+        } => {
+            let mut rep = create_verified_backup(cfg, &output)?;
+            let has_s3_cli = s3_endpoint.is_some()
+                || s3_bucket.is_some()
+                || s3_prefix.is_some()
+                || s3_region.is_some()
+                || s3_access_key_file.is_some()
+                || s3_secret_key_file.is_some()
+                || s3_credentials_url.is_some()
+                || s3_token_file.is_some();
+            if has_s3_cli || cfg.backup.s3.is_some() {
+                let mut s3_cfg = cfg.backup.s3.clone().unwrap_or_default();
+                if let Some(v) = s3_endpoint {
+                    s3_cfg.endpoint = v;
+                }
+                if let Some(v) = s3_bucket {
+                    s3_cfg.bucket = v;
+                }
+                if let Some(v) = s3_prefix {
+                    s3_cfg.prefix = v;
+                }
+                if let Some(v) = s3_region {
+                    s3_cfg.region = v;
+                }
+                if let Some(v) = s3_access_key_file {
+                    s3_cfg.access_key_file = Some(v);
+                }
+                if let Some(v) = s3_secret_key_file {
+                    s3_cfg.secret_key_file = Some(v);
+                }
+                if let Some(v) = s3_credentials_url {
+                    s3_cfg.credentials_url = Some(v);
+                }
+                if let Some(v) = s3_token_file {
+                    s3_cfg.token_file = Some(v);
+                }
+                if !s3_cfg.endpoint.trim().is_empty() || !s3_cfg.bucket.trim().is_empty() {
+                    let uri = upload_backup_to_s3(&s3_cfg, &output, &rep.sha256).await?;
+                    rep.s3_uri = Some(uri);
+                }
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else if let Some(ref s3_uri) = rep.s3_uri {
+                println!(
+                    "verified backup {} ({} bytes, {} entries, sha256={}, uploaded={})",
+                    rep.output.display(),
+                    rep.bytes,
+                    rep.entries_verified,
+                    rep.sha256,
+                    s3_uri
+                );
             } else {
                 println!(
                     "verified backup {} ({} bytes, {} entries, sha256={})",

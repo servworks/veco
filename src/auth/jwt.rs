@@ -153,6 +153,11 @@ impl JwtTokenLedger {
         lock_file(&self.state_dir, "jwt_tokens")
     }
 
+    /// Returns the path where the background revocation poller persists its cursor (`<state_dir>/revocation.cursor`).
+    pub fn revocation_cursor_path(&self) -> PathBuf {
+        self.state_dir.join("revocation.cursor")
+    }
+
     /// Records a newly minted token in the ledger and prunes expired non-tombstone entries.
     pub fn record(&self, entry: JwtTokenEntry) -> Result<JwtTokenEntry> {
         let _lock = FileLock::exclusive(&self.lock_path())?;
@@ -178,6 +183,16 @@ impl JwtTokenLedger {
 
     /// Revokes `jti`, upserting a tombstone entry even if `jti` was minted externally.
     pub fn revoke(&self, jti: &str) -> Result<JwtTokenEntry> {
+        self.revoke_tombstone(jti, None, None)
+    }
+
+    /// Revokes `jti` with optional `subject` and `expires_at` metadata, upserting a tombstone entry.
+    pub fn revoke_tombstone(
+        &self,
+        jti: &str,
+        subject: Option<&str>,
+        expires_at: Option<i64>,
+    ) -> Result<JwtTokenEntry> {
         let trimmed = jti.trim();
         if trimmed.is_empty() {
             return Err(VecoError::InvalidInput("jti must be non-empty".into()));
@@ -186,14 +201,26 @@ impl JwtTokenLedger {
         let mut entries: Vec<JwtTokenEntry> = read_json_or_default(&self.ledger_path())?;
         let updated = if let Some(existing) = entries.iter_mut().find(|e| e.jti == trimmed) {
             existing.revoked = true;
+            if existing.subject.is_empty()
+                && let Some(sub) = subject
+                && !sub.trim().is_empty()
+            {
+                existing.subject = sub.trim().to_string();
+            }
+            if existing.expires_at == 0
+                && let Some(exp) = expires_at
+                && exp > 0
+            {
+                existing.expires_at = exp;
+            }
             existing.clone()
         } else {
             let tombstone = JwtTokenEntry {
                 jti: trimmed.to_string(),
                 name: "revoked-external".to_string(),
-                subject: String::new(),
+                subject: subject.unwrap_or_default().trim().to_string(),
                 alg: String::new(),
-                expires_at: 0,
+                expires_at: expires_at.unwrap_or(0).max(0),
                 revoked: true,
                 created_at: Utc::now(),
             };
@@ -239,6 +266,10 @@ pub struct JwtEngine {
     verifier: TokenVerifier,
     require_registered_jti: bool,
     ledger: JwtTokenLedger,
+    jwks_url: Option<String>,
+    jwks_refresh_secs: u64,
+    revocations_url: Option<String>,
+    revocation_webhook_secret_file: Option<PathBuf>,
 }
 
 impl JwtEngine {
@@ -252,31 +283,51 @@ impl JwtEngine {
                 verifier,
                 require_registered_jti: false,
                 ledger,
+                jwks_url: None,
+                jwks_refresh_secs: 300,
+                revocations_url: None,
+                revocation_webhook_secret_file: None,
             });
         };
 
         let hs512 = match cfg.hs512_secret_file.as_deref() {
-            Some(p) => Some(
-                load_hmac_key_file(p, 64).map_err(|e| VecoError::InvalidInput(e.to_string()))?,
-            ),
+            Some(p) => {
+                let resolved = oath::config::resolve_credential_path(p);
+                Some(
+                    load_hmac_key_file(&resolved, 64)
+                        .map_err(|e| VecoError::InvalidInput(e.to_string()))?,
+                )
+            }
             None => None,
         };
         let mldsa65_sk = match cfg.mldsa65_secret_file.as_deref() {
-            Some(p) => Some(
-                load_mldsa65_secret_file(p).map_err(|e| VecoError::InvalidInput(e.to_string()))?,
-            ),
+            Some(p) => {
+                let resolved = oath::config::resolve_credential_path(p);
+                Some(
+                    load_mldsa65_secret_file(&resolved)
+                        .map_err(|e| VecoError::InvalidInput(e.to_string()))?,
+                )
+            }
             None => None,
         };
         let mldsa65_pk = match cfg.mldsa65_pubkey_file.as_deref() {
-            Some(p) => Some(
-                load_mldsa65_pubkey_file(p).map_err(|e| VecoError::InvalidInput(e.to_string()))?,
-            ),
+            Some(p) => {
+                let resolved = oath::config::resolve_credential_path(p);
+                Some(
+                    load_mldsa65_pubkey_file(&resolved)
+                        .map_err(|e| VecoError::InvalidInput(e.to_string()))?,
+                )
+            }
             None => None,
         };
         let hs256 = match cfg.hs256_secret_file.as_deref() {
-            Some(p) => Some(
-                load_hmac_key_file(p, 32).map_err(|e| VecoError::InvalidInput(e.to_string()))?,
-            ),
+            Some(p) => {
+                let resolved = oath::config::resolve_credential_path(p);
+                Some(
+                    load_hmac_key_file(&resolved, 32)
+                        .map_err(|e| VecoError::InvalidInput(e.to_string()))?,
+                )
+            }
             None => None,
         };
 
@@ -300,12 +351,79 @@ impl JwtEngine {
             verifier,
             require_registered_jti: cfg.require_registered_jti,
             ledger,
+            jwks_url: cfg
+                .jwks_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            jwks_refresh_secs: cfg.jwks_refresh_secs.max(15),
+            revocations_url: cfg
+                .revocations_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            revocation_webhook_secret_file: cfg.revocation_webhook_secret_file.clone(),
         })
     }
 
-    /// Returns whether at least one verification key is configured.
+    /// Returns a reference to the underlying `oath::token::TokenVerifier`.
+    pub fn verifier(&self) -> &TokenVerifier {
+        &self.verifier
+    }
+
+    /// Returns whether at least one verification key or dynamic JWKS URL is configured.
     pub fn is_configured(&self) -> bool {
-        self.verifier.has_any_verifier()
+        self.verifier.has_any_verifier() || self.jwks_url.is_some()
+    }
+
+    /// Loads the configured HMAC-SHA256 secret used to verify `POST /api/v1/internal/revocations` webhooks.
+    pub fn revocation_webhook_secret(&self) -> Result<Option<String>> {
+        let Some(ref path) = self.revocation_webhook_secret_file else {
+            return Ok(None);
+        };
+        let secret = oath::config::load_secret_file(path, "revocation-webhook-secret-file")
+            .map_err(|e| VecoError::InvalidInput(e.to_string()))?;
+        Ok(Some(secret.to_string()))
+    }
+
+    /// Spawns configured background JWKS refresher and revocation feed poller tasks.
+    pub fn spawn_background_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut handles = Vec::new();
+        if let Some(ref jwks_url) = self.jwks_url {
+            handles.push(self.verifier.spawn_jwks_refresher(
+                jwks_url.clone(),
+                std::time::Duration::from_secs(self.jwks_refresh_secs),
+            ));
+        }
+        if let Some(ref revocations_url) = self.revocations_url {
+            let ledger = self.ledger.clone();
+            let cursor_path = self.ledger.revocation_cursor_path();
+            let cfg = oath::revocation::RevocationPollerConfig {
+                url: revocations_url.clone(),
+                bearer_token: None,
+                interval: std::time::Duration::from_secs(60),
+            };
+            handles.push(oath::revocation::spawn_revocation_poller_with_cursor(
+                cfg,
+                Some(cursor_path),
+                move |entries| {
+                    let ledger = ledger.clone();
+                    async move {
+                        for entry in entries {
+                            let _ = ledger.revoke_tombstone(
+                                &entry.jti,
+                                Some(&entry.subject),
+                                Some(entry.expires_at),
+                            );
+                        }
+                        Ok(())
+                    }
+                },
+            ));
+        }
+        handles
     }
 
     /// Returns whether at least one signing key (`HS512` or `ML-DSA-65`) is configured.
@@ -495,6 +613,7 @@ mod tests {
             issuer: Some("https://auth.servworks.dev/".to_string()),
             audience: Some("veco".to_string()),
             require_registered_jti: false,
+            ..TokenAuthConfig::default()
         };
         JwtEngine::from_config(Some(&cfg), state_dir).unwrap()
     }
@@ -668,6 +787,7 @@ mod tests {
             issuer: Some("https://git.local/".to_string()),
             audience: Some("veco".to_string()),
             require_registered_jti: true,
+            ..TokenAuthConfig::default()
         };
         let eng = JwtEngine::from_config(Some(&cfg), tmp.path()).unwrap();
 

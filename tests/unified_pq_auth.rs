@@ -59,6 +59,7 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
         issuer: Some("https://auth.servworks.dev/".to_string()),
         audience: Some("veco".to_string()),
         require_registered_jti: false,
+        ..TokenAuthConfig::default()
     });
     cfg.auth.proxy = Some(ProxyAuthConfig {
         trusted_proxies: vec!["127.0.0.1".to_string(), "::1".to_string()],
@@ -434,7 +435,7 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
         .unwrap();
     assert!(list_keys.status.success());
     let listed: Value = serde_json::from_slice(&list_keys.stdout).unwrap();
-    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed["ssh_keys"].as_array().unwrap().len(), 1);
 
     let revoke_key = Command::new(veco_bin)
         .args([

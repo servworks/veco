@@ -94,14 +94,29 @@ pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     false
 }
 
+/// Returns true if `ip` is blocked by the SSRF guard after honoring explicit `allowed_cidrs`.
+pub fn is_blocked_ssrf_ip_with_allowlist(ip: IpAddr, allowed_cidrs: &[IpNet]) -> bool {
+    let canon = ip.to_canonical();
+    if allowed_cidrs.iter().any(|net| net.contains(&canon)) {
+        return false;
+    }
+    is_blocked_ssrf_ip(canon)
+}
+
 /// Validates a webhook target URL against SSRF (scheme + resolved IP check).
 pub fn validate_webhook_url(raw_url: &str) -> Result<()> {
-    validate_webhook_url_inner(raw_url, false).map(|_| ())
+    validate_webhook_url_with_allowlist(raw_url, &[])
+}
+
+/// Validates a webhook target URL against SSRF while permitting explicitly whitelisted CIDRs.
+pub fn validate_webhook_url_with_allowlist(raw_url: &str, allowed_cidrs: &[IpNet]) -> Result<()> {
+    validate_webhook_url_inner(raw_url, false, allowed_cidrs).map(|_| ())
 }
 
 fn validate_webhook_url_inner(
     raw_url: &str,
     require_dns_resolution: bool,
+    allowed_cidrs: &[IpNet],
 ) -> Result<(String, Vec<SocketAddr>)> {
     let parsed = reqwest::Url::parse(raw_url)
         .map_err(|e| VecoError::InvalidInput(format!("invalid webhook URL: {e}")))?;
@@ -114,26 +129,28 @@ fn validate_webhook_url_inner(
         .host_str()
         .ok_or_else(|| VecoError::InvalidInput("webhook URL missing host".into()))?;
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
-    if bare_host.eq_ignore_ascii_case("localhost") || bare_host.ends_with(".localhost") {
+    if (bare_host.eq_ignore_ascii_case("localhost") || bare_host.ends_with(".localhost"))
+        && allowed_cidrs.is_empty()
+    {
         return Err(VecoError::Forbidden(format!(
             "SSRF guard blocked localhost webhook target: {host}"
         )));
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
     if let Ok(ip) = bare_host.parse::<IpAddr>() {
-        if is_blocked_ssrf_ip(ip) {
+        if is_blocked_ssrf_ip_with_allowlist(ip, allowed_cidrs) {
             return Err(VecoError::Forbidden(format!(
                 "SSRF guard blocked private/internal IP: {ip}"
             )));
         }
         return Ok((bare_host.to_string(), vec![SocketAddr::new(ip, port)]));
     }
-    // Resolve hostname via system DNS and verify every resolved IP is public.
+    // Resolve hostname via system DNS and verify every resolved IP is allowed.
     match (bare_host, port).to_socket_addrs() {
         Ok(addrs) => {
             let mut validated = Vec::new();
             for addr in addrs {
-                if is_blocked_ssrf_ip(addr.ip()) {
+                if is_blocked_ssrf_ip_with_allowlist(addr.ip(), allowed_cidrs) {
                     return Err(VecoError::Forbidden(format!(
                         "SSRF guard blocked resolved private IP {} for host {}",
                         addr.ip(),
@@ -187,6 +204,15 @@ impl WebhookEngine {
         self
     }
 
+    fn allowed_cidrs(&self) -> Vec<IpNet> {
+        self.config
+            .webhooks
+            .allowed_cidrs
+            .iter()
+            .filter_map(|raw| oath::config::parse_ip_or_cidr(raw).ok())
+            .collect()
+    }
+
     /// Registers a webhook on a repository, storing its signing secret in `webhook_secrets.json` (0600).
     pub fn add_webhook(
         &self,
@@ -196,7 +222,7 @@ impl WebhookEngine {
         secret: Option<String>,
     ) -> Result<WebhookConfig> {
         if self.enforce_ssrf {
-            validate_webhook_url(url)?;
+            validate_webhook_url_with_allowlist(url, &self.allowed_cidrs())?;
         }
         let rec = self
             .store
@@ -376,7 +402,7 @@ impl WebhookEngine {
         tokio::spawn(async move {
             let mut rx = bus.subscribe();
             while let Ok(ev) = rx.recv().await {
-                let (repo_uuid, event_name, payload) = match &ev {
+                match &ev {
                     VecoEvent::Push {
                         repo_uuid,
                         repo_path,
@@ -386,25 +412,34 @@ impl WebhookEngine {
                         push_options,
                     } => {
                         let primary = updates.first();
-                        (
-                            *repo_uuid,
-                            "push",
-                            json!({
-                                "event": "push",
-                                "ref": primary.map(|u| u.ref_name.as_str()).unwrap_or(""),
-                                "before": primary.map(|u| u.old_oid.as_str()).unwrap_or(""),
-                                "after": primary.map(|u| u.new_oid.as_str()).unwrap_or(""),
-                                "repository": {
-                                    "uuid": repo_uuid,
-                                    "full_name": repo_path,
-                                    "html_url": format!("https://{}/{repo_path}", self.config.domain),
-                                },
-                                "pusher": { "username": actor },
-                                "updates": updates,
-                                "ci_skip": ci_skip,
-                                "push_options": push_options,
-                            }),
-                        )
+                        let default_branch = self
+                            .store
+                            .get_repo_by_uuid(*repo_uuid)
+                            .ok()
+                            .flatten()
+                            .map(|r| r.default_branch)
+                            .unwrap_or_else(|| self.config.default_branch.clone());
+                        let (owner, repo_name) = split_repo_owner_name(repo_path);
+                        let payload = json!({
+                            "event": "push",
+                            "ref": primary.map(|u| u.ref_name.as_str()).unwrap_or(""),
+                            "before": primary.map(|u| u.old_oid.as_str()).unwrap_or(""),
+                            "after": primary.map(|u| u.new_oid.as_str()).unwrap_or(""),
+                            "repository": {
+                                "uuid": repo_uuid,
+                                "name": repo_name,
+                                "full_name": repo_path,
+                                "default_branch": default_branch,
+                                "owner": { "login": owner, "username": owner },
+                                "clone_url": format!("https://{}/{repo_path}.git", self.config.domain),
+                                "html_url": format!("https://{}/{repo_path}", self.config.domain),
+                            },
+                            "pusher": { "username": actor },
+                            "updates": updates,
+                            "ci_skip": ci_skip,
+                            "push_options": push_options,
+                        });
+                        let _ = self.dispatch_event(*repo_uuid, "push", &payload).await;
                     }
                     VecoEvent::CobChanged {
                         repo_uuid,
@@ -413,32 +448,54 @@ impl WebhookEngine {
                         action,
                         actor,
                     } => {
-                        let repo_path = self
-                            .store
-                            .get_repo_by_uuid(*repo_uuid)
-                            .ok()
-                            .flatten()
-                            .map(|r| r.path)
+                        let repo_rec = self.store.get_repo_by_uuid(*repo_uuid).ok().flatten();
+                        let repo_path = repo_rec
+                            .as_ref()
+                            .map(|r| r.path.clone())
                             .unwrap_or_default();
-                        (
-                            *repo_uuid,
-                            kind.as_str(),
-                            json!({
-                                "event": kind,
-                                "action": action,
-                                "object_id": object_id,
-                                "actor": actor,
-                                "repository": {
-                                    "uuid": repo_uuid,
-                                    "full_name": repo_path,
-                                    "html_url": format!("https://{}/{repo_path}", self.config.domain),
-                                },
-                            }),
-                        )
+                        let default_branch = repo_rec
+                            .as_ref()
+                            .map(|r| r.default_branch.clone())
+                            .unwrap_or_else(|| self.config.default_branch.clone());
+                        let payload = json!({
+                            "event": kind,
+                            "action": action,
+                            "object_id": object_id,
+                            "actor": actor,
+                            "repository": {
+                                "uuid": repo_uuid,
+                                "full_name": repo_path,
+                                "html_url": format!("https://{}/{repo_path}", self.config.domain),
+                            },
+                        });
+                        let _ = self
+                            .dispatch_event(*repo_uuid, kind.as_str(), &payload)
+                            .await;
+
+                        if kind == "patch"
+                            && let Some(pr_action) = map_patch_action_to_pr_action(action)
+                            && let Ok(rp) = RepoPath::parse(&repo_path)
+                        {
+                            let bare = rp.bare_disk_path(&self.config.repos_dir);
+                            if let Ok(patch) = crate::radicle::CobStore::get_patch(&bare, object_id)
+                            {
+                                let pr_payload = build_pull_request_payload(
+                                    *repo_uuid,
+                                    &repo_path,
+                                    &default_branch,
+                                    &self.config.domain,
+                                    pr_action,
+                                    actor,
+                                    &patch,
+                                );
+                                let _ = self
+                                    .dispatch_event(*repo_uuid, "pull_request", &pr_payload)
+                                    .await;
+                            }
+                        }
                     }
                     _ => continue,
-                };
-                let _ = self.dispatch_event(repo_uuid, event_name, &payload).await;
+                }
             }
         })
     }
@@ -451,9 +508,10 @@ impl WebhookEngine {
         payload: &str,
     ) -> WebhookDelivery {
         let delivery_id = Uuid::new_v4();
+        let allowed_cidrs = self.allowed_cidrs();
 
         let pinned_client = if self.enforce_ssrf {
-            match validate_webhook_url_inner(&wh.url, true) {
+            match validate_webhook_url_inner(&wh.url, true, &allowed_cidrs) {
                 Ok((bare_host, validated_addrs)) => {
                     let mut builder = Client::builder()
                         .timeout(Duration::from_secs(15))
@@ -593,6 +651,80 @@ impl WebhookEngine {
             rec,
         )
     }
+}
+
+fn split_repo_owner_name(repo_path: &str) -> (&str, &str) {
+    let mut parts = repo_path.split('/');
+    let owner = parts.next().unwrap_or("");
+    let name = repo_path.rsplit('/').next().unwrap_or(repo_path);
+    (owner, name)
+}
+
+/// Maps a Radicle patch COB action (`create`, `synchronize`, `merge`, `close`, `archive`, `reopen`)
+/// into a standard Gitea/Forgejo `pull_request` webhook action.
+pub fn map_patch_action_to_pr_action(action: &str) -> Option<&'static str> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "create" => Some("opened"),
+        "synchronize" => Some("synchronize"),
+        "merge" | "close" | "archive" => Some("closed"),
+        "reopen" => Some("reopened"),
+        _ => None,
+    }
+}
+
+/// Builds a standard Gitea/Forgejo `pull_request` webhook JSON payload from a Radicle patch COB.
+pub fn build_pull_request_payload(
+    repo_uuid: Uuid,
+    repo_path: &str,
+    default_branch: &str,
+    domain: &str,
+    pr_action: &str,
+    actor: &str,
+    patch: &crate::radicle::Patch,
+) -> Value {
+    let (owner, repo_name) = split_repo_owner_name(repo_path);
+    let is_merged = patch.state == crate::radicle::PatchState::Merged;
+    let state = if is_merged || patch.state == crate::radicle::PatchState::Archived {
+        "closed"
+    } else {
+        "open"
+    };
+    let clone_url = format!("https://{domain}/{repo_path}.git");
+    let html_url = format!("https://{domain}/{repo_path}");
+    let repo_obj = json!({
+        "uuid": repo_uuid,
+        "name": repo_name,
+        "full_name": repo_path,
+        "default_branch": default_branch,
+        "owner": { "login": owner, "username": owner },
+        "clone_url": clone_url,
+        "html_url": html_url,
+    });
+    json!({
+        "action": pr_action,
+        "number": patch.number,
+        "pull_request": {
+            "id": patch.number,
+            "number": patch.number,
+            "title": patch.title,
+            "body": patch.description,
+            "state": state,
+            "merged": is_merged,
+            "head": {
+                "sha": patch.head_oid,
+                "ref": patch.head_branch,
+                "repo": repo_obj,
+            },
+            "base": {
+                "sha": patch.base_oid,
+                "ref": patch.base_branch,
+                "repo": repo_obj,
+            },
+            "user": { "login": patch.author, "username": patch.author },
+        },
+        "repository": repo_obj,
+        "sender": { "login": actor, "username": actor },
+    })
 }
 
 #[cfg(test)]

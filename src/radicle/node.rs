@@ -235,10 +235,11 @@ pub fn load_signing_key(cfg: &VecoConfig, profile: &Profile) -> Result<SigningKe
 
 fn load_passphrase(cfg: &VecoConfig) -> Result<Option<Passphrase>> {
     if let Some(ref path) = cfg.radicle.passphrase_file {
-        let raw = fs::read_to_string(path).map_err(|e| {
+        let resolved = oath::config::resolve_credential_path(path);
+        let raw = fs::read_to_string(&resolved).map_err(|e| {
             VecoError::Radicle(format!(
                 "failed to read radicle passphrase file '{}': {e}",
-                path.display()
+                resolved.display()
             ))
         })?;
         let trimmed = raw.trim().to_string();

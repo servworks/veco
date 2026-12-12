@@ -32,6 +32,12 @@ pub struct VecoConfig {
     pub mirror: MirrorConfig,
     /// CI integration settings (cast).
     pub ci: CiConfig,
+    /// Generic Git LFS backend settings (`[lfs]`).
+    pub lfs: LfsConfig,
+    /// Webhook delivery and SSRF policy settings.
+    pub webhooks: WebhooksConfig,
+    /// Backup and optional S3 upload settings.
+    pub backup: BackupConfig,
     /// Built-in maintenance scheduler settings.
     pub maint: MaintConfig,
 }
@@ -63,7 +69,7 @@ pub struct ServerConfig {
 }
 
 /// Unified `[auth.token]` post-quantum JWS configuration.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TokenAuthConfig {
     /// Path to HS512 symmetric secret key file (>= 64 bytes raw or base64url).
@@ -78,6 +84,18 @@ pub struct TokenAuthConfig {
     /// Optional legacy HS256 secret key file (>= 32 bytes, verify-only).
     #[serde(alias = "hs256-secret-file")]
     pub hs256_secret_file: Option<PathBuf>,
+    /// Optional PQ JWKS discovery URL (`/.well-known/servworks-pq-jwks.json`).
+    #[serde(default, alias = "jwks-url")]
+    pub jwks_url: Option<String>,
+    /// Refresh interval in seconds for dynamic PQ JWKS polling (default `300`).
+    #[serde(default = "default_jwks_refresh_secs", alias = "jwks-refresh-secs")]
+    pub jwks_refresh_secs: u64,
+    /// Optional upstream revocation feed URL polled periodically (`GET {url}?since=<ts>`).
+    #[serde(default, alias = "revocations-url")]
+    pub revocations_url: Option<String>,
+    /// Optional path to shared HMAC-SHA256 secret file verifying `X-Oath-Signature-256` on `POST /api/v1/internal/revocations`.
+    #[serde(default, alias = "revocation-webhook-secret-file")]
+    pub revocation_webhook_secret_file: Option<PathBuf>,
     /// Optional expected `iss` claim (exact match when set).
     pub issuer: Option<String>,
     /// Optional expected `aud` claim (must appear in string or array `aud` when set).
@@ -85,6 +103,28 @@ pub struct TokenAuthConfig {
     /// Require every verified JWT `jti` to exist in `<state_dir>/jwt_tokens.json` (default false).
     #[serde(alias = "require-registered-jti")]
     pub require_registered_jti: bool,
+}
+
+fn default_jwks_refresh_secs() -> u64 {
+    300
+}
+
+impl Default for TokenAuthConfig {
+    fn default() -> Self {
+        Self {
+            hs512_secret_file: None,
+            mldsa65_secret_file: None,
+            mldsa65_pubkey_file: None,
+            hs256_secret_file: None,
+            jwks_url: None,
+            jwks_refresh_secs: default_jwks_refresh_secs(),
+            revocations_url: None,
+            revocation_webhook_secret_file: None,
+            issuer: None,
+            audience: None,
+            require_registered_jti: false,
+        }
+    }
 }
 
 /// Unified `[auth.proxy]` trusted reverse-proxy authentication configuration.
@@ -212,6 +252,21 @@ impl AuthConfig {
                 }
             }
         }
+        if let Some(ref token) = self.token {
+            for (field, raw_opt) in [
+                ("auth.token.jwks_url", token.jwks_url.as_deref()),
+                (
+                    "auth.token.revocations_url",
+                    token.revocations_url.as_deref(),
+                ),
+            ] {
+                if let Some(raw) = raw_opt
+                    && !raw.trim().is_empty()
+                {
+                    validate_service_base_url(field, raw)?;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -280,17 +335,50 @@ pub struct MirrorConfig {
 #[serde(default)]
 pub struct CiConfig {
     /// Base URL for the `cast` build server trigger and status API.
+    #[serde(alias = "cast-url")]
     pub cast_url: Option<String>,
     /// Optional bearer token sent to `cast`.
+    #[serde(alias = "cast-token")]
     pub cast_token: Option<String>,
+    /// Optional path to a file containing the bearer token sent to `cast` (resolved via `$CREDENTIALS_DIRECTORY`).
+    #[serde(alias = "cast-token-file", alias = "token_file", alias = "token-file")]
+    pub cast_token_file: Option<PathBuf>,
+    /// Direct CI trigger request format (`"cast_v1"` default, `"gitea_webhook"`, or `"legacy"`).
+    #[serde(alias = "trigger-format")]
+    pub trigger_format: Option<String>,
     /// Legacy alias for `cast_url` (`muros`).
+    #[serde(alias = "muros-url")]
     pub muros_url: Option<String>,
     /// Legacy alias for `cast_token` (`muros`).
+    #[serde(alias = "muros-token")]
     pub muros_token: Option<String>,
     /// Optional `bank` binary cache / artifact store base URL for release artifact links and Git LFS.
+    #[serde(alias = "bank-url")]
     pub bank_url: Option<String>,
     /// Bank cache namespace used for Git LFS batch redirects (defaults to `"lfs"`).
+    #[serde(alias = "bank-lfs-cache")]
     pub bank_lfs_cache: Option<String>,
+    /// Optional path to a file containing the bearer/subject token for proxying Git LFS batch requests.
+    #[serde(
+        alias = "bank-token-file",
+        alias = "lfs_token_file",
+        alias = "lfs-token-file"
+    )]
+    pub bank_token_file: Option<PathBuf>,
+    /// Optional RFC 8693 token-exchange URL used to mint short-lived bearer tokens for Git LFS proxying.
+    #[serde(
+        alias = "bank-token-exchange-url",
+        alias = "lfs_token_exchange_url",
+        alias = "lfs-token-exchange-url"
+    )]
+    pub bank_token_exchange_url: Option<String>,
+    /// Optional target audience requested during Git LFS RFC 8693 token exchange (defaults to `"bank"`).
+    #[serde(
+        alias = "bank-token-audience",
+        alias = "lfs_token_audience",
+        alias = "lfs-token-audience"
+    )]
+    pub bank_token_audience: Option<String>,
 }
 
 impl CiConfig {
@@ -299,9 +387,42 @@ impl CiConfig {
         self.cast_url.as_deref().or(self.muros_url.as_deref())
     }
 
-    /// Returns the configured build server bearer token (`cast_token` preferred, falling back to `muros_token`).
+    /// Returns the configured inline build server bearer token (`cast_token` preferred, falling back to `muros_token`).
     pub fn effective_token(&self) -> Option<&str> {
         self.cast_token.as_deref().or(self.muros_token.as_deref())
+    }
+
+    /// Resolves the build server bearer token from `cast_token_file` (honoring `$CREDENTIALS_DIRECTORY`) or inline `cast_token`/`muros_token`.
+    pub fn load_effective_token(&self) -> Result<Option<String>> {
+        if let Some(ref path) = self.cast_token_file {
+            let secret = oath::config::load_secret_file(path, "ci.cast_token_file")
+                .map_err(|e| crate::error::VecoError::InvalidInput(e.to_string()))?;
+            return Ok(Some(secret.to_string()));
+        }
+        Ok(self
+            .effective_token()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned))
+    }
+
+    /// Loads an optional static Git LFS bearer/subject token from `bank_token_file` (honoring `$CREDENTIALS_DIRECTORY`).
+    pub fn load_bank_token(&self) -> Result<Option<String>> {
+        if let Some(ref path) = self.bank_token_file {
+            let secret = oath::config::load_secret_file(path, "ci.bank_token_file")
+                .map_err(|e| crate::error::VecoError::InvalidInput(e.to_string()))?;
+            return Ok(Some(secret.to_string()));
+        }
+        Ok(None)
+    }
+
+    /// Returns whether Git LFS batch requests should be proxied with an upstream bearer token rather than redirected.
+    pub fn lfs_proxy_enabled(&self) -> bool {
+        self.bank_token_file.is_some()
+            || self
+                .bank_token_exchange_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
     }
 
     /// Validates CI and LFS cache configuration fields.
@@ -310,9 +431,21 @@ impl CiConfig {
             ("ci.cast_url", self.cast_url.as_deref()),
             ("ci.muros_url", self.muros_url.as_deref()),
             ("ci.bank_url", self.bank_url.as_deref()),
+            (
+                "ci.bank_token_exchange_url",
+                self.bank_token_exchange_url.as_deref(),
+            ),
         ] {
             if let Some(raw) = raw_opt {
                 validate_service_base_url(field, raw)?;
+            }
+        }
+        if let Some(ref fmt) = self.trigger_format {
+            let norm = fmt.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "gitea_webhook" | "cast_v1" | "legacy") {
+                return Err(crate::error::VecoError::InvalidInput(format!(
+                    "invalid ci.trigger_format '{fmt}' (expected gitea_webhook, cast_v1, or legacy)"
+                )));
             }
         }
         if let Some(ref cache) = self.bank_lfs_cache {
@@ -321,6 +454,153 @@ impl CiConfig {
                     "invalid ci.bank_lfs_cache segment: '{cache}'"
                 ))
             })?;
+        }
+        Ok(())
+    }
+}
+
+/// Generic Git LFS backend configuration (`[lfs]`), taking precedence over legacy `ci.bank_*` fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LfsConfig {
+    /// Upstream Git LFS server base URL (e.g. `https://lfs.example.com`).
+    pub endpoint: Option<String>,
+    /// Optional cache namespace segment (defaults to `"lfs"`).
+    pub cache: Option<String>,
+    /// Optional path to bearer/subject token file for proxying Git LFS batch requests (resolved via `$CREDENTIALS_DIRECTORY`).
+    #[serde(alias = "token-file")]
+    pub token_file: Option<PathBuf>,
+    /// Optional RFC 8693 token-exchange URL for minting short-lived LFS bearer tokens.
+    #[serde(alias = "token-exchange-url")]
+    pub token_exchange_url: Option<String>,
+    /// Optional target audience requested during Git LFS RFC 8693 token exchange (defaults to `"bank"`).
+    #[serde(alias = "token-audience")]
+    pub token_audience: Option<String>,
+}
+
+impl LfsConfig {
+    /// Validates generic `[lfs]` endpoint, cache segment, and token-exchange URL.
+    pub fn validate(&self) -> Result<()> {
+        for (field, raw_opt) in [
+            ("lfs.endpoint", self.endpoint.as_deref()),
+            ("lfs.token_exchange_url", self.token_exchange_url.as_deref()),
+        ] {
+            if let Some(raw) = raw_opt
+                && !raw.trim().is_empty()
+            {
+                validate_service_base_url(field, raw)?;
+            }
+        }
+        if let Some(ref cache) = self.cache
+            && !cache.is_empty()
+        {
+            crate::path::Segment::parse(cache).map_err(|_| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid lfs.cache segment: '{cache}'"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Webhook delivery and SSRF allowlist configuration (`[webhooks]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebhooksConfig {
+    /// Explicit IP addresses or CIDR ranges permitted as webhook targets despite the default SSRF private-IP blocklist.
+    #[serde(alias = "allowed-cidrs")]
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl WebhooksConfig {
+    /// Validates every entry in `allowed_cidrs` as a valid IP address or CIDR range.
+    pub fn validate(&self) -> Result<()> {
+        for entry in &self.allowed_cidrs {
+            if oath::config::parse_ip_or_cidr(entry).is_err() {
+                return Err(crate::error::VecoError::InvalidInput(format!(
+                    "invalid [webhooks] allowed_cidrs entry: '{entry}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Backup configuration (`[backup]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    /// Optional generic S3-compatible object storage target (`[backup.s3]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3: Option<S3BackupConfig>,
+}
+
+impl BackupConfig {
+    /// Validates optional S3 backup settings.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ref s3) = self.s3 {
+            s3.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Generic S3-compatible upload destination (`[backup.s3]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct S3BackupConfig {
+    /// S3 API endpoint base URL (e.g. `https://s3.example.com`).
+    pub endpoint: String,
+    /// Target bucket name.
+    pub bucket: String,
+    /// Optional key prefix within the bucket (e.g. `veco-backups`).
+    pub prefix: String,
+    /// SigV4 signing region (defaults to `"us-east-1"`).
+    pub region: String,
+    /// Use path-style URLs (`{endpoint}/{bucket}/{key}`, defaults to `true`).
+    #[serde(alias = "force-path-style")]
+    pub force_path_style: bool,
+    /// Optional file containing the S3 access key ID (resolved via `$CREDENTIALS_DIRECTORY`).
+    #[serde(alias = "access-key-file")]
+    pub access_key_file: Option<PathBuf>,
+    /// Optional file containing the S3 secret access key (resolved via `$CREDENTIALS_DIRECTORY`).
+    #[serde(alias = "secret-key-file")]
+    pub secret_key_file: Option<PathBuf>,
+    /// Optional ephemeral S3 credential exchange URL (`POST {credentials_url}`).
+    #[serde(alias = "credentials-url")]
+    pub credentials_url: Option<String>,
+    /// Optional file containing the Bearer token sent to `credentials_url` (resolved via `$CREDENTIALS_DIRECTORY`).
+    #[serde(alias = "token-file")]
+    pub token_file: Option<PathBuf>,
+}
+
+impl Default for S3BackupConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            bucket: String::new(),
+            prefix: String::new(),
+            region: "us-east-1".to_string(),
+            force_path_style: true,
+            access_key_file: None,
+            secret_key_file: None,
+            credentials_url: None,
+            token_file: None,
+        }
+    }
+}
+
+impl S3BackupConfig {
+    /// Validates endpoint, bucket, and optional credentials exchange URL.
+    pub fn validate(&self) -> Result<()> {
+        if !self.endpoint.trim().is_empty() {
+            validate_service_base_url("backup.s3.endpoint", &self.endpoint)?;
+        }
+        if let Some(ref url) = self.credentials_url
+            && !url.trim().is_empty()
+        {
+            validate_service_base_url("backup.s3.credentials_url", url)?;
         }
         Ok(())
     }
@@ -382,6 +662,9 @@ impl Default for VecoConfig {
             radicle: RadicleConfig::default(),
             mirror: MirrorConfig::default(),
             ci: CiConfig::default(),
+            lfs: LfsConfig::default(),
+            webhooks: WebhooksConfig::default(),
+            backup: BackupConfig::default(),
             maint: MaintConfig::default(),
         }
     }
@@ -495,6 +778,9 @@ impl VecoConfig {
         cfg.apply_env_overrides();
         cfg.auth.validate()?;
         cfg.ci.validate()?;
+        cfg.lfs.validate()?;
+        cfg.webhooks.validate()?;
+        cfg.backup.validate()?;
         Ok(cfg)
     }
 
@@ -600,6 +886,80 @@ impl VecoConfig {
     /// Returns the path to `policy.toml` inside `state_dir`.
     pub fn policy_path(&self) -> PathBuf {
         self.state_dir.join("policy.toml")
+    }
+
+    /// Returns the effective Git LFS backend base URL (`lfs.endpoint` preferred, falling back to `ci.bank_url`).
+    pub fn effective_lfs_endpoint(&self) -> Option<&str> {
+        self.lfs
+            .endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.ci.bank_url.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+
+    /// Returns the effective Git LFS cache namespace (`lfs.cache` preferred, falling back to `ci.bank_lfs_cache` or `"lfs"`).
+    pub fn effective_lfs_cache(&self) -> &str {
+        self.lfs
+            .cache
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.ci.bank_lfs_cache.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("lfs")
+    }
+
+    /// Returns the effective Git LFS token file path (`lfs.token_file` preferred, falling back to `ci.bank_token_file`).
+    pub fn effective_lfs_token_file(&self) -> Option<&Path> {
+        self.lfs
+            .token_file
+            .as_deref()
+            .or(self.ci.bank_token_file.as_deref())
+    }
+
+    /// Returns the effective Git LFS RFC 8693 token-exchange URL (`lfs.token_exchange_url` preferred, falling back to `ci.bank_token_exchange_url`).
+    pub fn effective_lfs_token_exchange_url(&self) -> Option<&str> {
+        self.lfs
+            .token_exchange_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.ci
+                    .bank_token_exchange_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+    }
+
+    /// Returns the effective Git LFS token-exchange audience (`lfs.token_audience` preferred, falling back to `ci.bank_token_audience` or `"bank"`).
+    pub fn effective_lfs_token_audience(&self) -> &str {
+        self.lfs
+            .token_audience
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.ci
+                    .bank_token_audience
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("bank")
+    }
+
+    /// Returns whether Git LFS batch requests should be proxied with an upstream bearer token rather than redirected.
+    pub fn lfs_proxy_enabled(&self) -> bool {
+        self.effective_lfs_token_file().is_some()
+            || self.effective_lfs_token_exchange_url().is_some()
+    }
+
+    /// Loads an optional static Git LFS bearer/subject token honoring `$CREDENTIALS_DIRECTORY`.
+    pub fn load_lfs_token(&self) -> Result<Option<String>> {
+        if let Some(path) = self.effective_lfs_token_file() {
+            let secret = oath::config::load_secret_file(path, "lfs.token_file")
+                .map_err(|e| crate::error::VecoError::InvalidInput(e.to_string()))?;
+            return Ok(Some(secret.to_string()));
+        }
+        Ok(None)
     }
 }
 
