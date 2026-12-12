@@ -269,6 +269,7 @@ pub struct JwtEngine {
     jwks_url: Option<String>,
     jwks_refresh_secs: u64,
     revocations_url: Option<String>,
+    revocations_bearer_token_file: Option<PathBuf>,
     revocation_webhook_secret_file: Option<PathBuf>,
 }
 
@@ -286,6 +287,7 @@ impl JwtEngine {
                 jwks_url: None,
                 jwks_refresh_secs: 300,
                 revocations_url: None,
+                revocations_bearer_token_file: None,
                 revocation_webhook_secret_file: None,
             });
         };
@@ -364,6 +366,7 @@ impl JwtEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
+            revocations_bearer_token_file: cfg.revocations_bearer_token_file.clone(),
             revocation_webhook_secret_file: cfg.revocation_webhook_secret_file.clone(),
         })
     }
@@ -400,11 +403,12 @@ impl JwtEngine {
         if let Some(ref revocations_url) = self.revocations_url {
             let ledger = self.ledger.clone();
             let cursor_path = self.ledger.revocation_cursor_path();
-            let cfg = oath::revocation::RevocationPollerConfig {
-                url: revocations_url.clone(),
-                bearer_token: None,
-                interval: std::time::Duration::from_secs(60),
-            };
+            let cfg = oath::revocation::RevocationPollerConfig::new(
+                revocations_url.clone(),
+                None,
+                self.revocations_bearer_token_file.clone(),
+                std::time::Duration::from_secs(60),
+            );
             handles.push(oath::revocation::spawn_revocation_poller_with_cursor(
                 cfg,
                 Some(cursor_path),
@@ -587,7 +591,7 @@ pub fn keygen_mldsa65() -> (String, String) {
 mod tests {
     use std::fs;
 
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use oath::golden::{
         GOLDEN_HS512_KEY_HEX, GOLDEN_HS512_TOKEN, GOLDEN_MLDSA65_PK_B64, GOLDEN_MLDSA65_SEED_HEX,
         GOLDEN_MLDSA65_TOKEN,

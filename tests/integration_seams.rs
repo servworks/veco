@@ -766,6 +766,7 @@ async fn generic_s3_sigv4_backup_upload() {
         secret_key_file: Some(sk_path),
         credentials_url: None,
         token_file: None,
+        ..Default::default()
     };
 
     let uri = upload_backup_to_s3(&s3_cfg, &backup_path, &report.sha256)

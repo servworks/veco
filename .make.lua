@@ -181,9 +181,8 @@ make.alias("b", "build")
 
 make.recipe{
   name = "run",
-  desc = "run a development example: --example NAME",
-  params = { { "--example", desc = "which example to run", default = EXAMPLE } },
-  run = function(a) sh.cargo("run", "--example", a.example or EXAMPLE) end,
+  desc = "run veco CLI or serve",
+  run = function() sh.cargo("run", "--", "--help") end,
 }
 make.alias("r", "run")
 

@@ -61,6 +61,8 @@ let
           jwks_url = cfg.auth.token.jwksUrl;
         } // lib.optionalAttrs (cfg.auth.token.revocationsUrl != null) {
           revocations_url = cfg.auth.token.revocationsUrl;
+        } // lib.optionalAttrs (cfg.auth.token.revocationsBearerTokenFile != null) {
+          revocations_bearer_token_file = toString cfg.auth.token.revocationsBearerTokenFile;
         } // lib.optionalAttrs (cfg.auth.token.revocationWebhookSecretFile != null) {
           revocation_webhook_secret_file = toString cfg.auth.token.revocationWebhookSecretFile;
         } // lib.optionalAttrs (cfg.auth.token.issuer != null) {
@@ -169,12 +171,18 @@ let
           credentials_url = cfg.backup.s3.credentialsUrl;
         } // lib.optionalAttrs (cfg.backup.s3.tokenFile != null) {
           token_file = toString cfg.backup.s3.tokenFile;
+        } // lib.optionalAttrs (cfg.backup.s3.encryptionKeyFile != null) {
+          encryption_key_file = toString cfg.backup.s3.encryptionKeyFile;
+        } // lib.optionalAttrs (cfg.backup.s3.retentionCount != null) {
+          retention_count = cfg.backup.s3.retentionCount;
         };
       };
 
       maint = {
         gc_interval_hours = cfg.maint.gcIntervalHours;
         trash_prune_interval_hours = cfg.maint.trashPruneIntervalHours;
+      } // lib.optionalAttrs (cfg.maint.backupIntervalHours != null) {
+        backup_interval_hours = cfg.maint.backupIntervalHours;
       };
     } cfg.extraSettings
   );
@@ -203,8 +211,14 @@ in
 
     reposDir = lib.mkOption {
       type = lib.types.path;
-      default = "/srv/gitea/repositories";
+      default = "/var/lib/veco/repositories";
       description = "Root directory for plain bare Git repositories in nested folders.";
+    };
+
+    logFormat = lib.mkOption {
+      type = lib.types.enum [ "pretty" "json" ];
+      default = "pretty";
+      description = "Structured log output format for veco (sets VECO_LOG_FORMAT).";
     };
 
     stateDir = lib.mkOption {
@@ -357,6 +371,11 @@ in
           type = lib.types.nullOr lib.types.str;
           default = null;
           description = "Optional upstream revocation feed URL polled periodically.";
+        };
+        revocationsBearerTokenFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional runtime path outside /nix/store to Bearer token file for revocationsUrl.";
         };
         revocationWebhookSecretFile = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
@@ -642,6 +661,16 @@ in
           default = null;
           description = "Optional runtime path outside /nix/store to bearer token file for credentialsUrl.";
         };
+        encryptionKeyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional runtime path outside /nix/store to 32-byte AES-256-GCM key file for encrypted backups.";
+        };
+        retentionCount = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.unsigned;
+          default = null;
+          description = "Optional maximum number of backups to retain under the prefix.";
+        };
       };
     };
 
@@ -679,6 +708,12 @@ in
         default = 12;
         description = "Hours between expired trash cleanup passes.";
       };
+
+      backupIntervalHours = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.unsigned;
+        default = null;
+        description = "Optional hours between scheduled S3 backup uploads.";
+      };
     };
 
     credentials = lib.mkOption {
@@ -706,6 +741,7 @@ in
           cfg.auth.token.hs512SecretFile
           cfg.auth.token.mldsa65SecretFile
           cfg.auth.token.hs256SecretFile
+          cfg.auth.token.revocationsBearerTokenFile
           cfg.auth.token.revocationWebhookSecretFile
           cfg.auth.proxy.proxySecretFile
           cfg.radicle.passphraseFile
@@ -716,6 +752,7 @@ in
           cfg.backup.s3.accessKeyFile
           cfg.backup.s3.secretKeyFile
           cfg.backup.s3.tokenFile
+          cfg.backup.s3.encryptionKeyFile
         ];
         message = "services.veco secret file paths (*SecretFile, passphraseFile, sshKeyFile, environmentFile) must be absolute runtime paths outside /nix/store/.";
       }
@@ -729,6 +766,25 @@ in
     };
 
     users.groups.${cfg.group} = { };
+
+    environment.systemPackages = [
+      cfg.package
+      (pkgs.writeShellScriptBin "veco-admin" ''
+        io_flag="--pipe"
+        if [ -t 0 ] && [ -t 1 ]; then
+          io_flag="--pty"
+        fi
+        exec systemd-run \
+          "$io_flag" \
+          --quiet --wait --collect --service-type=exec \
+          -p User=${lib.escapeShellArg cfg.user} -p Group=${lib.escapeShellArg cfg.group} \
+          -p ReadWritePaths=${lib.escapeShellArg (toString cfg.stateDir)} \
+          -p ReadWritePaths=${lib.escapeShellArg (toString cfg.reposDir)} \
+          --setenv=VECO_SERVER_CONFIG=${lib.escapeShellArg "${configToml}"} \
+          ${lib.concatMapStringsSep " " (c: "-p LoadCredential=${lib.escapeShellArg c}") (lib.mapAttrsToList (n: p: "${n}:${p}") cfg.credentials)} \
+          -- ${cfg.package}/bin/veco admin "$@"
+      '')
+    ];
 
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0750 ${cfg.user} ${cfg.group} -"
@@ -758,6 +814,7 @@ in
 
       environment = {
         VECO_SERVER_CONFIG = "${configToml}";
+        VECO_LOG_FORMAT = cfg.logFormat;
         RAD_HOME = toString cfg.radicle.home;
       };
 

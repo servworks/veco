@@ -4,8 +4,8 @@ repos_dir = "/var/lib/veco/repos"
 state_dir = "/var/lib/veco/state"
 
 [server]
-http_listen = "127.0.0.1:7777"
-ssh_listen = "0.0.0.0:2222"
+http_addr = "127.0.0.1:7777"
+ssh_addr = "0.0.0.0:2222"
 unix_socket = "/var/lib/veco/state/veco.sock"
 ssh_host_key = "/var/lib/veco/state/ssh_host_ed25519_key"
 
@@ -14,6 +14,11 @@ ssh_host_key = "/var/lib/veco/state/ssh_host_ed25519_key"
 # mldsa65-secret-file = "/run/credentials/veco.service/token-mldsa65"
 # mldsa65-pubkey-file = "/etc/veco/token-mldsa65.pub"
 # hs256-secret-file = "/run/credentials/veco.service/token-hs256"
+# jwks-url = "https://auth.servworks.dev/.well-known/servworks-pq-jwks.json"
+# jwks-refresh-secs = 300
+# revocations-url = "https://auth.servworks.dev/api/v1/revocations"
+# revocations-bearer-token-file = "/run/credentials/veco.service/revocations-token"
+# revocation-webhook-secret-file = "/run/credentials/veco.service/revocation-webhook-secret"
 # issuer = "https://auth.servworks.dev/"
 audience = "veco"
 require-registered-jti = false

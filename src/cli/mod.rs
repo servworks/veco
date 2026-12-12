@@ -170,6 +170,7 @@ pub enum Command {
     /// Stream real-time ACL-filtered server events (`veco events tail`).
     Events(ops::EventsCmd),
     /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `elvish`, `powershell`).
+    #[command(alias = "gen-completions")]
     Completions {
         /// Target shell.
         shell: clap_complete::Shell,
@@ -305,7 +306,7 @@ pub enum AdminTokenAction {
         #[arg(long)]
         alg: Option<String>,
         /// Token lifetime (e.g. `30d`, `24h`, `60m`, `3600s`).
-        #[arg(long, default_value = "30d")]
+        #[arg(long, alias = "ttl", default_value = "30d")]
         validity: String,
         /// Grant global administrator privileges (`admin: true`).
         #[arg(long)]
@@ -317,7 +318,7 @@ pub enum AdminTokenAction {
         #[arg(long = "repo")]
         repos: Vec<String>,
         /// Audience claim entry (repeatable, defaults to server audience or `veco`).
-        #[arg(long = "aud")]
+        #[arg(long = "aud", alias = "audience")]
         aud: Vec<String>,
         /// Optional issuer claim override.
         #[arg(long)]
