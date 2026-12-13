@@ -55,16 +55,16 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          nix develop --impure --command bash -c '
+          nix develop --command bash -c '
             set -euo pipefail
-            cargo package --allow-dirty'
+            cargo build --release --locked --bin veco'
 
       - name: Package
         run: |
           set -euo pipefail
           stage="out/${{ steps.meta.outputs.name }}"
           mkdir -p "$stage"
-            cp target/package/*.crate "$stage/"
+          cp target/release/veco "$stage/"
           cp README.md LICENSE CHANGELOG.md "$stage/" 2>/dev/null || true
           tar -czf "${stage}.tar.gz" -C out "${{ steps.meta.outputs.name }}"
           ( cd out && sha256sum "${{ steps.meta.outputs.name }}.tar.gz" \

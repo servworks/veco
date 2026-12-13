@@ -8,6 +8,7 @@ let
   };
   nativeBuildInputs = [
     pkgs.buildPackages.pkg-config
+    pkgs.buildPackages.cmake
     pkgs.installShellFiles
   ];
   buildInputs = [ ];
