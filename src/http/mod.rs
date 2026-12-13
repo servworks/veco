@@ -154,9 +154,7 @@ impl AppState {
             archive_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARCHIVES)),
             sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_SUBSCRIBERS)),
             lfs_exchanger,
-            lfs_caller_cache: Arc::new(tokio::sync::RwLock::new(
-                std::collections::HashMap::new(),
-            )),
+            lfs_caller_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         })
     }
 
@@ -423,9 +421,7 @@ async fn readyz_handler(State(state): State<AppState>) -> Response {
 
 async fn api_timeout_middleware(req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path();
-    if path.ends_with("/-/archive")
-        || (path.contains("/releases/") && path.ends_with("/assets"))
-    {
+    if path.ends_with("/-/archive") || (path.contains("/releases/") && path.ends_with("/assets")) {
         return next.run(req).await;
     }
     match tokio::time::timeout(Duration::from_secs(API_REQUEST_TIMEOUT_SECS), next.run(req)).await {

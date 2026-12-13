@@ -39,6 +39,7 @@
               clippy
               rust-analyzer
               pkg-config
+              cmake
               git
               openssh
               jq
