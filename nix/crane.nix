@@ -22,7 +22,7 @@ let
 in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
-    doCheck = false;
+    doCheck = true;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd veco \
         --bash <($out/bin/veco completions bash) \

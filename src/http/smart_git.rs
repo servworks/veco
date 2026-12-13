@@ -634,20 +634,40 @@ async fn proxy_lfs_batch_request(
             }
         };
         let audience = state.config.effective_lfs_token_audience();
-        let exchanger = match oath::client::TokenExchanger::new(
-            exchange_url.trim(),
-            subject_token,
-            audience,
-            None,
-        ) {
-            Ok(ex) => ex,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    format!("LFS token exchange init failed: {e}"),
-                )
-                    .into_response();
+        let cache_key = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(exchange_url.trim().as_bytes());
+            h.update([0]);
+            h.update(audience.as_bytes());
+            h.update([0]);
+            h.update(subject_token.as_bytes());
+            hex::encode(h.finalize())
+        };
+        let exchanger = if let Some(cached) = state.lfs_caller_cache.read().await.get(&cache_key) {
+            cached.clone()
+        } else {
+            let created = match oath::client::TokenExchanger::new(
+                exchange_url.trim(),
+                subject_token,
+                audience,
+                None,
+            ) {
+                Ok(ex) => std::sync::Arc::new(ex),
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        format!("LFS token exchange init failed: {e}"),
+                    )
+                        .into_response();
+                }
+            };
+            let mut guard = state.lfs_caller_cache.write().await;
+            if guard.len() >= 256 {
+                guard.clear();
             }
+            guard.insert(cache_key, created.clone());
+            created
         };
         match exchanger.get_token().await {
             Ok(tok) => tok,

@@ -93,6 +93,10 @@ pub struct AppState {
     pub sse_semaphore: Arc<Semaphore>,
     /// Optional RFC 8693 token exchanger for proxying Git LFS batch requests.
     pub lfs_exchanger: Option<Arc<oath::client::TokenExchanger>>,
+    /// Bounded cache of per-caller RFC 8693 token exchangers for LFS proxy requests.
+    pub lfs_caller_cache: Arc<
+        tokio::sync::RwLock<std::collections::HashMap<String, Arc<oath::client::TokenExchanger>>>,
+    >,
 }
 
 const MAX_CONCURRENT_GIT_PROCS: usize = 64;
@@ -150,6 +154,9 @@ impl AppState {
             archive_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARCHIVES)),
             sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_SUBSCRIBERS)),
             lfs_exchanger,
+            lfs_caller_cache: Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
         })
     }
 
@@ -351,6 +358,10 @@ fn authenticate_bearer_or_pat(token: String, state: &AppState) -> Result<AuthCon
 
 /// Builds the complete Axum router combining `/health`, `/healthz`, `/readyz`, `/metrics`, `/api/v1/auth/*`, `/api/v1/veco/*`, `/api/v1/*`, and Smart HTTP Git fallback.
 pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
+    let compat_api = api_compat::router()
+        .layer(middleware::from_fn(api_timeout_middleware))
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024));
+
     let json_api = Router::new()
         .route("/health", get(healthz_handler))
         .route("/healthz", get(healthz_handler))
@@ -358,13 +369,13 @@ pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
         .route("/metrics", get(metrics::metrics_handler))
         .merge(api_auth::router())
         .merge(api_veco::router())
-        .merge(api_compat::router())
         .layer(middleware::from_fn(api_timeout_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024));
 
     Router::new()
         .merge(api_veco::sse_router())
         .merge(json_api)
+        .merge(compat_api)
         .fallback(smart_git_fallback)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -411,7 +422,10 @@ async fn readyz_handler(State(state): State<AppState>) -> Response {
 }
 
 async fn api_timeout_middleware(req: Request<Body>, next: Next) -> Response {
-    if req.uri().path().ends_with("/-/archive") {
+    let path = req.uri().path();
+    if path.ends_with("/-/archive")
+        || (path.contains("/releases/") && path.ends_with("/assets"))
+    {
         return next.run(req).await;
     }
     match tokio::time::timeout(Duration::from_secs(API_REQUEST_TIMEOUT_SECS), next.run(req)).await {
@@ -516,7 +530,11 @@ async fn rate_limit_and_metrics_middleware(
             .into_response();
     }
 
-    let resp = next.run(req).await;
+    let trace_ctx = oath::observability::TraceContext::from_headers_or_new(req.headers());
+    let mut resp = next.run(req).await;
+    if let Ok(tp) = HeaderValue::from_str(&trace_ctx.to_header_value()) {
+        resp.headers_mut().insert("traceparent", tp);
+    }
     if !via_unix.0
         && resp.status() == StatusCode::UNAUTHORIZED
         && (had_auth_header || had_proxy_secret_header || is_auth_exchange_path)

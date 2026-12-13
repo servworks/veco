@@ -338,25 +338,40 @@ impl CiEngine {
 
         let status = resp.status();
         let ok = status.is_success();
-        let run_id = if ok {
-            resp.json::<serde_json::Value>().await.ok().and_then(|v| {
-                v.get("run_id")
-                    .or_else(|| v.get("id"))
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(ToOwned::to_owned)
-            })
+        let (run_id, runs_url) = if ok {
+            resp.json::<serde_json::Value>()
+                .await
+                .ok()
+                .map(|v| {
+                    let rid = v
+                        .get("run_id")
+                        .or_else(|| v.get("id"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned);
+                    let rurl = v
+                        .get("runs_url")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned);
+                    (rid, rurl)
+                })
+                .unwrap_or((None, None))
         } else {
-            None
+            (None, None)
         };
         if ok {
-            let run_ref = run_id.as_deref().unwrap_or(commit);
+            let target_url = match (run_id, runs_url) {
+                (Some(rid), _) => format!("{base}/runs/{rid}"),
+                (None, Some(url)) => url,
+                (None, None) => format!("{base}/repos/{}/runs", repo_path.canonical()),
+            };
             let _ = self.record_status(
                 repo_path,
                 commit,
                 "cast",
                 "pending",
-                Some(format!("{base}/runs/{run_ref}")),
+                Some(target_url),
                 "triggered by veco",
             );
         }

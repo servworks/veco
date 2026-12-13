@@ -93,6 +93,9 @@ pub struct TokenAuthConfig {
     /// Optional upstream revocation feed URL polled periodically (`GET {url}?since=<ts>`).
     #[serde(default, alias = "revocations-url")]
     pub revocations_url: Option<String>,
+    /// Optional path to Bearer token file sent when polling `revocations_url`.
+    #[serde(default, alias = "revocations-bearer-token-file")]
+    pub revocations_bearer_token_file: Option<PathBuf>,
     /// Optional path to shared HMAC-SHA256 secret file verifying `X-Oath-Signature-256` on `POST /api/v1/internal/revocations`.
     #[serde(default, alias = "revocation-webhook-secret-file")]
     pub revocation_webhook_secret_file: Option<PathBuf>,
@@ -119,6 +122,7 @@ impl Default for TokenAuthConfig {
             jwks_url: None,
             jwks_refresh_secs: default_jwks_refresh_secs(),
             revocations_url: None,
+            revocations_bearer_token_file: None,
             revocation_webhook_secret_file: None,
             issuer: None,
             audience: None,
@@ -573,6 +577,12 @@ pub struct S3BackupConfig {
     /// Optional file containing the Bearer token sent to `credentials_url` (resolved via `$CREDENTIALS_DIRECTORY`).
     #[serde(alias = "token-file")]
     pub token_file: Option<PathBuf>,
+    /// Optional 32-byte AES-256-GCM key file for client-side backup encryption.
+    #[serde(alias = "encryption-key-file")]
+    pub encryption_key_file: Option<PathBuf>,
+    /// Optional maximum number of backups to retain under the prefix.
+    #[serde(alias = "retention-count")]
+    pub retention_count: Option<usize>,
 }
 
 impl Default for S3BackupConfig {
@@ -587,22 +597,38 @@ impl Default for S3BackupConfig {
             secret_key_file: None,
             credentials_url: None,
             token_file: None,
+            encryption_key_file: None,
+            retention_count: None,
         }
     }
 }
 
 impl S3BackupConfig {
-    /// Validates endpoint, bucket, and optional credentials exchange URL.
+    /// Converts into `oath::s3::S3Config`.
+    pub fn to_oath_config(&self) -> oath::s3::S3Config {
+        oath::s3::S3Config {
+            endpoint: self.endpoint.clone(),
+            bucket: self.bucket.clone(),
+            prefix: self.prefix.clone(),
+            region: self.region.clone(),
+            force_path_style: self.force_path_style,
+            access_key_file: self.access_key_file.clone(),
+            secret_key_file: self.secret_key_file.clone(),
+            credentials_url: self.credentials_url.clone(),
+            token_file: self.token_file.clone(),
+            encryption_key_file: self.encryption_key_file.clone(),
+            retention_count: self.retention_count,
+        }
+    }
+
+    /// Validates endpoint, bucket, and credentials configuration.
     pub fn validate(&self) -> Result<()> {
-        if !self.endpoint.trim().is_empty() {
-            validate_service_base_url("backup.s3.endpoint", &self.endpoint)?;
+        if self.endpoint.trim().is_empty() && self.bucket.trim().is_empty() {
+            return Ok(());
         }
-        if let Some(ref url) = self.credentials_url
-            && !url.trim().is_empty()
-        {
-            validate_service_base_url("backup.s3.credentials_url", url)?;
-        }
-        Ok(())
+        self.to_oath_config()
+            .validate()
+            .map_err(|e| crate::error::VecoError::InvalidInput(e.to_string()))
     }
 }
 
@@ -646,6 +672,8 @@ pub struct MaintConfig {
     pub gc_interval_hours: u64,
     /// Hours between expired trash cleanup passes.
     pub trash_prune_interval_hours: u64,
+    /// Optional hours between scheduled verified S3 backup uploads.
+    pub backup_interval_hours: Option<u64>,
 }
 
 impl Default for VecoConfig {
@@ -734,6 +762,7 @@ impl Default for MaintConfig {
         Self {
             gc_interval_hours: 24,
             trash_prune_interval_hours: 12,
+            backup_interval_hours: None,
         }
     }
 }
