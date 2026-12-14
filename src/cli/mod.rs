@@ -962,7 +962,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Token(cmd) => handle_token(cmd, &store, &auth, cli.json),
         Command::DeployKey(cmd) => handle_deploy_key(cmd, &store, &auth, cli.json),
         Command::Org(cmd) => handle_org(cmd, &store, cli.json),
-        Command::Repo(cmd) => handle_repo(cmd, &store, &repos, &actor, cli.json),
+        Command::Repo(cmd) => handle_repo(cmd, &cfg, &store, &repos, &actor, cli.json),
         Command::Folder(cmd) => handle_folder(cmd, &repos, cli.json),
         Command::Acl(cmd) => acl::handle_acl(cmd, &cfg, &store, cli.json),
         Command::Tree(args) => git::handle_tree(args, &cfg, cli.json),
@@ -1602,6 +1602,7 @@ fn handle_org(cmd: OrgCmd, store: &StateStore, json: bool) -> Result<()> {
 
 fn handle_repo(
     cmd: RepoCmd,
+    cfg: &VecoConfig,
     store: &StateStore,
     repos: &RepoManager,
     actor: &str,
@@ -1749,6 +1750,11 @@ fn handle_repo(
                         String::from_utf8_lossy(&out.stderr).trim()
                     )));
                 }
+            }
+            if private && (rec.radicle.published || rec.radicle.rid.is_some() || rec.rid.is_some())
+            {
+                let _ =
+                    crate::radicle::RadicleEngine::new(cfg.clone(), store.clone()).unpublish(&rp);
             }
             let updated = store.update_repo(rec.uuid, |r| {
                 if let Some(ref d) = description {

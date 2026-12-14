@@ -1301,7 +1301,8 @@ impl StateStore {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
                 let bytes = fs::read(&path)?;
-                let rec: RepoRecord = serde_json::from_slice(&bytes)?;
+                let mut rec: RepoRecord = serde_json::from_slice(&bytes)?;
+                enforce_private_radicle_invariant(&mut rec);
                 repos.push(rec);
             }
         }
@@ -1317,7 +1318,9 @@ impl StateStore {
             return Ok(None);
         }
         let bytes = fs::read(&path)?;
-        Ok(Some(serde_json::from_slice(&bytes)?))
+        let mut rec: RepoRecord = serde_json::from_slice(&bytes)?;
+        enforce_private_radicle_invariant(&mut rec);
+        Ok(Some(rec))
     }
 
     /// Fetches a repository record by path (normalizes `.git` and `.wiki` to parent repo).
@@ -1344,7 +1347,7 @@ impl StateStore {
     }
 
     /// Saves a new repository record, rejecting case-insensitive path collisions.
-    pub fn insert_repo(&self, record: RepoRecord) -> Result<RepoRecord> {
+    pub fn insert_repo(&self, mut record: RepoRecord) -> Result<RepoRecord> {
         let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "repos"))?;
         let existing = self.list_repos_unlocked()?;
         let lower = record.path.to_ascii_lowercase();
@@ -1357,6 +1360,7 @@ impl StateStore {
                 record.path
             )));
         }
+        enforce_private_radicle_invariant(&mut record);
         write_json_atomic(&self.repo_meta_path(record.uuid), &record, false)?;
         Ok(record)
     }
@@ -1374,6 +1378,7 @@ impl StateStore {
         let mut record: RepoRecord = serde_json::from_slice(&fs::read(&path)?)?;
         let old_path = record.path.clone();
         f(&mut record)?;
+        enforce_private_radicle_invariant(&mut record);
         if !record.path.eq_ignore_ascii_case(&old_path) {
             let new_lower = record.path.to_ascii_lowercase();
             let all = self.list_repos_unlocked()?;
@@ -1471,6 +1476,16 @@ impl StateStore {
     }
 }
 
+fn enforce_private_radicle_invariant(record: &mut RepoRecord) {
+    if record.private {
+        record.rid = None;
+        record.radicle.published = false;
+        record.radicle.rid = None;
+        record.radicle.delegates.clear();
+        record.radicle.last_sync_at = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1543,5 +1558,62 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(store.list_users().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn private_repo_clears_all_radicle_state() {
+        let tmp = tempdir().unwrap();
+        let store = StateStore::open(tmp.path()).unwrap();
+        let now = Utc::now();
+        let uuid = Uuid::new_v4();
+        let mut rec = RepoRecord {
+            uuid,
+            path: "alice/secret".into(),
+            rid: Some("rad:z3gqcJUoA1n9HaHKufZs5FCSGgv5".into()),
+            private: true,
+            archived: false,
+            description: String::new(),
+            default_branch: "main".into(),
+            topics: Vec::new(),
+            stars: Vec::new(),
+            watchers: Vec::new(),
+            forked_from: None,
+            has_wiki: false,
+            webhooks: Vec::new(),
+            mirrors: Vec::new(),
+            radicle: RadicleRepoConfig {
+                published: true,
+                rid: Some("rad:z3gqcJUoA1n9HaHKufZs5FCSGgv5".into()),
+                delegates: vec!["did:key:z6Mktest".into()],
+                last_sync_at: Some(now),
+            },
+            ci_statuses: Vec::new(),
+            release_links: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        let saved = store.insert_repo(rec.clone()).unwrap();
+        assert!(!saved.radicle.published);
+        assert!(saved.radicle.rid.is_none());
+        assert!(saved.rid.is_none());
+        assert!(saved.radicle.delegates.is_empty());
+
+        rec.uuid = Uuid::new_v4();
+        rec.path = "alice/public-then-private".into();
+        rec.private = false;
+        let pub_saved = store.insert_repo(rec).unwrap();
+        assert!(pub_saved.radicle.published);
+
+        let now_priv = store
+            .update_repo(pub_saved.uuid, |r| {
+                r.private = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(now_priv.private);
+        assert!(!now_priv.radicle.published);
+        assert!(now_priv.radicle.rid.is_none());
+        assert!(now_priv.rid.is_none());
+        assert!(now_priv.radicle.delegates.is_empty());
     }
 }

@@ -169,9 +169,10 @@ impl RadicleEngine {
             .get_repo_by_path(&parent)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
 
-        if rec.private && !self.config.radicle.allow_private_publish {
+        if rec.private {
             return Err(VecoError::Forbidden(
-                "refusing to publish private repository to Radicle P2P (public repositories only; local native COBs remain available without P2P)".into(),
+                "private repositories cannot be published to Radicle (public repositories only)"
+                    .into(),
             ));
         }
 
@@ -245,9 +246,9 @@ impl RadicleEngine {
             .store
             .get_repo_by_path(&parent)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
-        if rec.private && !self.config.radicle.allow_private_publish {
+        if rec.private {
             return Err(VecoError::Forbidden(
-                "refusing to sync private repository to Radicle P2P".into(),
+                "private repositories cannot be synced to Radicle".into(),
             ));
         }
         let rid_str = rec
@@ -428,7 +429,7 @@ impl RadicleEngine {
                 };
                 if let Ok(Some(rec)) = self.store.get_repo_by_uuid(repo_uuid)
                     && rec.radicle.published
-                    && (!rec.private || self.config.radicle.allow_private_publish)
+                    && !rec.private
                     && let Ok(rp) = RepoPath::parse(&rec.path)
                 {
                     let eng = self.clone();
@@ -467,13 +468,13 @@ fn init_radicle_repository(
     let project = Project::new(proj_name, description, branch_name)
         .map_err(|errs| VecoError::Radicle(format!("invalid Radicle project payload: {errs:?}")))?;
 
+    if rec.private {
+        return Err(VecoError::Forbidden(
+            "private repositories cannot be initialized in Radicle".into(),
+        ));
+    }
     let local_did = Did::from(profile.public_key);
-    let visibility = if rec.private {
-        Visibility::private([local_did])
-    } else {
-        Visibility::Public
-    };
-    let doc = Doc::initial(project, local_did, visibility);
+    let doc = Doc::initial(project, local_did, Visibility::Public);
     let (stored, identity_oid) = RadRepository::init(&doc, &profile.storage, signer)
         .map_err(|e| VecoError::Radicle(format!("failed to initialize Radicle repository: {e}")))?;
 
