@@ -2416,6 +2416,11 @@ async fn repo_ops_post(
                     .into());
                 }
             }
+            if body.get("private").and_then(Value::as_bool) == Some(true)
+                && (rec.radicle.published || rec.radicle.rid.is_some() || rec.rid.is_some())
+            {
+                let _ = state.radicle.unpublish(&rp);
+            }
             let updated = state.store.update_repo(rec.uuid, |r| {
                 if let Some(desc) = body.get("description").and_then(Value::as_str) {
                     r.description = desc.to_string();

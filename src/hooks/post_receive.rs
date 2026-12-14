@@ -104,6 +104,10 @@ pub async fn record_post_receive_with_options(
     }
 
     if let (Some(priv_flag), Some(rec)) = (private_override, &repo_rec) {
+        if priv_flag && (rec.radicle.published || rec.radicle.rid.is_some() || rec.rid.is_some()) {
+            let _ =
+                crate::radicle::RadicleEngine::new(cfg.clone(), store.clone()).unpublish(&parent);
+        }
         store.update_repo(rec.uuid, |r| {
             r.private = priv_flag;
             Ok(())
