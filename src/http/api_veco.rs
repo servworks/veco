@@ -27,11 +27,13 @@ use crate::git::highlight::highlight_source;
 use crate::git::lang::LanguageRegistry;
 use crate::git::merge::MergeStrategy;
 use crate::git::read::{
-    blame_file, compare_revs, diff_revs, get_commit_detail, list_branches, list_commits, list_tags,
-    list_tree, read_blob,
+    aggregate_activity_heatmap, blame_file, build_commit_graph, build_repo_pulse,
+    build_treemap_with_registry, compare_revs, diff_revs, get_commit_detail, list_branches,
+    list_commits, list_tags, list_tree, read_blob,
 };
 use crate::git::search::{SearchOptions, SearchTarget, search_repos};
 use crate::git::summary::build_repo_summary_with_registry;
+use crate::git::symbols::extract_symbols_with_registry;
 use crate::git::write::{
     CommitAuthor, FileWriteRequest, create_branch, create_release, create_tag, delete_branch,
     delete_file_in_bare_repo, delete_release, delete_tag, list_releases, wiki_delete, wiki_get,
@@ -116,6 +118,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/veco/acl/audit", get(acl_audit))
         .route("/api/v1/veco/search", get(code_search))
+        .route("/api/v1/veco/activity/heatmap", get(activity_heatmap))
         .route("/api/v1/veco/rad/status", get(rad_status))
         .route("/api/v1/veco/rad/seeds", get(rad_seeds))
         .route("/api/v1/veco/rad/nid", get(rad_nid))
@@ -1497,6 +1500,81 @@ async fn code_search(
     Ok(Json(serde_json::to_value(hits)?))
 }
 
+#[derive(Deserialize, Default)]
+struct ActivityHeatmapParams {
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    days: Option<u32>,
+}
+
+async fn activity_heatmap(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Query(params): Query<ActivityHeatmapParams>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    let policy = Policy::load_or_default(&state.config.policy_path())?;
+    let acl = AclEngine::new(policy, state.store.clone());
+
+    let owner_clean = params
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut candidate_repos = match owner_clean.as_deref() {
+        Some(ns) => state.store.list_repos_under(&NamespacePath::parse(ns)?)?,
+        None => state.store.list_repos()?,
+    };
+    candidate_repos.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+
+    let mut bare_dirs = Vec::new();
+    for rec in candidate_repos {
+        if bare_dirs.len() >= 30 {
+            break;
+        }
+        if let Ok(rp) = RepoPath::parse(&rec.path)
+            && acl
+                .evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: "repo:read".into(),
+                    path: rp.clone(),
+                    ref_name: None,
+                    repo: Some(rec),
+                })?
+                .allowed
+        {
+            let disk = rp.bare_disk_path(&state.config.repos_dir);
+            if disk.exists() {
+                bare_dirs.push(disk);
+            }
+        }
+    }
+
+    let days = params.days.unwrap_or(365).clamp(7, 365);
+    let owner_for_task = owner_clean.clone();
+    let heatmap = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::task::spawn_blocking(move || {
+            let mut dailies = Vec::with_capacity(bare_dirs.len());
+            for bare in &bare_dirs {
+                if let Ok(pulse) = build_repo_pulse(bare, None, days) {
+                    dailies.push(pulse.daily);
+                }
+            }
+            aggregate_activity_heatmap(owner_for_task, days, &dailies)
+        }),
+    )
+    .await
+    .map_err(|_| VecoError::ServiceUnavailable("activity heatmap timed out".into()))?
+    .map_err(|e| VecoError::Internal(format!("activity heatmap task failed: {e}")))?;
+
+    Ok(Json(serde_json::to_value(heatmap)?))
+}
+
 async fn rad_status(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
@@ -1623,6 +1701,10 @@ struct RepoOpQuery {
     name: Option<String>,
     #[serde(default)]
     highlight: Option<String>,
+    #[serde(default)]
+    revset: Option<String>,
+    #[serde(default)]
+    days: Option<u32>,
 }
 
 fn split_repo_op(rest: &str) -> Result<(RepoPath, &str)> {
@@ -1689,6 +1771,37 @@ async fn repo_ops_get(
             q.limit.unwrap_or(30).clamp(1, 500),
             q.skip.unwrap_or(0),
             q.path.as_deref(),
+        )?)
+        .into_response()),
+        "graph" => Ok(Json(build_commit_graph(
+            &bare,
+            q.rev.as_deref(),
+            q.limit.unwrap_or(100).clamp(1, 300),
+            q.revset.as_deref(),
+        )?)
+        .into_response()),
+        "symbols" => {
+            let file = q
+                .path
+                .as_deref()
+                .ok_or_else(|| VecoError::InvalidInput("missing ?path=<file>".into()))?;
+            let reg = LanguageRegistry::load(&state.config.state_dir)?;
+            Ok(Json(extract_symbols_with_registry(
+                &bare,
+                q.rev.as_deref(),
+                file,
+                &reg,
+            )?)
+            .into_response())
+        }
+        "treemap" => {
+            let reg = LanguageRegistry::load(&state.config.state_dir)?;
+            Ok(Json(build_treemap_with_registry(&bare, q.rev.as_deref(), &reg)?).into_response())
+        }
+        "pulse" => Ok(Json(build_repo_pulse(
+            &bare,
+            q.rev.as_deref(),
+            q.days.unwrap_or(365),
         )?)
         .into_response()),
         "commit" => {

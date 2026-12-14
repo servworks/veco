@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::acl::BranchRequirements;
 use crate::error::{Result, VecoError};
 use crate::git::merge::{MergeRequest, MergeResult, MergeStrategy, merge_branches};
-use crate::git::read::{CompareResult, compare_revs, open_gix, resolve_commit_oid};
+use crate::git::read::{
+    CompareResult, compare_revs, open_gix, read_commit_change_id, resolve_commit_oid,
+};
 use crate::git::write::{CommitAuthor, commit_tree, resolve_exact_ref, update_ref_cas};
 use crate::store::CiStatusRecord;
 
@@ -261,11 +263,21 @@ enum PatchOp {
         labels: Vec<String>,
         #[serde(default)]
         draft: bool,
+        #[serde(default)]
+        change_id: Option<String>,
     },
     Revision {
         base_oid: String,
         head_oid: String,
         description: String,
+    },
+    Stack {
+        #[serde(default)]
+        change_id: Option<String>,
+        #[serde(default)]
+        stack_id: Option<String>,
+        #[serde(default)]
+        stack_parent_change_id: Option<String>,
     },
     Comment {
         body: String,
@@ -329,6 +341,15 @@ pub struct Patch {
     pub updated_at: DateTime<Utc>,
     /// Current tip commit OID of this COB ref.
     pub cob_head_oid: String,
+    /// Jujutsu change ID of this patch's head commit, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+    /// Shared identifier grouping stacked patches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_id: Option<String>,
+    /// Parent patch's Jujutsu change ID when stacked on another patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_parent_change_id: Option<String>,
 }
 
 impl Patch {
@@ -560,11 +581,12 @@ impl CobStore {
                 VecoError::NotFound(format!("base branch not found: {}", req.base_branch))
             })?
             .to_string();
-        let head_oid = resolve_commit_oid(&repo, Some(&req.head_branch))?
-            .ok_or_else(|| {
+        let head_commit_id =
+            resolve_commit_oid(&repo, Some(&req.head_branch))?.ok_or_else(|| {
                 VecoError::NotFound(format!("head revision not found: {}", req.head_branch))
-            })?
-            .to_string();
+            })?;
+        let head_oid = head_commit_id.to_string();
+        let change_id = read_commit_change_id(&repo, head_commit_id);
 
         let op = PatchOp::Create {
             title: req.title.trim().to_string(),
@@ -575,6 +597,7 @@ impl CobStore {
             head_oid,
             labels: normalize_tags(req.labels.clone()),
             draft: req.draft,
+            change_id,
         };
         let root_oid = write_cob_commit(bare_dir, PATCH_TYPE_NAME, None, &op, &req.author)?;
         let full_ref = format!("refs/cobs/{PATCH_TYPE_NAME}/{root_oid}");
@@ -860,6 +883,30 @@ impl CobStore {
         )?;
         Self::get_patch(bare_dir, &patch.id)
     }
+
+    /// Updates Jujutsu `change_id` and stacked-change linkage metadata on a patch COB.
+    pub fn set_patch_stack(
+        bare_dir: &Path,
+        id_or_num: &str,
+        change_id: Option<String>,
+        stack_id: Option<String>,
+        stack_parent_change_id: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::Stack {
+                change_id,
+                stack_id,
+                stack_parent_change_id,
+            },
+            author,
+        )?;
+        Self::get_patch(bare_dir, &patch.id)
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1106,6 +1153,9 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
     let mut reviews = Vec::new();
     let mut comments = Vec::new();
     let mut merges = Vec::new();
+    let mut change_id: Option<String> = None;
+    let mut stack_id: Option<String> = None;
+    let mut stack_parent_change_id: Option<String> = None;
     let created_at = first.timestamp;
     let author = first.author.clone();
     let mut updated_at = created_at;
@@ -1122,6 +1172,7 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 head_oid: ho,
                 labels: ls,
                 draft,
+                change_id: cid,
             } => {
                 title = t;
                 description = d.clone();
@@ -1129,6 +1180,9 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 head_branch = hb;
                 base_oid = bo.clone();
                 head_oid = ho.clone();
+                if cid.is_some() {
+                    change_id = cid;
+                }
                 labels.extend(ls);
                 if draft {
                     state = PatchState::Draft;
@@ -1157,6 +1211,17 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     description: d,
                     created_at: ev.timestamp,
                 });
+            }
+            PatchOp::Stack {
+                change_id: cid,
+                stack_id: sid,
+                stack_parent_change_id: spid,
+            } => {
+                if cid.is_some() {
+                    change_id = cid;
+                }
+                stack_id = sid;
+                stack_parent_change_id = spid;
             }
             PatchOp::Comment {
                 body,
@@ -1204,6 +1269,13 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
         }
     }
 
+    if change_id.is_none()
+        && let Ok(repo) = open_gix(bare_dir)
+        && let Ok(Some(oid)) = resolve_commit_oid(&repo, Some(&head_oid))
+    {
+        change_id = read_commit_change_id(&repo, oid);
+    }
+
     Ok(Patch {
         id: root_id.to_string(),
         short_id: root_id.chars().take(7).collect(),
@@ -1224,6 +1296,9 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
         created_at,
         updated_at,
         cob_head_oid: tip_oid.to_string(),
+        change_id,
+        stack_id,
+        stack_parent_change_id,
     })
 }
 

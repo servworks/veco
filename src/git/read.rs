@@ -1,14 +1,15 @@
 //! Pure-Rust `gix` bare-repository read operations (branches, tags, commits, trees, blobs, diffs, blame).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc};
 use gix::bstr::ByteSlice;
 use gix::object::tree::EntryKind;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VecoError};
+use crate::git::lang::{GitAttributesRules, LanguageRegistry};
 
 /// Branch summary returned by `list_branches`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +59,20 @@ pub struct CommitInfo {
     /// Short 7-char SHA prefix.
     pub short_oid: String,
     /// Parent commit SHAs.
+    #[serde(default)]
     pub parents: Vec<String>,
+    /// Normalized Jujutsu reverse-hex change ID, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+    /// Shortest unique change ID prefix length among returned commits (min 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id_prefix_len: Option<usize>,
+    /// Whether this commit's tree matches its first parent (or empty tree for root).
+    #[serde(default)]
+    pub is_empty: bool,
+    /// Whether this commit carries Jujutsu conflict metadata or `.jjconflict` entries.
+    #[serde(default)]
+    pub has_conflict: bool,
     /// Author name.
     pub author_name: String,
     /// Author email.
@@ -280,7 +294,10 @@ pub fn list_branches(bare_dir: &Path) -> Result<Vec<BranchInfo>> {
         let Ok(commit) = r.peel_to_commit() else {
             continue;
         };
-        let info = commit_to_info(&commit)?;
+        let mut info = commit_to_info(&commit)?;
+        if let Some(ref cid) = info.change_id {
+            info.change_id_prefix_len = Some(4.min(cid.len()));
+        }
         let is_default = head_target.as_deref() == Some(full_ref.as_str());
         branches.push(BranchInfo {
             name,
@@ -393,6 +410,7 @@ pub fn list_commits(
 
     let mut out = Vec::new();
     let mut skipped = 0usize;
+    let mut conflict_cache: HashMap<gix::ObjectId, bool> = HashMap::new();
     let normalized_filter = path_filter
         .map(|p| p.trim_matches('/').to_string())
         .filter(|p| !p.is_empty());
@@ -414,11 +432,12 @@ pub fn list_commits(
             continue;
         }
 
-        out.push(commit_to_info(&commit)?);
+        out.push(commit_to_info_cached(&repo, &commit, &mut conflict_cache)?);
         if limit > 0 && out.len() >= limit {
             break;
         }
     }
+    populate_commit_prefix_lens(&mut out);
     Ok(out)
 }
 
@@ -430,7 +449,10 @@ pub fn get_commit_detail(bare_dir: &Path, rev: &str) -> Result<CommitDetail> {
     let commit = repo
         .find_commit(oid)
         .map_err(|e| VecoError::NotFound(format!("commit not found: {e}")))?;
-    let info = commit_to_info(&commit)?;
+    let mut info = commit_to_info(&commit)?;
+    if let Some(ref cid) = info.change_id {
+        info.change_id_prefix_len = Some(4.min(cid.len()));
+    }
 
     let new_tree = commit
         .tree()
@@ -689,14 +711,16 @@ pub fn compare_revs(bare_dir: &Path, base: &str, head: &str) -> Result<CompareRe
         .all()
         .map_err(|e| VecoError::Git(format!("compare walk failed: {e}")))?;
 
+    let mut conflict_cache: HashMap<gix::ObjectId, bool> = HashMap::new();
     for item in walk {
         let info = item.map_err(|e| VecoError::Git(e.to_string()))?;
         if base_ancestors.contains(&info.id) {
             continue;
         }
         let commit = info.object().map_err(|e| VecoError::Git(e.to_string()))?;
-        ahead_commits.push(commit_to_info(&commit)?);
+        ahead_commits.push(commit_to_info_cached(&repo, &commit, &mut conflict_cache)?);
     }
+    populate_commit_prefix_lens(&mut ahead_commits);
 
     let behind_count = base_ancestors
         .iter()
@@ -746,6 +770,15 @@ pub fn is_binary_bytes(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn commit_to_info(commit: &gix::Commit<'_>) -> Result<CommitInfo> {
+    let mut cache = HashMap::new();
+    commit_to_info_cached(commit.repo, commit, &mut cache)
+}
+
+pub(crate) fn commit_to_info_cached(
+    repo: &gix::Repository,
+    commit: &gix::Commit<'_>,
+    conflict_cache: &mut HashMap<gix::ObjectId, bool>,
+) -> Result<CommitInfo> {
     let decoded = commit
         .decode()
         .map_err(|e| VecoError::Git(format!("failed to decode commit: {e}")))?;
@@ -771,12 +804,26 @@ pub(crate) fn commit_to_info(commit: &gix::Commit<'_>) -> Result<CommitInfo> {
     let subject = full_msg.lines().next().unwrap_or("").trim().to_string();
     let oid = commit.id.to_string();
     let short_oid = oid.chars().take(7).collect();
-    let parents = commit.parent_ids().map(|p| p.to_string()).collect();
+    let parents: Vec<String> = commit.parent_ids().map(|p| p.to_string()).collect();
+
+    let (change_id, header_conflict) = extract_jj_headers(&decoded);
+    let is_empty = commit_is_empty(repo, commit);
+    let tree_conflict = if header_conflict {
+        true
+    } else if let Ok(tree_id) = commit.tree_id() {
+        tree_has_jj_conflict(repo, tree_id.detach(), conflict_cache, 0)
+    } else {
+        false
+    };
 
     Ok(CommitInfo {
         oid,
         short_oid,
         parents,
+        change_id,
+        change_id_prefix_len: None,
+        is_empty,
+        has_conflict: header_conflict || tree_conflict,
         author_name: author.name.to_str_lossy().into_owned(),
         author_email: author.email.to_str_lossy().into_owned(),
         authored_at,
@@ -956,4 +1003,1605 @@ fn compute_unified_diff(path: &str, old: &[u8], new: &[u8]) -> (usize, usize, St
         format!("--- a/{path}\n+++ b/{path}\n{hunks}")
     };
     (additions, deletions, body)
+}
+
+// -----------------------------------------------------------------------------
+// Jujutsu (`jj`) commit metadata, commit graph, revset evaluation, treemap & pulse
+// -----------------------------------------------------------------------------
+
+const REV_HEX_DIGITS: &[u8; 16] = b"zyxwvutsrqponmlk";
+
+/// Normalizes a Jujutsu `change-id` string into canonical lowercase reverse-hex (`k-z`).
+pub fn normalize_change_id(raw: &str) -> Option<String> {
+    normalize_change_id_bytes(raw.as_bytes())
+}
+
+/// Normalizes raw `change-id` header bytes (reverse-hex `k-z`, ASCII hex, or raw 16/20-byte digest).
+pub fn normalize_change_id_bytes(raw: &[u8]) -> Option<String> {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.bytes().all(|b| (b'k'..=b'z').contains(&b)) {
+            return Some(lower);
+        }
+        if lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut out = String::with_capacity(lower.len());
+            for b in lower.bytes() {
+                let nibble = match b {
+                    b'0'..=b'9' => (b - b'0') as usize,
+                    b'a'..=b'f' => (b - b'a' + 10) as usize,
+                    _ => return None,
+                };
+                out.push(REV_HEX_DIGITS[nibble] as char);
+            }
+            return Some(out);
+        }
+    }
+
+    if raw.len() == 16 || raw.len() == 20 {
+        let mut out = String::with_capacity(raw.len() * 2);
+        for &byte in raw {
+            out.push(REV_HEX_DIGITS[(byte >> 4) as usize] as char);
+            out.push(REV_HEX_DIGITS[(byte & 0x0f) as usize] as char);
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// Computes shortest unique prefix lengths (minimum 4) across a slice of optional change IDs.
+pub fn compute_change_id_prefix_lens(change_ids: &[Option<&str>]) -> Vec<Option<usize>> {
+    let distinct: Vec<&str> = {
+        let mut seen = HashSet::new();
+        change_ids
+            .iter()
+            .filter_map(|opt| *opt)
+            .filter(|cid| seen.insert(*cid))
+            .collect()
+    };
+
+    change_ids
+        .iter()
+        .map(|opt| {
+            let cid = (*opt)?;
+            let mut max_common = 0usize;
+            for other in &distinct {
+                if *other == cid {
+                    continue;
+                }
+                let common = cid
+                    .bytes()
+                    .zip(other.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common > max_common {
+                    max_common = common;
+                }
+            }
+            Some((max_common + 1).max(4).min(cid.len()))
+        })
+        .collect()
+}
+
+fn populate_commit_prefix_lens(commits: &mut [CommitInfo]) {
+    let refs: Vec<Option<&str>> = commits.iter().map(|c| c.change_id.as_deref()).collect();
+    let lens = compute_change_id_prefix_lens(&refs);
+    for (commit, len) in commits.iter_mut().zip(lens) {
+        commit.change_id_prefix_len = len;
+    }
+}
+
+/// Reads the normalized Jujutsu `change-id` header of a commit, if present.
+pub fn read_commit_change_id(repo: &gix::Repository, oid: gix::ObjectId) -> Option<String> {
+    let commit = repo.find_commit(oid).ok()?;
+    let decoded = commit.decode().ok()?;
+    extract_jj_headers(&decoded).0
+}
+
+fn extract_jj_headers(decoded: &gix::objs::CommitRef<'_>) -> (Option<String>, bool) {
+    let mut change_id = None;
+    let mut has_conflict = false;
+    for (key, val) in &decoded.extra_headers {
+        let key_bytes: &[u8] = key.as_ref();
+        let val_bytes: &[u8] = val.as_ref();
+        if key_bytes.eq_ignore_ascii_case(b"change-id") {
+            if change_id.is_none() {
+                change_id = normalize_change_id_bytes(val_bytes);
+            }
+        } else if key_bytes.eq_ignore_ascii_case(b"jj:conflict")
+            || key_bytes.eq_ignore_ascii_case(b"jj-conflict")
+            || key_bytes.eq_ignore_ascii_case(b"conflict")
+        {
+            let v = std::str::from_utf8(val_bytes).unwrap_or("").trim();
+            if !v.eq_ignore_ascii_case("false") && v != "0" {
+                has_conflict = true;
+            }
+        } else if key_bytes.eq_ignore_ascii_case(b"jj:trees") && !val_bytes.is_empty() {
+            has_conflict = true;
+        }
+    }
+    (change_id, has_conflict)
+}
+
+fn commit_is_empty(repo: &gix::Repository, commit: &gix::Commit<'_>) -> bool {
+    let Ok(tree_id) = commit.tree_id() else {
+        return false;
+    };
+    if let Some(parent_id) = commit.parent_ids().next() {
+        let Ok(parent) = repo.find_commit(parent_id.detach()) else {
+            return false;
+        };
+        let Ok(parent_tree_id) = parent.tree_id() else {
+            return false;
+        };
+        return tree_id.detach() == parent_tree_id.detach();
+    }
+    commit
+        .tree()
+        .ok()
+        .is_some_and(|tree| tree.iter().next().is_none())
+}
+
+fn tree_has_jj_conflict(
+    repo: &gix::Repository,
+    tree_id: gix::ObjectId,
+    cache: &mut HashMap<gix::ObjectId, bool>,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if let Some(&cached) = cache.get(&tree_id) {
+        return cached;
+    }
+    let Ok(tree) = repo.find_tree(tree_id) else {
+        cache.insert(tree_id, false);
+        return false;
+    };
+    let mut found = false;
+    for item in tree.iter() {
+        let Ok(entry) = item else { continue };
+        let name = entry.filename().to_str_lossy();
+        if name == ".jjconflict" || name.starts_with(".jjconflict") {
+            found = true;
+            break;
+        }
+        if entry.mode().kind() == EntryKind::Tree
+            && tree_has_jj_conflict(repo, entry.oid().to_owned(), cache, depth + 1)
+        {
+            found = true;
+            break;
+        }
+    }
+    cache.insert(tree_id, found);
+    found
+}
+
+/// Reference decoration attached to a commit in the commit graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphRef {
+    /// Reference short name (`main`, `v1.0.0`, `HEAD`).
+    pub name: String,
+    /// Reference kind (`branch`, `tag`, or `head`).
+    pub kind: String,
+}
+
+/// Commit node returned by `build_commit_graph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphCommit {
+    /// Full 40-char commit SHA.
+    pub sha: String,
+    /// Short 7-char commit SHA.
+    pub short_sha: String,
+    /// Parent commit SHAs.
+    #[serde(default)]
+    pub parents: Vec<String>,
+    /// Refs decorating this commit.
+    #[serde(default)]
+    pub refs: Vec<GraphRef>,
+    /// Normalized Jujutsu reverse-hex change ID, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+    /// Shortest unique change ID prefix length among returned commits (min 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id_prefix_len: Option<usize>,
+    /// Whether this commit's tree matches its first parent (or empty tree for root).
+    #[serde(default)]
+    pub is_empty: bool,
+    /// Whether this commit carries Jujutsu conflict metadata or `.jjconflict` entries.
+    #[serde(default)]
+    pub has_conflict: bool,
+    /// Full commit message.
+    pub message: String,
+    /// First line of commit message.
+    pub subject: String,
+    /// Author name.
+    pub author: String,
+    /// Author email.
+    pub email: String,
+    /// Author timestamp.
+    pub date: DateTime<Utc>,
+}
+
+/// Commit graph payload returned by `/-/graph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitGraphResponse {
+    /// Resolved starting revision or `"all"`.
+    pub rev: String,
+    /// Applied revset filter expression, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revset: Option<String>,
+    /// Ordered commit graph nodes.
+    pub commits: Vec<GraphCommit>,
+    /// Whether additional matching commits were truncated by `limit`.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Walks commits and builds a decorated commit graph with optional Jujutsu-style revset filtering.
+pub fn build_commit_graph(
+    bare_dir: &Path,
+    rev: Option<&str>,
+    limit: usize,
+    revset: Option<&str>,
+) -> Result<CommitGraphResponse> {
+    let limit = limit.clamp(1, 300);
+    let revset_clean = revset
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let parsed_revset = match revset_clean.as_deref() {
+        Some(expr) => Some(parse_revset(expr)?),
+        None => None,
+    };
+
+    let repo = open_gix(bare_dir)?;
+    let ref_map = collect_graph_refs(&repo)?;
+
+    let (rev_label, tips) = match rev.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) if !spec.eq_ignore_ascii_case("all") => {
+            let Some(oid) = resolve_commit_oid(&repo, Some(spec))? else {
+                return Ok(CommitGraphResponse {
+                    rev: spec.to_string(),
+                    revset: revset_clean,
+                    commits: Vec::new(),
+                    truncated: false,
+                });
+            };
+            (spec.to_string(), vec![oid])
+        }
+        _ => {
+            let mut all_tips = Vec::new();
+            let mut seen = HashSet::new();
+            if let Some(head_oid) = resolve_commit_oid(&repo, None)?
+                && seen.insert(head_oid)
+            {
+                all_tips.push(head_oid);
+            }
+            for (oid, refs) in &ref_map {
+                if refs.iter().any(|r| r.kind == "branch") && seen.insert(*oid) {
+                    all_tips.push(*oid);
+                }
+            }
+            if all_tips.is_empty() {
+                for oid in ref_map.keys() {
+                    if seen.insert(*oid) {
+                        all_tips.push(*oid);
+                    }
+                }
+            }
+            if all_tips.is_empty() {
+                return Ok(CommitGraphResponse {
+                    rev: "all".to_string(),
+                    revset: revset_clean,
+                    commits: Vec::new(),
+                    truncated: false,
+                });
+            }
+            ("all".to_string(), all_tips)
+        }
+    };
+
+    let mut ancestor_cache: HashMap<(String, Option<usize>), HashSet<gix::ObjectId>> =
+        HashMap::new();
+    let mut single_rev_cache: HashMap<String, Option<gix::ObjectId>> = HashMap::new();
+    if let Some(ref expr) = parsed_revset {
+        precompute_revset_sets(&repo, expr, &mut ancestor_cache, &mut single_rev_cache)?;
+    }
+
+    let walk = repo
+        .rev_walk(tips)
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(
+            gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+        ))
+        .all()
+        .map_err(|e| VecoError::Git(format!("graph rev_walk failed: {e}")))?;
+
+    let scan_cap = if parsed_revset.is_some() {
+        (limit * 20).clamp(2000, 10_000)
+    } else {
+        limit + 1
+    };
+
+    let mut commits = Vec::new();
+    let mut conflict_cache: HashMap<gix::ObjectId, bool> = HashMap::new();
+    let mut truncated = false;
+
+    for (scanned, item) in walk.enumerate() {
+        if scanned >= scan_cap {
+            break;
+        }
+        let step = item.map_err(|e| VecoError::Git(format!("graph walk step failed: {e}")))?;
+        let commit = step
+            .object()
+            .map_err(|e| VecoError::Git(format!("failed to load commit: {e}")))?;
+        let info = commit_to_info_cached(&repo, &commit, &mut conflict_cache)?;
+        let refs = ref_map.get(&step.id).cloned().unwrap_or_default();
+        let node = GraphCommit {
+            sha: info.oid,
+            short_sha: info.short_oid,
+            parents: info.parents,
+            refs,
+            change_id: info.change_id,
+            change_id_prefix_len: None,
+            is_empty: info.is_empty,
+            has_conflict: info.has_conflict,
+            message: info.message,
+            subject: info.subject,
+            author: info.author_name,
+            email: info.author_email,
+            date: info.authored_at,
+        };
+
+        if let Some(ref expr) = parsed_revset
+            && !eval_revset(expr, step.id, &node, &ancestor_cache, &single_rev_cache)
+        {
+            continue;
+        }
+
+        if commits.len() >= limit {
+            truncated = true;
+            break;
+        }
+        commits.push(node);
+    }
+
+    let cid_refs: Vec<Option<&str>> = commits.iter().map(|c| c.change_id.as_deref()).collect();
+    let lens = compute_change_id_prefix_lens(&cid_refs);
+    for (node, len) in commits.iter_mut().zip(lens) {
+        node.change_id_prefix_len = len;
+    }
+
+    Ok(CommitGraphResponse {
+        rev: rev_label,
+        revset: revset_clean,
+        commits,
+        truncated,
+    })
+}
+
+fn collect_graph_refs(repo: &gix::Repository) -> Result<HashMap<gix::ObjectId, Vec<GraphRef>>> {
+    let mut map: HashMap<gix::ObjectId, Vec<GraphRef>> = HashMap::new();
+    if let Some(head_oid) = resolve_commit_oid(repo, None)? {
+        map.entry(head_oid).or_default().push(GraphRef {
+            name: "HEAD".to_string(),
+            kind: "head".to_string(),
+        });
+    }
+
+    let refs = repo
+        .references()
+        .map_err(|e| VecoError::Git(format!("failed to iterate references: {e}")))?;
+    if let Ok(iter) = refs.local_branches() {
+        for item in iter.flatten() {
+            let mut r = item;
+            let full = r.name().as_bstr().to_str_lossy().into_owned();
+            let name = full
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&full)
+                .to_string();
+            if let Ok(commit) = r.peel_to_commit() {
+                map.entry(commit.id).or_default().push(GraphRef {
+                    name,
+                    kind: "branch".to_string(),
+                });
+            }
+        }
+    }
+    if let Ok(iter) = refs.tags() {
+        for item in iter.flatten() {
+            let mut r = item;
+            let full = r.name().as_bstr().to_str_lossy().into_owned();
+            let name = full.strip_prefix("refs/tags/").unwrap_or(&full).to_string();
+            if let Ok(commit) = r.peel_to_commit() {
+                map.entry(commit.id).or_default().push(GraphRef {
+                    name,
+                    kind: "tag".to_string(),
+                });
+            }
+        }
+    }
+
+    for list in map.values_mut() {
+        list.sort_by(|a, b| {
+            let rank = |k: &str| match k {
+                "head" => 0,
+                "branch" => 1,
+                _ => 2,
+            };
+            rank(&a.kind).cmp(&rank(&b.kind)).then(a.name.cmp(&b.name))
+        });
+    }
+    Ok(map)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RevsetExpr {
+    And(Box<RevsetExpr>, Box<RevsetExpr>),
+    Or(Box<RevsetExpr>, Box<RevsetExpr>),
+    Not(Box<RevsetExpr>),
+    Ancestors { rev: String, depth: Option<usize> },
+    Author(String),
+    Description(String),
+    Empty,
+    Merges,
+    Bookmarks,
+    Tags,
+    ChangeId(String),
+    Conflicts,
+    All,
+    None,
+    Rev(String),
+}
+
+struct RevsetParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> RevsetParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.rest().chars().next() {
+            if ch.is_whitespace() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn eat_char(&mut self, expected: char) -> bool {
+        self.skip_ws();
+        if self.peek() == Some(expected) {
+            self.pos += expected.len_utf8();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<RevsetExpr> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<RevsetExpr> {
+        let mut lhs = self.parse_and()?;
+        while self.eat_char('|') {
+            let rhs = self.parse_and()?;
+            lhs = RevsetExpr::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<RevsetExpr> {
+        let mut lhs = self.parse_not()?;
+        while self.eat_char('&') {
+            let rhs = self.parse_not()?;
+            lhs = RevsetExpr::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_not(&mut self) -> Result<RevsetExpr> {
+        self.skip_ws();
+        if self.eat_char('~') {
+            let inner = self.parse_not()?;
+            Ok(RevsetExpr::Not(Box::new(inner)))
+        } else {
+            self.parse_primary()
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<RevsetExpr> {
+        self.skip_ws();
+        if self.eat_char('(') {
+            let inner = self.parse_expr()?;
+            if !self.eat_char(')') {
+                return Err(VecoError::InvalidInput(
+                    "revset syntax error: missing ')'".into(),
+                ));
+            }
+            return Ok(inner);
+        }
+
+        let token = self.read_atom()?;
+        if token.is_empty() {
+            return Err(VecoError::InvalidInput(
+                "revset syntax error: unexpected end of expression".into(),
+            ));
+        }
+
+        self.skip_ws();
+        if self.peek() == Some('(') {
+            self.pos += 1;
+            let args = self.read_arg_list()?;
+            return build_revset_call(&token, args);
+        }
+
+        Ok(RevsetExpr::Rev(token))
+    }
+
+    fn read_atom(&mut self) -> Result<String> {
+        self.skip_ws();
+        match self.peek() {
+            Some('"') | Some('\'') => self.read_quoted(),
+            Some(_) => {
+                let start = self.pos;
+                while let Some(ch) = self.rest().chars().next() {
+                    if ch.is_whitespace() || matches!(ch, '(' | ')' | '&' | '|' | '~' | ',') {
+                        break;
+                    }
+                    self.pos += ch.len_utf8();
+                }
+                Ok(self.src[start..self.pos].to_string())
+            }
+            None => Ok(String::new()),
+        }
+    }
+
+    fn read_quoted(&mut self) -> Result<String> {
+        let quote = self
+            .peek()
+            .ok_or_else(|| VecoError::InvalidInput("revset syntax error: expected quote".into()))?;
+        self.pos += quote.len_utf8();
+        let mut out = String::new();
+        let mut escaped = false;
+        while let Some(ch) = self.rest().chars().next() {
+            self.pos += ch.len_utf8();
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                return Ok(out);
+            }
+            out.push(ch);
+        }
+        Err(VecoError::InvalidInput(
+            "revset syntax error: unterminated string literal".into(),
+        ))
+    }
+
+    fn read_arg_list(&mut self) -> Result<Vec<String>> {
+        let mut args = Vec::new();
+        self.skip_ws();
+        if self.eat_char(')') {
+            return Ok(args);
+        }
+        loop {
+            self.skip_ws();
+            let arg = match self.peek() {
+                Some('"') | Some('\'') => self.read_quoted()?,
+                Some(_) => {
+                    let start = self.pos;
+                    while let Some(ch) = self.rest().chars().next() {
+                        if matches!(ch, ',' | ')') {
+                            break;
+                        }
+                        self.pos += ch.len_utf8();
+                    }
+                    self.src[start..self.pos].trim().to_string()
+                }
+                None => {
+                    return Err(VecoError::InvalidInput(
+                        "revset syntax error: missing ')' in function call".into(),
+                    ));
+                }
+            };
+            args.push(arg);
+            self.skip_ws();
+            if self.eat_char(',') {
+                continue;
+            }
+            if self.eat_char(')') {
+                return Ok(args);
+            }
+            return Err(VecoError::InvalidInput(
+                "revset syntax error: expected ',' or ')'".into(),
+            ));
+        }
+    }
+}
+
+fn build_revset_call(name: &str, args: Vec<String>) -> Result<RevsetExpr> {
+    match name.to_ascii_lowercase().as_str() {
+        "ancestors" => match args.len() {
+            1 if !args[0].is_empty() => Ok(RevsetExpr::Ancestors {
+                rev: args[0].clone(),
+                depth: None,
+            }),
+            2 if !args[0].is_empty() => {
+                let depth = args[1].parse::<usize>().map_err(|_| {
+                    VecoError::InvalidInput(format!(
+                        "revset ancestors() depth must be an integer: '{}'",
+                        args[1]
+                    ))
+                })?;
+                Ok(RevsetExpr::Ancestors {
+                    rev: args[0].clone(),
+                    depth: Some(depth),
+                })
+            }
+            _ => Err(VecoError::InvalidInput(
+                "revset ancestors() requires 1 or 2 arguments".into(),
+            )),
+        },
+        "author" => {
+            if args.len() != 1 {
+                return Err(VecoError::InvalidInput(
+                    "revset author() requires 1 argument".into(),
+                ));
+            }
+            Ok(RevsetExpr::Author(args[0].to_ascii_lowercase()))
+        }
+        "description" => {
+            if args.len() != 1 {
+                return Err(VecoError::InvalidInput(
+                    "revset description() requires 1 argument".into(),
+                ));
+            }
+            Ok(RevsetExpr::Description(args[0].to_ascii_lowercase()))
+        }
+        "empty" => {
+            if !args.is_empty() {
+                return Err(VecoError::InvalidInput(
+                    "revset empty() takes no arguments".into(),
+                ));
+            }
+            Ok(RevsetExpr::Empty)
+        }
+        "merges" => {
+            if !args.is_empty() {
+                return Err(VecoError::InvalidInput(
+                    "revset merges() takes no arguments".into(),
+                ));
+            }
+            Ok(RevsetExpr::Merges)
+        }
+        "bookmarks" | "branches" => {
+            if !args.is_empty() {
+                return Err(VecoError::InvalidInput(
+                    "revset bookmarks() takes no arguments".into(),
+                ));
+            }
+            Ok(RevsetExpr::Bookmarks)
+        }
+        "tags" => {
+            if !args.is_empty() {
+                return Err(VecoError::InvalidInput(
+                    "revset tags() takes no arguments".into(),
+                ));
+            }
+            Ok(RevsetExpr::Tags)
+        }
+        "change_id" => {
+            if args.len() != 1 || args[0].is_empty() {
+                return Err(VecoError::InvalidInput(
+                    "revset change_id() requires 1 non-empty argument".into(),
+                ));
+            }
+            let normalized =
+                normalize_change_id(&args[0]).unwrap_or_else(|| args[0].to_ascii_lowercase());
+            Ok(RevsetExpr::ChangeId(normalized))
+        }
+        "conflicts" | "conflict" => {
+            if !args.is_empty() {
+                return Err(VecoError::InvalidInput(
+                    "revset conflicts() takes no arguments".into(),
+                ));
+            }
+            Ok(RevsetExpr::Conflicts)
+        }
+        "all" => Ok(RevsetExpr::All),
+        "none" => Ok(RevsetExpr::None),
+        other => Err(VecoError::InvalidInput(format!(
+            "unknown revset function: {other}()"
+        ))),
+    }
+}
+
+fn parse_revset(input: &str) -> Result<RevsetExpr> {
+    let mut parser = RevsetParser::new(input);
+    let expr = parser.parse_expr()?;
+    parser.skip_ws();
+    if !parser.rest().is_empty() {
+        return Err(VecoError::InvalidInput(format!(
+            "revset syntax error: unexpected trailing input '{}'",
+            parser.rest()
+        )));
+    }
+    Ok(expr)
+}
+
+fn resolve_revset_target(repo: &gix::Repository, spec: &str) -> Option<gix::ObjectId> {
+    let target = if spec == "@" { "HEAD" } else { spec };
+    resolve_commit_oid(repo, Some(target)).ok().flatten()
+}
+
+fn collect_bounded_ancestors(
+    repo: &gix::Repository,
+    start: gix::ObjectId,
+    depth: Option<usize>,
+) -> HashSet<gix::ObjectId> {
+    let mut set = HashSet::new();
+    if depth == Some(0) {
+        return set;
+    }
+    let max_depth = depth.unwrap_or(usize::MAX);
+    let mut queue: VecDeque<(gix::ObjectId, usize)> = VecDeque::new();
+    queue.push_back((start, 1));
+    set.insert(start);
+
+    while let Some((oid, depth_step)) = queue.pop_front() {
+        if set.len() >= 10_000 || depth_step >= max_depth {
+            continue;
+        }
+        if let Ok(commit) = repo.find_commit(oid) {
+            for parent_id in commit.parent_ids() {
+                let p = parent_id.detach();
+                if set.insert(p) {
+                    queue.push_back((p, depth_step + 1));
+                }
+            }
+        }
+    }
+    set
+}
+
+fn precompute_revset_sets(
+    repo: &gix::Repository,
+    expr: &RevsetExpr,
+    ancestors: &mut HashMap<(String, Option<usize>), HashSet<gix::ObjectId>>,
+    singles: &mut HashMap<String, Option<gix::ObjectId>>,
+) -> Result<()> {
+    match expr {
+        RevsetExpr::And(a, b) | RevsetExpr::Or(a, b) => {
+            precompute_revset_sets(repo, a, ancestors, singles)?;
+            precompute_revset_sets(repo, b, ancestors, singles)?;
+        }
+        RevsetExpr::Not(inner) => {
+            precompute_revset_sets(repo, inner, ancestors, singles)?;
+        }
+        RevsetExpr::Ancestors { rev, depth } => {
+            let key = (rev.clone(), *depth);
+            if let std::collections::hash_map::Entry::Vacant(slot) = ancestors.entry(key) {
+                let set = match resolve_revset_target(repo, rev) {
+                    Some(oid) => collect_bounded_ancestors(repo, oid, *depth),
+                    None => HashSet::new(),
+                };
+                slot.insert(set);
+            }
+        }
+        RevsetExpr::Rev(spec) => {
+            singles
+                .entry(spec.clone())
+                .or_insert_with(|| resolve_revset_target(repo, spec));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn eval_revset(
+    expr: &RevsetExpr,
+    oid: gix::ObjectId,
+    node: &GraphCommit,
+    ancestors: &HashMap<(String, Option<usize>), HashSet<gix::ObjectId>>,
+    singles: &HashMap<String, Option<gix::ObjectId>>,
+) -> bool {
+    match expr {
+        RevsetExpr::And(a, b) => {
+            eval_revset(a, oid, node, ancestors, singles)
+                && eval_revset(b, oid, node, ancestors, singles)
+        }
+        RevsetExpr::Or(a, b) => {
+            eval_revset(a, oid, node, ancestors, singles)
+                || eval_revset(b, oid, node, ancestors, singles)
+        }
+        RevsetExpr::Not(inner) => !eval_revset(inner, oid, node, ancestors, singles),
+        RevsetExpr::Ancestors { rev, depth } => ancestors
+            .get(&(rev.clone(), *depth))
+            .is_some_and(|set| set.contains(&oid)),
+        RevsetExpr::Author(needle) => {
+            node.author.to_ascii_lowercase().contains(needle)
+                || node.email.to_ascii_lowercase().contains(needle)
+        }
+        RevsetExpr::Description(needle) => node.message.to_ascii_lowercase().contains(needle),
+        RevsetExpr::Empty => node.is_empty,
+        RevsetExpr::Merges => node.parents.len() > 1,
+        RevsetExpr::Bookmarks => node.refs.iter().any(|r| r.kind == "branch"),
+        RevsetExpr::Tags => node.refs.iter().any(|r| r.kind == "tag"),
+        RevsetExpr::ChangeId(prefix) => node
+            .change_id
+            .as_deref()
+            .is_some_and(|cid| cid.starts_with(prefix)),
+        RevsetExpr::Conflicts => node.has_conflict,
+        RevsetExpr::All => true,
+        RevsetExpr::None => false,
+        RevsetExpr::Rev(spec) => {
+            if singles
+                .get(spec)
+                .and_then(|opt| *opt)
+                .is_some_and(|target| target == oid)
+            {
+                return true;
+            }
+            let lower = spec.to_ascii_lowercase();
+            node.sha.starts_with(&lower)
+                || node
+                    .change_id
+                    .as_deref()
+                    .is_some_and(|cid| cid.starts_with(&lower))
+        }
+    }
+}
+
+/// Directory or file node in a repository codebase treemap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreemapNode {
+    /// Entry basename (`"."` for repository root).
+    pub name: String,
+    /// Repository-relative path (empty for root).
+    pub path: String,
+    /// Node kind: `"dir"` or `"file"`.
+    pub kind: String,
+    /// Exact blob byte size (recursive sum for directories).
+    pub bytes: u64,
+    /// Detected language display name for files, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Detected language hex color for files, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Child entries sorted descending by bytes (empty for files).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<TreemapNode>,
+}
+
+/// Codebase treemap payload returned by `/-/treemap`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreemapResponse {
+    /// Resolved revision label or commit SHA.
+    pub rev: String,
+    /// Total blob bytes across all walked files.
+    pub total_bytes: u64,
+    /// Total number of walked files.
+    pub file_count: usize,
+    /// Root directory node.
+    pub root: TreemapNode,
+}
+
+const TREEMAP_MAX_FILES: usize = 5000;
+const TREEMAP_MAX_DEPTH: usize = 12;
+
+/// Builds a codebase treemap at `rev` using built-in language definitions.
+pub fn build_treemap(bare_dir: &Path, rev: Option<&str>) -> Result<TreemapResponse> {
+    build_treemap_with_registry(bare_dir, rev, &LanguageRegistry::builtin())
+}
+
+/// Builds a codebase treemap at `rev` using a loaded `LanguageRegistry`.
+pub fn build_treemap_with_registry(
+    bare_dir: &Path,
+    rev: Option<&str>,
+    registry: &LanguageRegistry,
+) -> Result<TreemapResponse> {
+    let repo = open_gix(bare_dir)?;
+    let rev_label = rev
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let Some(oid) = resolve_commit_oid(&repo, rev)? else {
+        return Ok(TreemapResponse {
+            rev: rev_label.unwrap_or_else(|| "HEAD".to_string()),
+            total_bytes: 0,
+            file_count: 0,
+            root: TreemapNode {
+                name: ".".to_string(),
+                path: String::new(),
+                kind: "dir".to_string(),
+                bytes: 0,
+                language: None,
+                color: None,
+                children: Vec::new(),
+            },
+        });
+    };
+
+    let commit = repo
+        .find_commit(oid)
+        .map_err(|e| VecoError::Git(format!("failed to load commit: {e}")))?;
+    let root_tree = commit
+        .tree()
+        .map_err(|e| VecoError::Git(format!("failed to load tree: {e}")))?;
+    let attrs = load_tree_gitattributes(&repo, &root_tree);
+
+    let mut file_count = 0usize;
+    let children = walk_treemap_dir(
+        &repo,
+        &root_tree,
+        "",
+        0,
+        registry,
+        attrs.as_ref(),
+        &mut file_count,
+    );
+    let total_bytes: u64 = children.iter().map(|c| c.bytes).sum();
+
+    Ok(TreemapResponse {
+        rev: rev_label.unwrap_or_else(|| oid.to_string()),
+        total_bytes,
+        file_count,
+        root: TreemapNode {
+            name: ".".to_string(),
+            path: String::new(),
+            kind: "dir".to_string(),
+            bytes: total_bytes,
+            language: None,
+            color: None,
+            children,
+        },
+    })
+}
+
+fn load_tree_gitattributes(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+) -> Option<GitAttributesRules> {
+    let entry = tree.lookup_entry_by_path(".gitattributes").ok()??;
+    if !matches!(
+        entry.mode().kind(),
+        EntryKind::Blob | EntryKind::BlobExecutable
+    ) {
+        return None;
+    }
+    let blob = repo.find_blob(entry.oid()).ok()?;
+    let text = std::str::from_utf8(&blob.data).ok()?;
+    Some(GitAttributesRules::parse(text))
+}
+
+fn walk_treemap_dir(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+    prefix: &str,
+    depth: usize,
+    registry: &LanguageRegistry,
+    attrs: Option<&GitAttributesRules>,
+    file_count: &mut usize,
+) -> Vec<TreemapNode> {
+    let mut nodes = Vec::new();
+    for item in tree.iter() {
+        if *file_count >= TREEMAP_MAX_FILES {
+            break;
+        }
+        let Ok(entry) = item else { continue };
+        let name = entry.filename().to_str_lossy().into_owned();
+        let rel_path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+
+        match entry.mode().kind() {
+            EntryKind::Tree => {
+                if depth >= TREEMAP_MAX_DEPTH {
+                    continue;
+                }
+                if let Ok(sub) = repo.find_tree(entry.oid()) {
+                    let children = walk_treemap_dir(
+                        repo,
+                        &sub,
+                        &rel_path,
+                        depth + 1,
+                        registry,
+                        attrs,
+                        file_count,
+                    );
+                    if !children.is_empty() {
+                        let dir_bytes: u64 = children.iter().map(|c| c.bytes).sum();
+                        nodes.push(TreemapNode {
+                            name,
+                            path: rel_path,
+                            kind: "dir".to_string(),
+                            bytes: dir_bytes,
+                            language: None,
+                            color: None,
+                            children,
+                        });
+                    }
+                }
+            }
+            EntryKind::Blob | EntryKind::BlobExecutable => {
+                let bytes = repo.find_header(entry.oid()).map(|h| h.size()).unwrap_or(0);
+                let lang = registry.detect_for_path(&rel_path, attrs);
+                *file_count += 1;
+                nodes.push(TreemapNode {
+                    name,
+                    path: rel_path,
+                    kind: "file".to_string(),
+                    bytes,
+                    language: lang.map(|l| l.name.clone()),
+                    color: lang.map(|l| l.color.clone()),
+                    children: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    nodes.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.name.cmp(&b.name)));
+    nodes
+}
+
+/// Daily commit count bucket (`YYYY-MM-DD`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyCount {
+    /// UTC calendar date (`YYYY-MM-DD`).
+    pub date: String,
+    /// Number of commits on this date.
+    pub count: u32,
+}
+
+/// Day-of-week by hour-of-day commit density cell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PunchcardCell {
+    /// Day of week (`0` = Sunday .. `6` = Saturday).
+    pub day: u8,
+    /// Hour of day in UTC (`0..=23`).
+    pub hour: u8,
+    /// Commit count in this slot.
+    pub count: u32,
+}
+
+/// Per-author commit statistics over a pulse window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorStat {
+    /// Author display name.
+    pub name: String,
+    /// Author email address.
+    pub email: String,
+    /// Total commits in the window.
+    pub commits: u32,
+    /// RFC 3339 timestamp of the author's latest commit in the window.
+    pub last_commit: String,
+}
+
+/// Repository activity pulse, heatmap, sparkline, punchcard, and streak summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPulse {
+    /// Window size in days (`7..=365`).
+    pub days: u32,
+    /// Daily commit counts sorted oldest to newest (`YYYY-MM-DD`).
+    pub daily: Vec<DailyCount>,
+    /// Weekly commit totals (oldest to newest, up to 52 weeks).
+    pub weekly: Vec<u32>,
+    /// Non-zero day-of-week by hour-of-day punchcard cells.
+    pub punchcard: Vec<PunchcardCell>,
+    /// Authors sorted descending by commit count.
+    pub authors: Vec<AuthorStat>,
+    /// Total commits in the window.
+    pub total_commits: u32,
+    /// Number of distinct days with at least one commit.
+    pub active_days: u32,
+    /// Current consecutive active-day streak ending today or yesterday.
+    pub current_streak: u32,
+    /// Longest consecutive active-day streak within the window.
+    pub longest_streak: u32,
+}
+
+/// Aggregated cross-repository daily contribution heatmap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityHeatmap {
+    /// Optional owner or namespace filter applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Window size in days (`7..=365`).
+    pub days: u32,
+    /// Number of readable repositories included in aggregation.
+    pub repo_count: usize,
+    /// Daily aggregated commit counts sorted oldest to newest (`YYYY-MM-DD`).
+    pub daily: Vec<DailyCount>,
+    /// Weekly aggregated commit totals (oldest to newest, up to 52 weeks).
+    pub weekly: Vec<u32>,
+    /// Total commits across aggregated repositories.
+    pub total_commits: u32,
+    /// Number of distinct active days.
+    pub active_days: u32,
+    /// Current consecutive active-day streak.
+    pub current_streak: u32,
+    /// Longest consecutive active-day streak within the window.
+    pub longest_streak: u32,
+}
+
+const PULSE_MAX_COMMITS: usize = 2000;
+
+/// Computes commit heatmap, weekly sparkline, punchcard, authors, and streaks over `days` (`7..=365`).
+pub fn build_repo_pulse(bare_dir: &Path, rev: Option<&str>, days: u32) -> Result<RepoPulse> {
+    let window_days = days.clamp(7, 365);
+    let today = Utc::now().date_naive();
+    let start_date = today - Duration::days((window_days - 1) as i64);
+
+    let repo = open_gix(bare_dir)?;
+    let Some(tip) = resolve_commit_oid(&repo, rev)? else {
+        let (daily, weekly, active_days, current_streak, longest_streak) =
+            finalize_daily_series(&BTreeMap::new(), start_date, today, window_days);
+        return Ok(RepoPulse {
+            days: window_days,
+            daily,
+            weekly,
+            punchcard: Vec::new(),
+            authors: Vec::new(),
+            total_commits: 0,
+            active_days,
+            current_streak,
+            longest_streak,
+        });
+    };
+
+    let walk = repo
+        .rev_walk([tip])
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(
+            gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+        ))
+        .all()
+        .map_err(|e| VecoError::Git(format!("pulse rev_walk failed: {e}")))?;
+
+    let mut daily_counts: BTreeMap<NaiveDate, u32> = BTreeMap::new();
+    let mut punch_counts: BTreeMap<(u8, u8), u32> = BTreeMap::new();
+    let mut author_map: HashMap<String, (String, String, u32, DateTime<Utc>)> = HashMap::new();
+    let mut total_commits = 0u32;
+    let cutoff_stop = start_date - Duration::days(14);
+
+    for (visited, item) in walk.enumerate() {
+        if visited >= PULSE_MAX_COMMITS {
+            break;
+        }
+        let step = item.map_err(|e| VecoError::Git(format!("pulse walk step failed: {e}")))?;
+        let commit = step
+            .object()
+            .map_err(|e| VecoError::Git(format!("failed to load commit: {e}")))?;
+        let decoded = commit
+            .decode()
+            .map_err(|e| VecoError::Git(format!("failed to decode commit: {e}")))?;
+        let author = decoded
+            .author()
+            .map_err(|e| VecoError::Git(format!("failed to decode author: {e}")))?;
+        let authored_at = Utc
+            .timestamp_opt(author.seconds(), 0)
+            .single()
+            .unwrap_or_else(Utc::now);
+        let cdate = authored_at.date_naive();
+
+        if cdate < cutoff_stop {
+            let committer_date = decoded
+                .committer()
+                .ok()
+                .and_then(|c| Utc.timestamp_opt(c.seconds(), 0).single())
+                .map(|dt| dt.date_naive())
+                .unwrap_or(cdate);
+            if committer_date < cutoff_stop {
+                break;
+            }
+            continue;
+        }
+        if cdate < start_date || cdate > today + Duration::days(1) {
+            continue;
+        }
+
+        let bucket_date = cdate.min(today);
+        *daily_counts.entry(bucket_date).or_insert(0) += 1;
+
+        let dow = authored_at.weekday().num_days_from_sunday() as u8;
+        let hour = authored_at.hour() as u8;
+        *punch_counts.entry((dow, hour)).or_insert(0) += 1;
+
+        let name = author.name.to_str_lossy().into_owned();
+        let email = author.email.to_str_lossy().into_owned();
+        let key = if !email.is_empty() {
+            email.to_ascii_lowercase()
+        } else {
+            name.to_ascii_lowercase()
+        };
+        let entry = author_map
+            .entry(key)
+            .or_insert_with(|| (name.clone(), email.clone(), 0, authored_at));
+        entry.2 += 1;
+        if authored_at > entry.3 {
+            entry.0 = name;
+            entry.1 = email;
+            entry.3 = authored_at;
+        }
+
+        total_commits += 1;
+    }
+
+    let (daily, weekly, active_days, current_streak, longest_streak) =
+        finalize_daily_series(&daily_counts, start_date, today, window_days);
+
+    let punchcard: Vec<PunchcardCell> = punch_counts
+        .into_iter()
+        .map(|((day, hour), count)| PunchcardCell { day, hour, count })
+        .collect();
+
+    let mut authors: Vec<AuthorStat> = author_map
+        .into_values()
+        .map(|(name, email, commits, last_dt)| AuthorStat {
+            name,
+            email,
+            commits,
+            last_commit: last_dt.to_rfc3339(),
+        })
+        .collect();
+    authors.sort_by(|a, b| {
+        b.commits
+            .cmp(&a.commits)
+            .then(b.last_commit.cmp(&a.last_commit))
+            .then(a.name.cmp(&b.name))
+    });
+
+    Ok(RepoPulse {
+        days: window_days,
+        daily,
+        weekly,
+        punchcard,
+        authors,
+        total_commits,
+        active_days,
+        current_streak,
+        longest_streak,
+    })
+}
+
+/// Aggregates daily commit counts across multiple repositories into a unified heatmap.
+pub fn aggregate_activity_heatmap(
+    owner: Option<String>,
+    days: u32,
+    repo_dailies: &[Vec<DailyCount>],
+) -> ActivityHeatmap {
+    let window_days = days.clamp(7, 365);
+    let today = Utc::now().date_naive();
+    let start_date = today - Duration::days((window_days - 1) as i64);
+
+    let mut merged: BTreeMap<NaiveDate, u32> = BTreeMap::new();
+    let mut total_commits = 0u32;
+    for series in repo_dailies {
+        for item in series {
+            if item.count == 0 {
+                continue;
+            }
+            if let Ok(date) = NaiveDate::parse_from_str(&item.date, "%Y-%m-%d")
+                && date >= start_date
+                && date <= today
+            {
+                *merged.entry(date).or_insert(0) += item.count;
+                total_commits += item.count;
+            }
+        }
+    }
+
+    let (daily, weekly, active_days, current_streak, longest_streak) =
+        finalize_daily_series(&merged, start_date, today, window_days);
+
+    ActivityHeatmap {
+        owner,
+        days: window_days,
+        repo_count: repo_dailies.len(),
+        daily,
+        weekly,
+        total_commits,
+        active_days,
+        current_streak,
+        longest_streak,
+    }
+}
+
+fn finalize_daily_series(
+    counts: &BTreeMap<NaiveDate, u32>,
+    start_date: NaiveDate,
+    today: NaiveDate,
+    window_days: u32,
+) -> (Vec<DailyCount>, Vec<u32>, u32, u32, u32) {
+    let num_weeks = ((window_days as usize).div_ceil(7)).min(52);
+    let mut weekly = vec![0u32; num_weeks];
+    let mut daily = Vec::with_capacity(window_days as usize);
+
+    let mut active_days = 0u32;
+    let mut longest_streak = 0u32;
+    let mut running_streak = 0u32;
+
+    let mut cur = start_date;
+    while cur <= today {
+        let count = counts.get(&cur).copied().unwrap_or(0);
+        if count > 0 {
+            active_days += 1;
+            running_streak += 1;
+            if running_streak > longest_streak {
+                longest_streak = running_streak;
+            }
+            let days_ago = (today - cur).num_days() as usize;
+            let week_from_end = days_ago / 7;
+            if week_from_end < num_weeks {
+                weekly[num_weeks - 1 - week_from_end] += count;
+            }
+        } else {
+            running_streak = 0;
+        }
+        daily.push(DailyCount {
+            date: cur.format("%Y-%m-%d").to_string(),
+            count,
+        });
+        cur += Duration::days(1);
+    }
+
+    let mut current_streak = 0u32;
+    let mut probe = if counts.get(&today).copied().unwrap_or(0) > 0 {
+        Some(today)
+    } else {
+        let yesterday = today - Duration::days(1);
+        if yesterday >= start_date && counts.get(&yesterday).copied().unwrap_or(0) > 0 {
+            Some(yesterday)
+        } else {
+            None
+        }
+    };
+    while let Some(d) = probe {
+        if d < start_date || counts.get(&d).copied().unwrap_or(0) == 0 {
+            break;
+        }
+        current_streak += 1;
+        probe = Some(d - Duration::days(1));
+    }
+
+    (daily, weekly, active_days, current_streak, longest_streak)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use tempfile::tempdir;
+
+    fn hash_raw_commit(bare: &Path, raw: &str) -> String {
+        let mut child = Command::new("git")
+            .arg("--git-dir")
+            .arg(bare)
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(raw.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "hash-object commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn update_ref(bare: &Path, full_ref: &str, oid: &str) {
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(bare)
+            .args(["update-ref", full_ref, oid])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    #[test]
+    fn normalizes_change_id_and_computes_unique_prefix_lens() {
+        assert_eq!(
+            normalize_change_id("0123456789abcdef0123456789abcdef").as_deref(),
+            Some("zyxwvutsrqponmlkzyxwvutsrqponmlk")
+        );
+        assert_eq!(
+            normalize_change_id("ZYXWVUTSRQPONMLKzyxwvutsrqponmlk").as_deref(),
+            Some("zyxwvutsrqponmlkzyxwvutsrqponmlk")
+        );
+        assert_eq!(
+            normalize_change_id("000000000000000000000000000000000000000f").as_deref(),
+            Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzk")
+        );
+        assert!(normalize_change_id("not-valid!").is_none());
+
+        let ids = [
+            Some("zzzzkmpqrstuvwxyz"),
+            Some("zzzzlmnpqrstuvwxy"),
+            Some("yyyyabcdef"),
+            None,
+        ];
+        let lens = compute_change_id_prefix_lens(&ids);
+        assert_eq!(lens, vec![Some(5), Some(5), Some(4), None]);
+    }
+
+    #[test]
+    fn graph_revsets_jj_metadata_treemap_and_pulse() {
+        use crate::git::init_bare_git_dir;
+        use crate::git::write::{CommitAuthor, FileWriteRequest, write_file_in_bare_repo};
+
+        let tmp = tempdir().unwrap();
+        let bare = tmp.path().join("demo.git");
+        init_bare_git_dir(&bare, "main").unwrap();
+
+        let alice = CommitAuthor {
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+        };
+        let r1 = write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "src/lib.rs".into(),
+                content: b"pub fn hello() -> i32 { 1 }\n".to_vec(),
+                message: "init rust lib".into(),
+                author: alice.clone(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+        let r2 = write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "README.md".into(),
+                content: b"# Demo\n".to_vec(),
+                message: "add readme".into(),
+                author: alice.clone(),
+                expected_old_oid: Some(r1.commit_oid.clone()),
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        // Create a commit with a hex change-id header and empty tree delta against r2.
+        let tree_oid = {
+            let out = Command::new("git")
+                .arg("--git-dir")
+                .arg(&bare)
+                .args(["rev-parse", &format!("{}^{{tree}}", r2.commit_oid)])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let now_ts = Utc::now().timestamp();
+        let raw_jj_empty = format!(
+            "tree {tree_oid}\nparent {}\nauthor Bob <bob@example.com> {now_ts} +0000\ncommitter Bob <bob@example.com> {now_ts} +0000\nchange-id 0123456789abcdef0123456789abcdef\n\nempty jj change\n",
+            r2.commit_oid
+        );
+        let jj_empty_oid = hash_raw_commit(&bare, &raw_jj_empty);
+        update_ref(&bare, "refs/heads/jj-feat", &jj_empty_oid);
+
+        // Create a second commit with reverse-hex change-id and conflict header.
+        let raw_jj_conflict = format!(
+            "tree {tree_oid}\nparent {jj_empty_oid}\nauthor Bob <bob@example.com> {} +0000\ncommitter Bob <bob@example.com> {} +0000\nchange-id zyxwknopqrstuvwxzyxwknopqrstuvwx\njj:conflict true\n\nconflicted jj change\n",
+            now_ts + 1,
+            now_ts + 1
+        );
+        let jj_conflict_oid = hash_raw_commit(&bare, &raw_jj_conflict);
+        update_ref(&bare, "refs/heads/jj-feat", &jj_conflict_oid);
+        update_ref(&bare, "refs/tags/v0.1.0", &r2.commit_oid);
+
+        let commits = list_commits(&bare, Some("jj-feat"), 10, 0, None).unwrap();
+        assert_eq!(commits.len(), 4);
+        assert_eq!(
+            commits[0].change_id.as_deref(),
+            Some("zyxwknopqrstuvwxzyxwknopqrstuvwx")
+        );
+        assert_eq!(commits[0].change_id_prefix_len, Some(5));
+        assert!(commits[0].is_empty);
+        assert!(commits[0].has_conflict);
+        assert_eq!(
+            commits[1].change_id.as_deref(),
+            Some("zyxwvutsrqponmlkzyxwvutsrqponmlk")
+        );
+        assert_eq!(commits[1].change_id_prefix_len, Some(5));
+        assert!(commits[1].is_empty);
+        assert!(!commits[1].has_conflict);
+
+        // Graph + revsets.
+        let full = build_commit_graph(&bare, None, 100, None).unwrap();
+        assert_eq!(full.commits.len(), 4);
+
+        let only_empty_bob =
+            build_commit_graph(&bare, None, 100, Some("empty() & author(bob)")).unwrap();
+        assert_eq!(only_empty_bob.commits.len(), 2);
+
+        let by_cid = build_commit_graph(&bare, None, 100, Some("change_id(01234)")).unwrap();
+        assert_eq!(by_cid.commits.len(), 1);
+        assert_eq!(by_cid.commits[0].sha, jj_empty_oid);
+
+        let tagged_or_bookmarked =
+            build_commit_graph(&bare, None, 100, Some("tags() | bookmarks()")).unwrap();
+        assert_eq!(tagged_or_bookmarked.commits.len(), 2);
+
+        let anc_depth =
+            build_commit_graph(&bare, None, 100, Some("ancestors(jj-feat, 2) & ~merges()"))
+                .unwrap();
+        assert_eq!(anc_depth.commits.len(), 2);
+
+        let desc_filter =
+            build_commit_graph(&bare, None, 100, Some("description(\"rust lib\")")).unwrap();
+        assert_eq!(desc_filter.commits.len(), 1);
+        assert_eq!(desc_filter.commits[0].sha, r1.commit_oid);
+
+        assert!(build_commit_graph(&bare, None, 100, Some("unknown_fn()")).is_err());
+
+        // Treemap.
+        let tm = build_treemap(&bare, Some("main")).unwrap();
+        assert_eq!(tm.file_count, 2);
+        assert!(tm.total_bytes > 0);
+        assert_eq!(tm.root.kind, "dir");
+        assert!(
+            tm.root
+                .children
+                .iter()
+                .any(|n| n.name == "src" && n.kind == "dir")
+        );
+        assert!(
+            tm.root
+                .children
+                .iter()
+                .any(|n| n.name == "README.md" && n.language.as_deref() == Some("Markdown"))
+        );
+
+        // Repo pulse.
+        let pulse = build_repo_pulse(&bare, Some("jj-feat"), 30).unwrap();
+        assert_eq!(pulse.days, 30);
+        assert_eq!(pulse.total_commits, 4);
+        assert_eq!(pulse.active_days, 1);
+        assert_eq!(pulse.current_streak, 1);
+        assert_eq!(pulse.longest_streak, 1);
+        assert_eq!(pulse.authors.len(), 2);
+        assert!(!pulse.punchcard.is_empty());
+        assert_eq!(pulse.weekly.iter().sum::<u32>(), 4);
+    }
 }

@@ -161,7 +161,7 @@ fn load_config(lang: &LanguageDef) -> Result<Option<Arc<HighlightConfiguration>>
     Ok(Some(arc))
 }
 
-fn load_ts_language(so_path: &Path, symbol_name: &str) -> Result<tree_sitter::Language> {
+pub(crate) fn load_ts_language(so_path: &Path, symbol_name: &str) -> Result<tree_sitter::Language> {
     let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
     let lib_ref: &'static Library = if let Some(existing) = guard.libraries.get(so_path) {
         existing

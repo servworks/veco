@@ -1,5 +1,6 @@
 //! `post-receive` Git hook logging pushes to `logs/push.jsonl`, applying push options, and notifying a running `veco` daemon.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 use std::path::Path;
 
@@ -12,11 +13,11 @@ use uuid::Uuid;
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::events::{EventBus, RefUpdate, VecoEvent};
-use crate::git::read::get_commit_detail;
+use crate::git::read::{get_commit_detail, open_gix, read_commit_change_id, resolve_commit_oid};
 use crate::git::write::CommitAuthor;
 use crate::hooks::pre_receive::{parse_hook_lines, read_push_options_from_env};
 use crate::path::RepoPath;
-use crate::radicle::{CobStore, IssueState, NewPatchRequest, PatchState};
+use crate::radicle::{CobStore, IssueState, NewPatchRequest, Patch, PatchState};
 use crate::store::{StateStore, append_jsonl, lock_file};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -235,6 +236,23 @@ pub async fn record_post_receive_with_options(
             }
         }
 
+        // Sync open/draft patches matching pushed Jujutsu `change-id` headers and link stacks.
+        for updated in sync_jj_patches_on_push(&bare, &updates, &author) {
+            let short_oid: String = updated.head_oid.chars().take(7).collect();
+            println!(
+                "veco: updated patch !{} via change-id -> {short_oid}",
+                updated.number
+            );
+            let cob_event = VecoEvent::CobChanged {
+                repo_uuid: rec.uuid,
+                kind: "patch".to_string(),
+                object_id: updated.id,
+                action: "synchronize".to_string(),
+                actor: actor_name.clone(),
+            };
+            dispatch_event(cfg, bus, &cob_event).await;
+        }
+
         // Auto-close issues referenced via `Fixes #N` / `Closes #N` / `Resolves #N` on default branch.
         for upd in &updates {
             if upd.ref_name != default_ref || upd.new_oid == ZERO_OID {
@@ -372,4 +390,384 @@ pub async fn run_from_stdin(cfg: &VecoConfig, store: &StateStore) -> Result<()> 
     let updates = parse_hook_lines(&input)?;
     record_post_receive_with_options(cfg, store, None, &repo_path, &actor, updates, push_options)
         .await
+}
+
+const MAX_JJ_PUSH_COMMITS: usize = 32;
+
+/// Inspects pushed branch commits for Jujutsu `change-id` headers, updates matching open patches,
+/// and links stacked open patches sharing parent-child `change-id` ancestry.
+pub fn sync_jj_patches_on_push(
+    bare_dir: &Path,
+    updates: &[RefUpdate],
+    author: &CommitAuthor,
+) -> Vec<Patch> {
+    let Ok(repo) = open_gix(bare_dir) else {
+        return Vec::new();
+    };
+
+    let mut pushed_by_change_id: HashMap<String, String> = HashMap::new();
+    for upd in updates {
+        if !upd.ref_name.starts_with("refs/heads/") || upd.new_oid == ZERO_OID {
+            continue;
+        }
+        let Ok(Some(new_tip)) = resolve_commit_oid(&repo, Some(&upd.new_oid)) else {
+            continue;
+        };
+        let hidden: Vec<gix::ObjectId> = if upd.old_oid != ZERO_OID {
+            resolve_commit_oid(&repo, Some(&upd.old_oid))
+                .ok()
+                .flatten()
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let walk = if hidden.is_empty() {
+            repo.rev_walk([new_tip]).all()
+        } else {
+            repo.rev_walk([new_tip]).with_hidden(hidden).all()
+        };
+
+        let mut inspected = 0usize;
+        if let Ok(iter) = walk {
+            for item in iter {
+                if inspected >= MAX_JJ_PUSH_COMMITS {
+                    break;
+                }
+                let Ok(step) = item else { continue };
+                inspected += 1;
+                if let Some(cid) = read_commit_change_id(&repo, step.id) {
+                    pushed_by_change_id
+                        .entry(cid)
+                        .or_insert_with(|| step.id.to_string());
+                }
+            }
+        }
+        if inspected == 0
+            && let Some(cid) = read_commit_change_id(&repo, new_tip)
+        {
+            pushed_by_change_id
+                .entry(cid)
+                .or_insert_with(|| new_tip.to_string());
+        }
+    }
+
+    let mut synced = Vec::new();
+    if !pushed_by_change_id.is_empty()
+        && let Ok(patches) = CobStore::list_patches(bare_dir, None)
+    {
+        for p in &patches {
+            if !matches!(p.state, PatchState::Open | PatchState::Draft) {
+                continue;
+            }
+            let Some(cid) = p.change_id.as_deref() else {
+                continue;
+            };
+            let Some(pushed_oid) = pushed_by_change_id.get(cid) else {
+                continue;
+            };
+            if p.head_oid == *pushed_oid || p.revisions.iter().any(|r| r.head_oid == *pushed_oid) {
+                continue;
+            }
+            if let Ok(updated) = CobStore::add_patch_revision(
+                bare_dir,
+                &p.id,
+                pushed_oid,
+                "updated by change-id push",
+                author,
+            ) {
+                synced.push(updated);
+            }
+        }
+    }
+
+    link_stacked_patches(bare_dir, &repo, author);
+    synced
+}
+
+fn link_stacked_patches(bare_dir: &Path, repo: &gix::Repository, author: &CommitAuthor) {
+    let Ok(patches) = CobStore::list_patches(bare_dir, None) else {
+        return;
+    };
+    let open_patches: Vec<Patch> = patches
+        .into_iter()
+        .filter(|p| {
+            matches!(p.state, PatchState::Open | PatchState::Draft) && p.change_id.is_some()
+        })
+        .collect();
+    if open_patches.len() < 2 {
+        return;
+    }
+
+    let by_cid: HashMap<String, &Patch> = open_patches
+        .iter()
+        .filter_map(|p| p.change_id.clone().map(|cid| (cid, p)))
+        .collect();
+
+    let mut parent_of: HashMap<String, String> = HashMap::new();
+    let mut participants: HashSet<String> = HashSet::new();
+
+    for p in &open_patches {
+        let Some(ref cid_b) = p.change_id else {
+            continue;
+        };
+        let Ok(Some(oid)) = resolve_commit_oid(repo, Some(&p.head_oid)) else {
+            continue;
+        };
+        let Ok(commit) = repo.find_commit(oid) else {
+            continue;
+        };
+        for parent_id in commit.parent_ids() {
+            if let Some(cid_a) = read_commit_change_id(repo, parent_id.detach())
+                && cid_a != *cid_b
+                && by_cid.contains_key(&cid_a)
+            {
+                parent_of.insert(cid_b.clone(), cid_a.clone());
+                participants.insert(cid_a);
+                participants.insert(cid_b.clone());
+                break;
+            }
+        }
+    }
+
+    if participants.is_empty() {
+        return;
+    }
+
+    let mut root_for: HashMap<String, String> = HashMap::new();
+    for cid in &participants {
+        let mut cur = cid.as_str();
+        let mut visited = HashSet::new();
+        visited.insert(cur);
+        while let Some(parent_cid) = parent_of.get(cur) {
+            if !visited.insert(parent_cid.as_str()) {
+                break;
+            }
+            cur = parent_cid.as_str();
+        }
+        root_for.insert(cid.clone(), cur.to_string());
+    }
+
+    let mut stack_id_for_root: HashMap<String, String> = HashMap::new();
+    for cid in &participants {
+        let root = &root_for[cid];
+        if let Some(patch) = by_cid.get(root)
+            && let Some(ref existing) = patch.stack_id
+        {
+            stack_id_for_root
+                .entry(root.clone())
+                .or_insert_with(|| existing.clone());
+        }
+    }
+    for cid in &participants {
+        let root = &root_for[cid];
+        if let Some(patch) = by_cid.get(cid)
+            && let Some(ref existing) = patch.stack_id
+        {
+            stack_id_for_root
+                .entry(root.clone())
+                .or_insert_with(|| existing.clone());
+        }
+    }
+    for root in root_for.values() {
+        stack_id_for_root
+            .entry(root.clone())
+            .or_insert_with(|| format!("stack-{}", &root[..root.len().min(12)]));
+    }
+
+    for cid in &participants {
+        let Some(patch) = by_cid.get(cid) else {
+            continue;
+        };
+        let desired_stack = Some(stack_id_for_root[&root_for[cid]].clone());
+        let desired_parent = parent_of.get(cid).cloned();
+        if patch.stack_id == desired_stack && patch.stack_parent_change_id == desired_parent {
+            continue;
+        }
+        let _ = CobStore::set_patch_stack(
+            bare_dir,
+            &patch.id,
+            Some(cid.clone()),
+            desired_stack,
+            desired_parent,
+            author,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use tempfile::tempdir;
+
+    use crate::git::init_bare_git_dir;
+    use crate::git::write::{FileWriteRequest, write_file_in_bare_repo};
+
+    fn hash_commit(bare: &Path, raw: &str) -> String {
+        let mut child = Command::new("git")
+            .arg("--git-dir")
+            .arg(bare)
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(raw.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn set_ref(bare: &Path, full_ref: &str, oid: &str) {
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(bare)
+            .args(["update-ref", full_ref, oid])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    #[test]
+    fn syncs_jj_change_id_revisions_and_links_stacked_patches_idempotently() {
+        let tmp = tempdir().unwrap();
+        let bare = tmp.path().join("stack.git");
+        init_bare_git_dir(&bare, "main").unwrap();
+
+        let author = CommitAuthor {
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+        };
+        let base = write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "README.md".into(),
+                content: b"# stack\n".to_vec(),
+                message: "init".into(),
+                author: author.clone(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        let tree_oid = {
+            let out = Command::new("git")
+                .arg("--git-dir")
+                .arg(&bare)
+                .args(["rev-parse", &format!("{}^{{tree}}", base.commit_oid)])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let ts = Utc::now().timestamp();
+        let cid_a = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzk";
+        let cid_b = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzl";
+
+        let commit_a1 = hash_commit(
+            &bare,
+            &format!(
+                "tree {tree_oid}\nparent {}\nauthor Alice <alice@example.com> {ts} +0000\ncommitter Alice <alice@example.com> {ts} +0000\nchange-id {cid_a}\n\npatch A v1\n",
+                base.commit_oid
+            ),
+        );
+        let commit_b1 = hash_commit(
+            &bare,
+            &format!(
+                "tree {tree_oid}\nparent {commit_a1}\nauthor Alice <alice@example.com> {} +0000\ncommitter Alice <alice@example.com> {} +0000\nchange-id {cid_b}\n\npatch B v1\n",
+                ts + 1,
+                ts + 1
+            ),
+        );
+        set_ref(&bare, "refs/heads/feat-a", &commit_a1);
+        set_ref(&bare, "refs/heads/feat-b", &commit_b1);
+
+        let patch_a = CobStore::create_patch(
+            &bare,
+            &NewPatchRequest {
+                title: "Patch A".into(),
+                description: "base change".into(),
+                base_branch: "main".into(),
+                head_branch: "feat-a".into(),
+                labels: Vec::new(),
+                draft: false,
+                author: author.clone(),
+            },
+        )
+        .unwrap();
+        let patch_b = CobStore::create_patch(
+            &bare,
+            &NewPatchRequest {
+                title: "Patch B".into(),
+                description: "stacked change".into(),
+                base_branch: "main".into(),
+                head_branch: "feat-b".into(),
+                labels: Vec::new(),
+                draft: false,
+                author: author.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(patch_a.change_id.as_deref(), Some(cid_a));
+        assert_eq!(patch_b.change_id.as_deref(), Some(cid_b));
+
+        // Rewrite both commits with new OIDs carrying the same change-ids on a single bookmark push.
+        let commit_a2 = hash_commit(
+            &bare,
+            &format!(
+                "tree {tree_oid}\nparent {}\nauthor Alice <alice@example.com> {} +0000\ncommitter Alice <alice@example.com> {} +0000\nchange-id {cid_a}\n\npatch A v2\n",
+                base.commit_oid,
+                ts + 2,
+                ts + 2
+            ),
+        );
+        let commit_b2 = hash_commit(
+            &bare,
+            &format!(
+                "tree {tree_oid}\nparent {commit_a2}\nauthor Alice <alice@example.com> {} +0000\ncommitter Alice <alice@example.com> {} +0000\nchange-id {cid_b}\n\npatch B v2\n",
+                ts + 3,
+                ts + 3
+            ),
+        );
+        set_ref(&bare, "refs/heads/jj-bookmark", &commit_b2);
+
+        let updates = vec![RefUpdate {
+            ref_name: "refs/heads/jj-bookmark".into(),
+            old_oid: ZERO_OID.into(),
+            new_oid: commit_b2.clone(),
+        }];
+
+        let synced = sync_jj_patches_on_push(&bare, &updates, &author);
+        assert_eq!(synced.len(), 2);
+
+        let a_after = CobStore::get_patch(&bare, &patch_a.id).unwrap();
+        let b_after = CobStore::get_patch(&bare, &patch_b.id).unwrap();
+        assert_eq!(a_after.head_oid, commit_a2);
+        assert_eq!(b_after.head_oid, commit_b2);
+        assert_eq!(a_after.revisions.len(), 2);
+        assert_eq!(b_after.revisions.len(), 2);
+        assert!(a_after.stack_id.is_some());
+        assert_eq!(a_after.stack_id, b_after.stack_id);
+        assert_eq!(a_after.stack_parent_change_id, None);
+        assert_eq!(b_after.stack_parent_change_id.as_deref(), Some(cid_a));
+
+        // Second identical sync is a no-op (idempotent).
+        let synced_again = sync_jj_patches_on_push(&bare, &updates, &author);
+        assert!(synced_again.is_empty());
+        let a_repeat = CobStore::get_patch(&bare, &patch_a.id).unwrap();
+        let b_repeat = CobStore::get_patch(&bare, &patch_b.id).unwrap();
+        assert_eq!(a_repeat.cob_head_oid, a_after.cob_head_oid);
+        assert_eq!(b_repeat.cob_head_oid, b_after.cob_head_oid);
+    }
 }

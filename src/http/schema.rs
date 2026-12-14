@@ -175,6 +175,10 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({ "get": { "summary": "Parallel code and commit search across visible repos" } }),
         ),
         (
+            "/api/v1/veco/activity/heatmap",
+            json!({ "get": { "summary": "Aggregated daily contribution heatmap across readable repos" } }),
+        ),
+        (
             "/api/v1/veco/rad/status",
             json!({ "get": { "summary": "Get Radicle node status" } }),
         ),
@@ -203,7 +207,7 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({
                 "get": {
                     "summary": "Repository GET operations",
-                    "description": "info, summary, deploy-keys, branches, tags, commits, commit, verify, tree, blob (?highlight=tokens|html), raw, blame, diff, compare, archive, releases, releases/links, wiki, issues, patches, patches/diff, patches/mergeable, rad, mirrors, webhooks, webhooks/deliveries, ci, badge/ci.svg, badge/release.svg, badge/issues.svg, feed/commits.atom, feed/releases.atom, feed/issues.atom"
+                    "description": "info, summary, deploy-keys, branches, tags, commits, graph (?rev=...&limit=...&revset=...), commit, verify, tree, blob (?highlight=tokens|html), symbols (?rev=...&path=...), treemap (?rev=...), pulse (?rev=...&days=...), raw, blame, diff, compare, archive, releases, releases/links, wiki, issues, patches, patches/diff, patches/mergeable, rad, mirrors, webhooks, webhooks/deliveries, ci, badge/ci.svg, badge/release.svg, badge/issues.svg, feed/commits.atom, feed/releases.atom, feed/issues.atom"
                 },
                 "post": {
                     "summary": "Repository POST operations",

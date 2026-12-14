@@ -7,6 +7,7 @@ pub mod merge;
 pub mod read;
 pub mod search;
 pub mod summary;
+pub mod symbols;
 pub mod verify;
 pub mod write;
 
