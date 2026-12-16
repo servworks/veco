@@ -3,6 +3,7 @@
 pub mod api_auth;
 pub mod api_compat;
 pub mod api_veco;
+pub mod api_workspace;
 pub mod metrics;
 pub mod ratelimit;
 pub mod raw;

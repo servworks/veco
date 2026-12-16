@@ -152,6 +152,7 @@ pub fn import_legacy(
             rid: rid.clone(),
             private,
             archived,
+            is_template: false,
             description,
             default_branch,
             topics: Vec::new(),
@@ -169,6 +170,7 @@ pub fn import_legacy(
             },
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
+            deployments: Vec::new(),
             created_at: now,
             updated_at: now,
         };

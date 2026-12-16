@@ -50,6 +50,30 @@ pub struct UserRecord {
     /// User's registered GPG keys.
     #[serde(default)]
     pub gpg_keys: Vec<GpgKeyRecord>,
+    /// Optional profile bio markdown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bio: String,
+    /// Optional profile location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Optional personal website URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<String>,
+    /// Optional pronouns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pronouns: Option<String>,
+    /// Optional short status message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
+    /// Optional avatar URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    /// Additional external profile links.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+    /// Linked external Gate / OIDC subject identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_subject: Option<String>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Last modification timestamp.
@@ -463,6 +487,33 @@ pub struct ReleaseAssetLink {
     pub created_at: DateTime<Utc>,
 }
 
+/// Recorded deployment event associated with a commit SHA and environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentRecord {
+    /// Unique deployment identifier.
+    pub id: String,
+    /// Target environment name (e.g. `production`, `staging`, `hive`).
+    pub environment: String,
+    /// Deployed commit SHA.
+    pub commit_oid: String,
+    /// Optional ref or tag deployed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_name: Option<String>,
+    /// Deployment state (`pending`, `in_progress`, `success`, `failure`, `rolled_back`).
+    pub status: String,
+    /// Optional deployment or run URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Actor or service that recorded the deployment.
+    #[serde(default)]
+    pub actor: String,
+    /// Optional Cast run identifier that produced this deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cast_run_id: Option<String>,
+    /// Deployment timestamp.
+    pub deployed_at: DateTime<Utc>,
+}
+
 /// Persistent repository metadata record stored in `state_dir/repos/<uuid>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRecord {
@@ -479,6 +530,9 @@ pub struct RepoRecord {
     /// Whether the repository is archived (read-only lock).
     #[serde(default)]
     pub archived: bool,
+    /// Whether the repository is listed in the template catalog.
+    #[serde(default)]
+    pub is_template: bool,
     /// Repository description.
     #[serde(default)]
     pub description: String,
@@ -514,6 +568,9 @@ pub struct RepoRecord {
     /// External release artifact links (e.g. static binaries hosted in `bank`).
     #[serde(default)]
     pub release_links: Vec<ReleaseAssetLink>,
+    /// Recorded deployments targeting this repository's commits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deployments: Vec<DeploymentRecord>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Last update timestamp.
@@ -667,6 +724,14 @@ impl StateStore {
             did: None,
             mirror_namespace: None,
             gpg_keys: Vec::new(),
+            bio: String::new(),
+            location: None,
+            website: None,
+            pronouns: None,
+            status_text: None,
+            avatar_url: None,
+            links: Vec::new(),
+            gate_subject: None,
             created_at: now,
             updated_at: now,
         };
@@ -1572,6 +1637,7 @@ mod tests {
             rid: Some("rad:z3gqcJUoA1n9HaHKufZs5FCSGgv5".into()),
             private: true,
             archived: false,
+            is_template: false,
             description: String::new(),
             default_branch: "main".into(),
             topics: Vec::new(),
@@ -1589,6 +1655,7 @@ mod tests {
             },
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
+            deployments: Vec::new(),
             created_at: now,
             updated_at: now,
         };

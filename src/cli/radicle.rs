@@ -779,8 +779,10 @@ pub fn handle_patch(
                 (Some(file_path), Some(line)) => Some(crate::radicle::CommentLocation {
                     file_path,
                     line,
+                    end_line: None,
                     side,
                     commit_oid: commit,
+                    suggestion: None,
                 }),
                 _ => None,
             };

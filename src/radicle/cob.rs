@@ -32,19 +32,25 @@ struct CobManifest {
     version: u32,
 }
 
-/// Optional inline code-review location on a patch diff.
+/// Optional inline code-review location on a patch diff (supports multi-line ranges and suggestions).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommentLocation {
     /// File path relative to repository root.
     pub file_path: String,
-    /// 1-based line number in the target diff side.
+    /// 1-based start line number in the target diff side.
     pub line: u32,
+    /// Optional 1-based inclusive end line for multi-line comments and suggestions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
     /// Diff side (`old` or `new`, defaults to `new`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<String>,
     /// Optional commit OID the inline comment targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_oid: Option<String>,
+    /// Optional suggested replacement text for `[line..=end_line]` (one-click apply).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
 }
 
 /// Worktree-free mergeability check result for a patch.
@@ -76,6 +82,12 @@ pub struct CobComment {
     /// Optional inline diff location for code-review comments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<CommentLocation>,
+    /// Whether this comment thread has been resolved.
+    #[serde(default)]
+    pub resolved: bool,
+    /// User who resolved or reopened this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
@@ -248,6 +260,39 @@ pub struct PatchMergeRecord {
     pub merged_at: DateTime<Utc>,
 }
 
+/// Opt-in automatic merge configuration stored on a patch COB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoMergeConfig {
+    /// Whether auto-merge is active for this patch.
+    pub enabled: bool,
+    /// Preferred merge strategy (`merge`, `squash`, `rebase`).
+    pub strategy: MergeStrategy,
+    /// User who enabled auto-merge.
+    pub enabled_by: String,
+    /// Timestamp when auto-merge was configured.
+    pub enabled_at: DateTime<Utc>,
+}
+
+/// Merge queue state recorded on a patch COB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeQueueEntry {
+    /// Queue status (`queued`, `checking`, `merged`, `rejected`).
+    pub status: String,
+    /// Merge strategy requested.
+    pub strategy: MergeStrategy,
+    /// User who queued the patch.
+    pub queued_by: String,
+    /// Expected base branch OID at enqueue time.
+    pub expected_base_oid: String,
+    /// Expected patch head OID at enqueue time.
+    pub expected_head_oid: String,
+    /// Optional failure or rejection reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Timestamp when queued or updated.
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Action envelope stored inside an `xyz.radicle.patch` COB commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -297,6 +342,22 @@ enum PatchOp {
     },
     Lifecycle {
         state: PatchState,
+    },
+    RequestReviewers {
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
+    ResolveThread {
+        comment_id: String,
+        resolved: bool,
+    },
+    SetAutoMerge {
+        config: Option<AutoMergeConfig>,
+    },
+    SetMergeQueue {
+        entry: Option<MergeQueueEntry>,
     },
 }
 
@@ -350,6 +411,15 @@ pub struct Patch {
     /// Parent patch's Jujutsu change ID when stacked on another patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_parent_change_id: Option<String>,
+    /// Requested reviewer usernames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_reviewers: Vec<String>,
+    /// Opt-in automatic merge configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merge: Option<AutoMergeConfig>,
+    /// Merge queue entry when queued or recently checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue: Option<MergeQueueEntry>,
 }
 
 impl Patch {
@@ -907,6 +977,91 @@ impl CobStore {
         )?;
         Self::get_patch(bare_dir, &patch.id)
     }
+
+    /// Adds or removes requested reviewers on a patch COB.
+    pub fn request_patch_reviewers(
+        bare_dir: &Path,
+        id_or_num: &str,
+        add: Vec<String>,
+        remove: Vec<String>,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::RequestReviewers {
+                add: normalize_tags(add),
+                remove: normalize_tags(remove),
+            },
+            author,
+        )?;
+        Self::get_patch(bare_dir, &patch.id)
+    }
+
+    /// Marks a patch comment thread as resolved or unresolved.
+    pub fn resolve_patch_thread(
+        bare_dir: &Path,
+        id_or_num: &str,
+        comment_id: &str,
+        resolved: bool,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        if !patch.comments.iter().any(|c| c.id == comment_id) {
+            return Err(VecoError::NotFound(format!(
+                "comment not found: {comment_id}"
+            )));
+        }
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::ResolveThread {
+                comment_id: comment_id.to_string(),
+                resolved,
+            },
+            author,
+        )?;
+        Self::get_patch(bare_dir, &patch.id)
+    }
+
+    /// Enables or disables opt-in auto-merge on a patch COB.
+    pub fn set_patch_auto_merge(
+        bare_dir: &Path,
+        id_or_num: &str,
+        config: Option<AutoMergeConfig>,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::SetAutoMerge { config },
+            author,
+        )?;
+        Self::get_patch(bare_dir, &patch.id)
+    }
+
+    /// Records or clears a merge queue entry on a patch COB.
+    pub fn set_patch_merge_queue(
+        bare_dir: &Path,
+        id_or_num: &str,
+        entry: Option<MergeQueueEntry>,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::SetMergeQueue { entry },
+            author,
+        )?;
+        Self::get_patch(bare_dir, &patch.id)
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1093,6 +1248,8 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     body,
                     reply_to,
                     location: None,
+                    resolved: false,
+                    resolved_by: None,
                     created_at: ev.timestamp,
                 });
             }
@@ -1156,6 +1313,9 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
     let mut change_id: Option<String> = None;
     let mut stack_id: Option<String> = None;
     let mut stack_parent_change_id: Option<String> = None;
+    let mut requested_reviewers = BTreeSet::new();
+    let mut auto_merge: Option<AutoMergeConfig> = None;
+    let mut merge_queue: Option<MergeQueueEntry> = None;
     let created_at = first.timestamp;
     let author = first.author.clone();
     let mut updated_at = created_at;
@@ -1234,6 +1394,8 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     body,
                     reply_to,
                     location,
+                    resolved: false,
+                    resolved_by: None,
                     created_at: ev.timestamp,
                 });
             }
@@ -1265,6 +1427,29 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
             }
             PatchOp::Lifecycle { state: st } => {
                 state = st;
+            }
+            PatchOp::RequestReviewers { add, remove } => {
+                for r in add {
+                    requested_reviewers.insert(r);
+                }
+                for r in remove {
+                    requested_reviewers.remove(&r);
+                }
+            }
+            PatchOp::ResolveThread {
+                comment_id,
+                resolved,
+            } => {
+                if let Some(c) = comments.iter_mut().find(|c| c.id == comment_id) {
+                    c.resolved = resolved;
+                    c.resolved_by = Some(ev.author);
+                }
+            }
+            PatchOp::SetAutoMerge { config } => {
+                auto_merge = config;
+            }
+            PatchOp::SetMergeQueue { entry } => {
+                merge_queue = entry;
             }
         }
     }
@@ -1299,6 +1484,9 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
         change_id,
         stack_id,
         stack_parent_change_id,
+        requested_reviewers: requested_reviewers.into_iter().collect(),
+        auto_merge,
+        merge_queue,
     })
 }
 
