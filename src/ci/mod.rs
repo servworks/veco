@@ -116,12 +116,25 @@ impl CiEngine {
             updated_at: Utc::now(),
         };
 
-        self.store.update_repo(rec.uuid, |r| {
+        self.persist_status(rec.uuid, status)
+    }
+
+    fn persist_status(
+        &self,
+        repo_uuid: uuid::Uuid,
+        status: CiStatusRecord,
+    ) -> Result<CiStatusRecord> {
+        let mut current = None;
+        self.store.update_repo(repo_uuid, |r| {
             if let Some(existing) = r
                 .ci_statuses
                 .iter_mut()
                 .find(|s| s.commit == status.commit && s.context == status.context)
             {
+                if existing.updated_at > status.updated_at {
+                    current = Some(existing.clone());
+                    return Ok(());
+                }
                 *existing = status.clone();
             } else {
                 r.ci_statuses.push(status.clone());
@@ -134,11 +147,14 @@ impl CiEngine {
             Ok(())
         })?;
 
+        if let Some(newer) = current {
+            return Ok(newer);
+        }
         self.bus.publish(VecoEvent::CiStatusUpdated {
-            repo_uuid: rec.uuid,
+            repo_uuid,
             commit: status.commit.clone(),
             context: status.context.clone(),
-            state: state_norm,
+            state: status.state.clone(),
         });
         Ok(status)
     }
@@ -193,6 +209,11 @@ impl CiEngine {
             });
         };
 
+        if !(7..=64).contains(&commit.trim().len())
+            || !commit.trim().bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(VecoError::InvalidInput("invalid commit SHA".into()));
+        }
         let base = build_url.trim_end_matches('/');
         let trigger_format = self
             .config
@@ -204,6 +225,7 @@ impl CiEngine {
             .to_ascii_lowercase();
         let token = self.config.ci.load_effective_token()?;
 
+        let started = Utc::now();
         let resp = if trigger_format == "gitea_webhook" {
             let repo_canonical = repo_path.canonical();
             let mut parts = repo_canonical.split('/');
@@ -337,12 +359,15 @@ impl CiEngine {
         };
 
         let status = resp.status();
-        let ok = status.is_success();
+        let mut ok = status.is_success();
         let (run_id, runs_url) = if ok {
             resp.json::<serde_json::Value>()
                 .await
                 .ok()
                 .map(|v| {
+                    if v["ignored"] == true {
+                        ok = false;
+                    }
                     let rid = v
                         .get("run_id")
                         .or_else(|| v.get("id"))
@@ -366,14 +391,20 @@ impl CiEngine {
                 (None, Some(url)) => url,
                 (None, None) => format!("{base}/repos/{}/runs", repo_path.canonical()),
             };
-            let _ = self.record_status(
-                repo_path,
-                commit,
-                "cast",
-                "pending",
-                Some(target_url),
-                "triggered by veco",
-            );
+            if let Some(repo) = self.store.get_repo_by_path(repo_path)? {
+                crate::git::write::validate_release_link_url(&target_url)?;
+                self.persist_status(
+                    repo.uuid,
+                    CiStatusRecord {
+                        commit: commit.trim().to_ascii_lowercase(),
+                        context: "cast".into(),
+                        state: "pending".into(),
+                        target_url: Some(target_url),
+                        description: "triggered by veco".into(),
+                        updated_at: started,
+                    },
+                )?;
+            }
         }
         Ok(CiTriggerReport {
             repo_path: repo_path.canonical(),

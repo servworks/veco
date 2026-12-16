@@ -6,6 +6,7 @@ pub mod config;
 pub mod git;
 pub mod ops;
 pub mod radicle;
+pub mod workspace;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -179,6 +180,22 @@ pub enum Command {
     Api(ApiCmd),
     /// Inspect language registry and dynamic Tree-sitter syntax highlighting (`veco lang`).
     Lang(git::LangCmd),
+    /// Show the aggregated personal workspace dashboard (`veco dashboard`).
+    Dashboard,
+    /// Show the chronological activity feed across watched repositories (`veco feed`).
+    Feed(workspace::FeedArgs),
+    /// Manage the unified notification inbox and activity reconciliation (`veco inbox`).
+    Inbox(workspace::InboxCmd),
+    /// Manage personal workspace preferences, pins, notes, bookmarks, palette, and bulk ops (`veco workspace`).
+    Workspace(workspace::WorkspaceCmd),
+    /// Manage developer profiles, follows, curated collections, discovery, and endorsements (`veco social`).
+    Social(workspace::SocialCmd),
+    /// Manage standalone code snippets (`veco snippet`).
+    Snippet(workspace::SnippetCmd),
+    /// Advanced patch review workflows, stacks, suggestions, conflicts, and merge queue (`veco review`).
+    Review(workspace::ReviewCmd),
+    /// Repository intelligence, symbol search, release changelog, health, and ecosystem traceability (`veco intel`).
+    Intel(workspace::IntelCmd),
 }
 
 /// Arguments for the hidden native `russh` SSH mirror transport (`veco __ssh-transport`).
@@ -1025,6 +1042,16 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
         },
         Command::Lang(cmd) => git::handle_lang(cmd, &cfg, cli.json),
+        Command::Dashboard => workspace::handle_dashboard(&cfg, &store, &actor, cli.json),
+        Command::Feed(args) => workspace::handle_feed(args, &cfg, &store, &actor, cli.json),
+        Command::Inbox(cmd) => workspace::handle_inbox(cmd, &cfg, &store, &actor, cli.json),
+        Command::Workspace(cmd) => {
+            workspace::handle_workspace(cmd, &cfg, &store, &bus, &actor, cli.json)
+        }
+        Command::Social(cmd) => workspace::handle_social(cmd, &cfg, &store, &actor, cli.json),
+        Command::Snippet(cmd) => workspace::handle_snippet(cmd, &store, &actor, cli.json),
+        Command::Review(cmd) => workspace::handle_review(cmd, &cfg, &store, &bus, &actor, cli.json),
+        Command::Intel(cmd) => workspace::handle_intel(cmd, &cfg, &store, &actor, cli.json).await,
     }
 }
 
@@ -1068,6 +1095,29 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     let state = crate::http::AppState::try_new(cfg.clone(), store.clone(), bus.clone())?;
     let auth_bg_tasks = state.jwt.spawn_background_tasks();
 
+    let cfg_ws = cfg.clone();
+    let store_ws = store.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::workspace::ActivityIndexStore::reconcile(&cfg_ws, &store_ws)
+    })
+    .await
+    {
+        Ok(Ok(count)) => {
+            tracing::info!(indexed = count, "reconciled workspace activity index");
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "workspace activity index reconciliation failed on startup");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "workspace activity index reconciliation task failed");
+        }
+    }
+
+    let workspace_task = crate::workspace::ActivityIndexStore::spawn_event_listener(
+        cfg.clone(),
+        store.clone(),
+        bus.clone(),
+    );
     let rad_task = state.radicle.clone().spawn_event_listener(bus.clone());
     let mirror_task =
         crate::mirror::MirrorEngine::new(cfg.clone(), store.clone()).spawn_workers(bus.clone());
@@ -1075,6 +1125,7 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
         .spawn_event_listener(bus.clone());
     let ci_task = crate::ci::CiEngine::new(cfg.clone(), store.clone(), bus.clone())
         .spawn_event_listener(bus.clone());
+    let merge_task = crate::review::queue::spawn(cfg.clone(), store.clone(), bus.clone());
     let maint_task = crate::maint::spawn_scheduler(cfg.clone(), store.clone());
 
     let http_listener = tokio::net::TcpListener::bind(&cfg.server.http_addr).await?;
@@ -1135,6 +1186,8 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
 
     let _ = stop_tx.send(true);
     signal_task.abort();
+    workspace_task.abort();
+    merge_task.abort();
     rad_task.abort();
     mirror_task.abort();
     webhook_task.abort();

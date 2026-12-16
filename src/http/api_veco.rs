@@ -125,6 +125,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/veco/mirrors", get(list_all_mirrors))
         .route("/api/v1/veco/doctor", get(doctor_check))
         .route("/api/v1/veco/stats", get(storage_stats))
+        .merge(crate::http::api_workspace::router())
         .route(
             "/api/v1/veco/repo/{*rest}",
             get(repo_ops_get)
@@ -422,7 +423,7 @@ fn default_key_title() -> String {
     "default".to_string()
 }
 
-fn require_self_or_admin(caller: &Principal, username: &str) -> Result<()> {
+pub(crate) fn require_self_or_admin(caller: &Principal, username: &str) -> Result<()> {
     if caller.is_admin() {
         return Ok(());
     }
@@ -1503,6 +1504,8 @@ async fn code_search(
 #[derive(Deserialize, Default)]
 struct ActivityHeatmapParams {
     #[serde(default)]
+    public_only: bool,
+    #[serde(default)]
     owner: Option<String>,
     #[serde(default)]
     days: Option<u32>,
@@ -1533,6 +1536,9 @@ async fn activity_heatmap(
 
     let mut bare_dirs = Vec::new();
     for rec in candidate_repos {
+        if params.public_only && rec.private {
+            continue;
+        }
         if bare_dirs.len() >= 30 {
             break;
         }
@@ -1705,6 +1711,24 @@ struct RepoOpQuery {
     revset: Option<String>,
     #[serde(default)]
     days: Option<u32>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    patch_number: Option<u64>,
+    #[serde(default)]
+    start_line: Option<u32>,
+    #[serde(default)]
+    end_line: Option<u32>,
+    #[serde(default)]
+    max_commits: Option<usize>,
+    #[serde(default)]
+    top_hotspots: Option<usize>,
 }
 
 fn split_repo_op(rest: &str) -> Result<(RepoPath, &str)> {
@@ -1730,6 +1754,19 @@ async fn repo_ops_get(
     let bare = rp.bare_disk_path(&state.config.repos_dir);
 
     match op {
+        "watch/preset" => {
+            let username = require_user_principal(&principal)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let personal = crate::workspace::PersonalStateStore::load(&state.store, &username)?;
+            let preset = crate::workspace::WorkspaceEngine::effective_watch_preset(
+                &personal, &rec, &username,
+            )
+            .unwrap_or(crate::workspace::WatchPreset::Ignore);
+            Ok(Json(preset).into_response())
+        }
         "info" => {
             let rec = state
                 .store
@@ -2068,6 +2105,301 @@ async fn repo_ops_get(
                 kind,
             )?)
         }
+        "related" => {
+            let limit = q.limit.unwrap_or(10).clamp(1, 50);
+            Ok(Json(crate::social::SocialEngine::related_projects(
+                &state.config,
+                &state.store,
+                &principal,
+                &rp,
+                limit,
+            )?)
+            .into_response())
+        }
+        "reputation" => Ok(Json(crate::social::SocialEngine::repo_reputation(
+            &state.config,
+            &state.store,
+            &principal,
+            &rp,
+        )?)
+        .into_response()),
+        "patches/stack" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let target_branch = match q.id.as_deref() {
+                Some(pid) => CobStore::get_patch(&bare, pid)?.base_branch,
+                None => rec.default_branch.clone(),
+            };
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let acl = AclEngine::new(policy, state.store.clone());
+            let dec = acl.evaluate(&AuthzRequest {
+                principal: principal.clone(),
+                action: "patch:merge".into(),
+                path: rp.clone(),
+                ref_name: Some(format!("refs/heads/{target_branch}")),
+                repo: Some(rec.clone()),
+            })?;
+            Ok(Json(crate::review::build_patch_stack(
+                &bare,
+                q.id.as_deref(),
+                Some(&dec.requirements),
+                &rec.ci_statuses,
+            )?)
+            .into_response())
+        }
+        "patches/changes" => {
+            let username = require_user_principal(&principal)?;
+            let id =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            Ok(Json(crate::review::changes_since_last_review(
+                &state.config,
+                &state.store,
+                &username,
+                rec.uuid,
+                &bare,
+                id,
+            )?)
+            .into_response())
+        }
+        "patches/pending" => {
+            let username = require_user_principal(&principal)?;
+            let id =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            Ok(Json(crate::review::list_pending_comments(
+                &state.store,
+                &username,
+                rec.uuid,
+                &bare,
+                id,
+            )?)
+            .into_response())
+        }
+        "patches/reviewers/suggest" => {
+            let id =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
+            let limit = q.limit.unwrap_or(5).clamp(1, 20);
+            Ok(Json(crate::review::suggest_reviewers(
+                &state.config,
+                &state.store,
+                &rp,
+                &bare,
+                id,
+                limit,
+            )?)
+            .into_response())
+        }
+        "patches/timeline" => {
+            let id =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            Ok(Json(crate::review::patch_timeline(&rec, &bare, id)?).into_response())
+        }
+        "patches/readiness" => {
+            let id =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
+            Ok(Json(crate::review::merge_readiness(
+                &state.config,
+                &state.store,
+                &rp,
+                &bare,
+                id,
+                &principal,
+            )?)
+            .into_response())
+        }
+        "patches/conflicts" => {
+            let id =
+                q.id.as_deref()
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
+            Ok(Json(crate::review::inspect_conflicts(&bare, id)?).into_response())
+        }
+        "evolution" => {
+            let file = q
+                .path
+                .as_deref()
+                .ok_or_else(|| VecoError::InvalidInput("missing ?path=<file>".into()))?;
+            let limit = q.limit.unwrap_or(200);
+            Ok(Json(crate::intel::file_evolution(
+                &bare,
+                q.rev.as_deref(),
+                file,
+                limit,
+            )?)
+            .into_response())
+        }
+        "ownership" => {
+            let max_commits = q.max_commits.or(q.limit).unwrap_or(500);
+            let top_hotspots = q.top_hotspots.unwrap_or(25);
+            Ok(Json(crate::intel::repo_ownership_and_churn(
+                &bare,
+                q.rev.as_deref(),
+                max_commits,
+                top_hotspots,
+            )?)
+            .into_response())
+        }
+        "deps" => {
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let acl = AclEngine::new(policy, state.store.clone());
+            Ok(Json(crate::intel::dependency_graph(
+                &state.config,
+                &state.store,
+                &acl,
+                &principal,
+                Some(&rp),
+            )?)
+            .into_response())
+        }
+        "references" => {
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let acl = AclEngine::new(policy, state.store.clone());
+            let max_commits = q.max_commits.or(q.limit).unwrap_or(200);
+            Ok(Json(crate::intel::linked_references(
+                &state.config,
+                &state.store,
+                &acl,
+                &principal,
+                &rp,
+                max_commits,
+            )?)
+            .into_response())
+        }
+        "releases/compare" => {
+            let from_ref = q
+                .from
+                .as_deref()
+                .or(q.base.as_deref())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?from=<ref>".into()))?;
+            let to_ref =
+                q.to.as_deref()
+                    .or(q.head.as_deref())
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?to=<ref>".into()))?;
+            Ok(Json(crate::intel::compare_releases(&bare, from_ref, to_ref)?).into_response())
+        }
+        "health" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            Ok(Json(crate::intel::repo_health(&bare, &rec, q.rev.as_deref())?).into_response())
+        }
+        "trace" => {
+            let cfg = state.config.clone();
+            let store = state.store.clone();
+            let principal_owned = principal.clone();
+            let rp_owned = rp.clone();
+            let rev_owned = q.rev.clone().or_else(|| q.commit.clone());
+            let handle = tokio::runtime::Handle::current();
+            let report = tokio::time::timeout(
+                Duration::from_secs(20),
+                tokio::task::spawn_blocking(move || {
+                    handle.block_on(crate::integrations::trace_commit(
+                        &cfg,
+                        &store,
+                        &principal_owned,
+                        &rp_owned,
+                        rev_owned.as_deref(),
+                    ))
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::ServiceUnavailable("commit trace timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("commit trace task failed: {e}")))??;
+            Ok(Json(report).into_response())
+        }
+        "deployments" => {
+            let commit_filter = q.commit.as_deref().or(q.rev.as_deref());
+            Ok(Json(crate::integrations::CastIntegration::list_deployments(
+                &state.store,
+                &rp,
+                commit_filter,
+            )?)
+            .into_response())
+        }
+        "artifacts" => {
+            let target_ref = q
+                .commit
+                .as_deref()
+                .or(q.rev.as_deref())
+                .or(q.tag.as_deref())
+                .unwrap_or("HEAD");
+            let commit_oid = crate::git::read::open_gix(&bare)
+                .ok()
+                .and_then(|gix_repo| {
+                    crate::git::read::resolve_commit_oid(&gix_repo, Some(target_ref))
+                        .ok()
+                        .flatten()
+                })
+                .map(|oid| oid.to_string())
+                .unwrap_or_else(|| target_ref.to_string());
+            Ok(Json(
+                crate::integrations::BankIntegration::fetch_commit_artifacts(
+                    &state.config,
+                    &state.store,
+                    &rp,
+                    &commit_oid,
+                    q.tag.as_deref(),
+                )
+                .await?,
+            )
+            .into_response())
+        }
+        "rad/availability" => Ok(Json(crate::integrations::radicle_availability(
+            &state.config,
+            &state.store,
+            &rp,
+        )?)
+        .into_response()),
+        "commands" => {
+            let default_branch = state.store.get_repo_by_path(&rp)?.map(|r| r.default_branch);
+            let branch = q
+                .branch
+                .as_deref()
+                .or(q.rev.as_deref())
+                .or(default_branch.as_deref());
+            Ok(Json(crate::workspace::dx::copy_ready_git_commands(
+                &state.config,
+                &rp.canonical(),
+                branch,
+                q.patch_number,
+            ))
+            .into_response())
+        }
+        "permalink" => {
+            let file = q
+                .path
+                .as_deref()
+                .ok_or_else(|| VecoError::InvalidInput("missing ?path=<file>".into()))?;
+            Ok(Json(crate::workspace::dx::resolve_permalink(
+                &state.config,
+                &state.store,
+                &principal,
+                &rp,
+                q.rev.as_deref(),
+                file,
+                q.start_line,
+                q.end_line,
+            )?)
+            .into_response())
+        }
         other => Err(VecoError::NotFound(format!("unknown repo operation: {other}")).into()),
     }
 }
@@ -2356,12 +2688,20 @@ async fn repo_ops_post(
                 (Some(fp), Some(ln)) => Some(crate::radicle::CommentLocation {
                     file_path: fp.to_string(),
                     line: ln as u32,
+                    end_line: body
+                        .get("end_line")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32),
                     side: body
                         .get("side")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
                     commit_oid: body
                         .get("commit_oid")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    suggestion: body
+                        .get("suggestion")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
                 }),
@@ -2551,6 +2891,9 @@ async fn repo_ops_post(
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
+                }
+                if let Some(tmpl) = body.get("is_template").and_then(Value::as_bool) {
+                    r.is_template = tmpl;
                 }
                 Ok(())
             })?;
@@ -2770,6 +3113,442 @@ async fn repo_ops_post(
                     .unwrap_or(""),
             )?;
             Ok(Json(serde_json::to_value(rec)?))
+        }
+        "watch/preset" => {
+            authorize(&state, &principal, "repo:read", &rp, None)?;
+            require_writable_user_for_reaction(&principal)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let preset = if let Some(val) = body.get("preset") {
+                if let Some(s) = val.as_str() {
+                    crate::workspace::WatchPreset::parse_simple(s)?
+                } else {
+                    serde_json::from_value::<crate::workspace::WatchPreset>(val.clone())?
+                }
+            } else if body.get("mode").is_some() {
+                serde_json::from_value::<crate::workspace::WatchPreset>(body.clone())?
+            } else {
+                return Err(
+                    VecoError::InvalidInput("missing 'preset' or 'mode' field".into()).into(),
+                );
+            };
+            let saved = crate::workspace::WorkspaceEngine::set_watch_preset(
+                &state.store,
+                &actor,
+                rec.uuid,
+                preset,
+            )?;
+            Ok(Json(serde_json::to_value(saved)?))
+        }
+        "patches/stack" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let change_id = body
+                .get("change_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let stack_id = body
+                .get("stack_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let stack_parent_change_id = body
+                .get("stack_parent_change_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let patch = CobStore::set_patch_stack(
+                &bare,
+                &id,
+                change_id,
+                stack_id,
+                stack_parent_change_id,
+                &author,
+            )?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "stack", &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/reviewers" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let patch = CobStore::request_patch_reviewers(
+                &bare,
+                &id,
+                str_vec_field(&body, "add"),
+                str_vec_field(&body, "remove"),
+                &author,
+            )?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "reviewers", &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/resolve-thread" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let comment_id = str_field(&body, "comment_id")?;
+            let resolved = body
+                .get("resolved")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let patch = CobStore::resolve_patch_thread(&bare, &id, &comment_id, resolved, &author)?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "resolve_thread", &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/review-file" => {
+            authorize(&state, &principal, "repo:read", &rp, None)?;
+            let username = require_user_principal(&principal)?;
+            let id = str_field(&body, "id")?;
+            let file_path = body
+                .get("file_path")
+                .or_else(|| body.get("path"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    VecoError::InvalidInput("missing string field 'file_path'".into())
+                })?;
+            let reviewed = body
+                .get("reviewed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let progress = crate::review::mark_file_reviewed(
+                &state.config,
+                &state.store,
+                &username,
+                rec.uuid,
+                &bare,
+                &id,
+                file_path,
+                reviewed,
+            )?;
+            Ok(Json(serde_json::to_value(progress)?))
+        }
+        "patches/pending" => {
+            authorize(&state, &principal, "repo:read", &rp, None)?;
+            let username = require_user_principal(&principal)?;
+            let id = str_field(&body, "id")?;
+            let comment_body = str_field(&body, "body")?;
+            let reply_to = body
+                .get("reply_to")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let location = if let Some(loc_val) = body.get("location") {
+                if loc_val.is_null() {
+                    None
+                } else {
+                    Some(serde_json::from_value::<crate::radicle::CommentLocation>(
+                        loc_val.clone(),
+                    )?)
+                }
+            } else {
+                match (
+                    body.get("file_path").and_then(Value::as_str),
+                    body.get("line").and_then(Value::as_u64),
+                ) {
+                    (Some(fp), Some(ln)) => Some(crate::radicle::CommentLocation {
+                        file_path: fp.to_string(),
+                        line: ln as u32,
+                        end_line: body
+                            .get("end_line")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as u32),
+                        side: body
+                            .get("side")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        commit_oid: body
+                            .get("commit_oid")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        suggestion: body
+                            .get("suggestion")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                    }),
+                    _ => None,
+                }
+            };
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let pending = crate::review::add_pending_comment(
+                &state.store,
+                &username,
+                rec.uuid,
+                &bare,
+                &id,
+                &comment_body,
+                reply_to,
+                location,
+            )?;
+            Ok(Json(serde_json::to_value(pending)?))
+        }
+        "patches/pending/submit" => {
+            authorize(&state, &principal, "patch:review", &rp, None)?;
+            let _username = require_user_principal(&principal)?;
+            let id = str_field(&body, "id")?;
+            let verdict = ReviewVerdict::parse(
+                body.get("verdict")
+                    .and_then(Value::as_str)
+                    .unwrap_or("comment"),
+            )?;
+            let summary = body.get("summary").and_then(Value::as_str).unwrap_or("");
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let submitted = crate::review::submit_pending_review(
+                &state.config,
+                &state.store,
+                &state.bus,
+                &rec,
+                &bare,
+                &id,
+                verdict,
+                summary,
+                &author,
+            )?;
+            Ok(Json(serde_json::to_value(submitted)?))
+        }
+        "patches/pending/discard" => {
+            authorize(&state, &principal, "repo:read", &rp, None)?;
+            let username = require_user_principal(&principal)?;
+            let id = str_field(&body, "id")?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let discarded = crate::review::discard_pending_comments(
+                &state.store,
+                &username,
+                rec.uuid,
+                &bare,
+                &id,
+            )?;
+            Ok(Json(json!({ "discarded": discarded })))
+        }
+        "patches/apply-suggestion" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let patch = CobStore::get_patch(&bare, &id)?;
+            let head = format!("refs/heads/{}", patch.head_branch);
+            let decision = authorize(&state, &principal, "ref:push", &rp, Some(&head))?;
+            if decision.requirements.require_approvals > 0
+                || decision.requirements.require_ci
+                || decision.requirements.require_signed_commits
+            {
+                return Err(
+                    VecoError::Forbidden("cannot edit protected branch directly".into()).into(),
+                );
+            }
+            let id = patch.id;
+            let comment_id = str_field(&body, "comment_id")?;
+            let message = body.get("message").and_then(Value::as_str);
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let applied = crate::review::apply_suggestion(
+                &state.bus,
+                &rec,
+                &bare,
+                &id,
+                &comment_id,
+                message,
+                &author,
+            )?;
+            Ok(Json(serde_json::to_value(applied)?))
+        }
+        "patches/resolve-conflicts" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let patch = CobStore::get_patch(&bare, &id)?;
+            let head = format!("refs/heads/{}", patch.head_branch);
+            let decision = authorize(&state, &principal, "ref:push", &rp, Some(&head))?;
+            if decision.requirements.require_approvals > 0
+                || decision.requirements.require_ci
+                || decision.requirements.require_signed_commits
+            {
+                return Err(
+                    VecoError::Forbidden("cannot edit protected branch directly".into()).into(),
+                );
+            }
+            let id = patch.id;
+            let raw_res = body
+                .get("resolutions")
+                .cloned()
+                .ok_or_else(|| VecoError::InvalidInput("missing 'resolutions' map".into()))?;
+            let resolutions: std::collections::BTreeMap<String, String> =
+                serde_json::from_value(raw_res)?;
+            let patch = crate::review::resolve_conflicts_at(
+                &bare,
+                &id,
+                resolutions,
+                &author,
+                body.get("base_oid").and_then(Value::as_str),
+                body.get("head_oid").and_then(Value::as_str),
+            )?;
+            publish_api_push(&state, &rp, &actor, &head, &patch.head_oid);
+            publish_api_cob(&state, &rp, "patch", &patch.id, "synchronize", &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/auto-merge" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let strategy = MergeStrategy::parse(
+                body.get("strategy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("merge"),
+            )?;
+            let patch = if enabled {
+                crate::review::MergeQueueEngine::schedule(
+                    &state.config,
+                    &state.store,
+                    &rp,
+                    &id,
+                    strategy,
+                    &principal,
+                    &author,
+                    true,
+                )?
+            } else {
+                crate::review::MergeQueueEngine::cancel(
+                    &state.config,
+                    &state.store,
+                    &rp,
+                    &id,
+                    &principal,
+                    &author,
+                )?
+            };
+            publish_api_cob(&state, &rp, "patch", &patch.id, "auto_merge", &actor);
+            if body
+                .get("try_now")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let outcome = crate::review::MergeQueueEngine::try_auto_merge(
+                    &state.config,
+                    &state.store,
+                    &state.bus,
+                    &rp,
+                    &id,
+                    &principal,
+                    &author,
+                )?;
+                return Ok(Json(serde_json::to_value(outcome)?));
+            }
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/queue" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let strategy = MergeStrategy::parse(
+                body.get("strategy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("merge"),
+            )?;
+            let patch = crate::review::MergeQueueEngine::enqueue_patch(
+                &state.config,
+                &state.store,
+                &bare,
+                &rp,
+                &id,
+                strategy,
+                &principal,
+                &author,
+            )?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "queue", &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/queue/process" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let outcome = crate::review::MergeQueueEngine::process_queue_item(
+                &state.config,
+                &state.store,
+                &state.bus,
+                &rp,
+                &id,
+                &principal,
+                &author,
+            )?;
+            Ok(Json(serde_json::to_value(outcome)?))
+        }
+        "patches/queue/dequeue" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let patch = crate::review::MergeQueueEngine::cancel(
+                &state.config,
+                &state.store,
+                &rp,
+                &id,
+                &principal,
+                &author,
+            )?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "dequeue", &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "deployments" => {
+            authorize(&state, &principal, "repo:write", &rp, None)?;
+            let commit_oid = body
+                .get("commit_oid")
+                .or_else(|| body.get("commit"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| VecoError::InvalidInput("missing string field 'commit_oid'".into()))?
+                .to_string();
+            let dep = crate::store::DeploymentRecord {
+                id: body
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                environment: str_field(&body, "environment")?,
+                commit_oid,
+                ref_name: body
+                    .get("ref_name")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                status: body
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending")
+                    .to_string(),
+                url: body
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                actor: actor.clone(),
+                cast_run_id: body
+                    .get("cast_run_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                deployed_at: chrono::Utc::now(),
+            };
+            let saved =
+                crate::integrations::CastIntegration::record_deployment(&state.store, &rp, dep)?;
+            Ok(Json(serde_json::to_value(saved)?))
+        }
+        "template" => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let enabled = body
+                .get("is_template")
+                .or_else(|| body.get("enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let updated = state.store.update_repo(rec.uuid, |r| {
+                r.is_template = enabled;
+                Ok(())
+            })?;
+            let sanitized = sanitize_repo_record(&state, &principal, &rp, updated)?;
+            Ok(Json(serde_json::to_value(sanitized)?))
         }
         other => Err(VecoError::NotFound(format!("unknown POST repo op: {other}")).into()),
     }
@@ -2999,7 +3778,7 @@ fn str_vec_field(body: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn sanitize_repo_record(
+pub(crate) fn sanitize_repo_record(
     state: &AppState,
     principal: &Principal,
     rp: &RepoPath,
@@ -3036,7 +3815,17 @@ fn sanitize_repo_record(
     Ok(rec)
 }
 
-fn require_writable_user_for_reaction(principal: &Principal) -> Result<()> {
+fn require_user_principal(principal: &Principal) -> Result<String> {
+    match principal {
+        Principal::User { username, .. } => Ok(username.clone()),
+        Principal::Anonymous => Err(VecoError::Unauthorized("authentication required".into())),
+        Principal::DeployKey { .. } | Principal::Service { .. } => {
+            Err(VecoError::Forbidden("user authentication required".into()))
+        }
+    }
+}
+
+pub(crate) fn require_writable_user_for_reaction(principal: &Principal) -> Result<()> {
     match principal {
         Principal::Anonymous => Err(VecoError::Unauthorized("authentication required".into())),
         Principal::User { token_scopes, .. } => {
@@ -3078,7 +3867,7 @@ fn require_admin(
     Ok(p)
 }
 
-fn authorize(
+pub(crate) fn authorize(
     state: &AppState,
     principal: &Principal,
     action: &str,

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0] - 2026-12-16
+
+### Features
+
+- Add a developer workspace with a dashboard, inbox, saved searches, watch presets, collections and snippets.
+- Add patch stacks, persistent review progress, batch reviews, suggestions, conflict resolution and queued merges.
+- Add repository insights, cross-repository symbol search, release comparisons and bulk action previews.
+- Trace a commit to Cast builds, Bank artifacts, deployments and Radicle availability.
+
+### Fixes
+
+- Recheck permissions, approvals and CI before publishing the exact tested merge candidate.
+- Reject stale suggestions and conflict resolutions, and scope build logs and rebuilds to the requested repository.
+
 ## [0.2.0] - 2026-12-11
 
 ### <!-- 0 -->⛰️  Features

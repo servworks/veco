@@ -118,11 +118,33 @@ impl RemoteClient {
         parse_response(resp).await
     }
 
+    /// Performs a `PATCH` request with a JSON body and returns JSON.
+    pub async fn patch_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .apply_auth(self.http.patch(&url).json(body))
+            .send()
+            .await
+            .map_err(|e| VecoError::Internal(format!("HTTP PATCH {url} failed: {e}")))?;
+        parse_response(resp).await
+    }
+
     /// Performs a `DELETE` request and returns JSON.
     pub async fn delete_json(&self, path: &str) -> Result<Value> {
         let url = format!("{}{path}", self.base_url);
         let resp = self
             .apply_auth(self.http.delete(&url))
+            .send()
+            .await
+            .map_err(|e| VecoError::Internal(format!("HTTP DELETE {url} failed: {e}")))?;
+        parse_response(resp).await
+    }
+
+    /// Performs a `DELETE` request with a JSON body and returns JSON.
+    pub async fn delete_json_with_body(&self, path: &str, body: &Value) -> Result<Value> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .apply_auth(self.http.delete(&url).json(body))
             .send()
             .await
             .map_err(|e| VecoError::Internal(format!("HTTP DELETE {url} failed: {e}")))?;
@@ -474,6 +496,26 @@ impl RemoteClient {
                 }
                 _ => Ok(None),
             },
+            Command::Dashboard => Ok(Some(crate::cli::workspace::remote_dashboard(self).await?)),
+            Command::Feed(args) => Ok(Some(crate::cli::workspace::remote_feed(self, args).await?)),
+            Command::Inbox(cmd) => Ok(Some(
+                crate::cli::workspace::remote_inbox(self, &cmd.action).await?,
+            )),
+            Command::Workspace(cmd) => Ok(Some(
+                crate::cli::workspace::remote_workspace(self, &cmd.action).await?,
+            )),
+            Command::Social(cmd) => Ok(Some(
+                crate::cli::workspace::remote_social(self, &cmd.action).await?,
+            )),
+            Command::Snippet(cmd) => Ok(Some(
+                crate::cli::workspace::remote_snippet(self, &cmd.action).await?,
+            )),
+            Command::Review(cmd) => Ok(Some(
+                crate::cli::workspace::remote_review(self, &cmd.action).await?,
+            )),
+            Command::Intel(cmd) => Ok(Some(
+                crate::cli::workspace::remote_intel(self, &cmd.action).await?,
+            )),
             _ => Ok(None),
         }
     }

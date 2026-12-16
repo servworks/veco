@@ -143,6 +143,7 @@ impl RepoManager {
             rid: None,
             private: private.unwrap_or(policy_private || self.config.private_by_default),
             archived: false,
+            is_template: false,
             description: description.unwrap_or("").to_string(),
             default_branch: branch,
             topics: Vec::new(),
@@ -155,6 +156,7 @@ impl RepoManager {
             radicle: RadicleRepoConfig::default(),
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
+            deployments: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -305,6 +307,7 @@ impl RepoManager {
             rid: None,
             private: private.unwrap_or(src_rec.private),
             archived: false,
+            is_template: false,
             description: src_rec.description,
             default_branch: src_rec.default_branch,
             topics: src_rec.topics,
@@ -317,6 +320,7 @@ impl RepoManager {
             radicle: RadicleRepoConfig::default(),
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
+            deployments: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -674,14 +678,16 @@ impl RepoManager {
             .store
             .get_repo_by_path(repo_path)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo_path}")))?;
-        self.store.update_repo(rec.uuid, |r| {
-            r.watchers.retain(|u| u != &user_lower);
-            if watching {
-                r.watchers.push(user_lower);
-                r.watchers.sort();
-            }
-            Ok(())
-        })
+        use crate::workspace::{WatchPreset, WorkspaceEngine};
+        let preset = if watching {
+            WatchPreset::All
+        } else {
+            WatchPreset::Ignore
+        };
+        WorkspaceEngine::set_watch_preset(&self.store, &user_lower, rec.uuid, preset)?;
+        self.store
+            .get_repo_by_uuid(rec.uuid)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo_path}")))
     }
 
     // -------------------------------------------------------------------------

@@ -203,15 +203,197 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({ "get": { "summary": "Compute storage and usage statistics (admin)" } }),
         ),
         (
+            "/api/v1/veco/dashboard",
+            json!({ "get": { "summary": "Get personal workspace dashboard (feed, inbox, review queue, recent, pins, saved searches)" } }),
+        ),
+        (
+            "/api/v1/veco/feed",
+            json!({ "get": { "summary": "Get live ACL-filtered chronological feed across watched repositories" } }),
+        ),
+        (
+            "/api/v1/veco/inbox",
+            json!({ "get": { "summary": "Get live ACL-filtered unified notification inbox" } }),
+        ),
+        (
+            "/api/v1/veco/inbox/read",
+            json!({ "post": { "summary": "Mark specific inbox notifications or all notifications as read" } }),
+        ),
+        (
+            "/api/v1/veco/review-queue",
+            json!({ "get": { "summary": "List open patches awaiting review and authored by the caller" } }),
+        ),
+        (
+            "/api/v1/veco/workspace/reconcile",
+            json!({ "post": { "summary": "Reconcile rebuildable activity index from push logs, tags, CI, and COBs" } }),
+        ),
+        (
+            "/api/v1/veco/workspace/pins",
+            json!({
+                "get": { "summary": "List pinned repositories and folders resolved against live ACLs" },
+                "post": { "summary": "Pin a repository or nested folder" }
+            }),
+        ),
+        (
+            "/api/v1/veco/workspace/pins/{target}",
+            json!({ "delete": { "summary": "Remove a pinned repository or folder" } }),
+        ),
+        (
+            "/api/v1/veco/workspace/saved-searches",
+            json!({
+                "get": { "summary": "List saved search queries" },
+                "post": { "summary": "Create a saved search query" }
+            }),
+        ),
+        (
+            "/api/v1/veco/workspace/saved-searches/{id}",
+            json!({ "delete": { "summary": "Delete a saved search query" } }),
+        ),
+        (
+            "/api/v1/veco/workspace/recent",
+            json!({ "post": { "summary": "Record or bump a recently visited workspace item" } }),
+        ),
+        (
+            "/api/v1/veco/workspace/notes",
+            json!({
+                "get": { "summary": "List private personal notes" },
+                "post": { "summary": "Create or update a private personal note" }
+            }),
+        ),
+        (
+            "/api/v1/veco/workspace/notes/{id}",
+            json!({ "delete": { "summary": "Delete a private personal note" } }),
+        ),
+        (
+            "/api/v1/veco/workspace/bookmarks",
+            json!({
+                "get": { "summary": "List personal commit-pinned bookmarks" },
+                "post": { "summary": "Create a commit-pinned personal bookmark" }
+            }),
+        ),
+        (
+            "/api/v1/veco/workspace/bookmarks/{id}",
+            json!({ "delete": { "summary": "Delete a personal bookmark" } }),
+        ),
+        (
+            "/api/v1/veco/users/{username}/profile",
+            json!({
+                "get": { "summary": "Get ACL-filtered developer profile, contribution timeline, collections, endorsements, and badges" },
+                "patch": { "summary": "Update user profile metadata (self or admin)" }
+            }),
+        ),
+        (
+            "/api/v1/veco/users/{username}/gate-link",
+            json!({ "post": { "summary": "Link Gate/OIDC subject and sync profile metadata (self or admin)" } }),
+        ),
+        (
+            "/api/v1/veco/users/{username}/follows",
+            json!({ "get": { "summary": "List followers and followed users/organizations" } }),
+        ),
+        (
+            "/api/v1/veco/follow/{kind}/{target}",
+            json!({
+                "post": { "summary": "Follow a user or organization" },
+                "delete": { "summary": "Unfollow a user or organization" }
+            }),
+        ),
+        (
+            "/api/v1/veco/collections",
+            json!({
+                "get": { "summary": "List visible curated repository collections" },
+                "post": { "summary": "Create a curated repository collection" }
+            }),
+        ),
+        (
+            "/api/v1/veco/collections/{id}",
+            json!({
+                "get": { "summary": "Get a curated repository collection" },
+                "patch": { "summary": "Update a curated repository collection (owner or admin)" },
+                "delete": { "summary": "Delete a curated repository collection (owner or admin)" }
+            }),
+        ),
+        (
+            "/api/v1/veco/collections/{id}/repos",
+            json!({
+                "post": { "summary": "Add a repository to a curated collection" },
+                "delete": { "summary": "Remove a repository from a curated collection" }
+            }),
+        ),
+        (
+            "/api/v1/veco/discover/trending",
+            json!({ "get": { "summary": "Discover trending public repositories and topics" } }),
+        ),
+        (
+            "/api/v1/veco/endorsements",
+            json!({
+                "get": { "summary": "List visible non-privilege contributor endorsements" },
+                "post": { "summary": "Create a revocable contributor endorsement" }
+            }),
+        ),
+        (
+            "/api/v1/veco/endorsements/{id}",
+            json!({ "delete": { "summary": "Revoke an endorsement (endorser or admin)" } }),
+        ),
+        (
+            "/api/v1/veco/intel/deps",
+            json!({ "get": { "summary": "Build ACL-filtered cross-repository dependency graph" } }),
+        ),
+        (
+            "/api/v1/veco/intel/symbols",
+            json!({ "get": { "summary": "Search source symbols across ACL-visible repositories" } }),
+        ),
+        (
+            "/api/v1/veco/cast/jobs/{id}/log",
+            json!({ "get": { "summary": "Proxy plain-text build log for a Cast job" } }),
+        ),
+        (
+            "/api/v1/veco/cast/runs/{id}/rebuild",
+            json!({ "post": { "summary": "Trigger a Cast run rebuild (repo:write or admin)" } }),
+        ),
+        (
+            "/api/v1/veco/snippets",
+            json!({
+                "get": { "summary": "List visible standalone code snippets" },
+                "post": { "summary": "Create a standalone code snippet" }
+            }),
+        ),
+        (
+            "/api/v1/veco/snippets/{id}",
+            json!({
+                "get": { "summary": "Get a visible standalone code snippet" },
+                "patch": { "summary": "Update a standalone code snippet (owner or admin)" },
+                "delete": { "summary": "Delete a standalone code snippet (owner or admin)" }
+            }),
+        ),
+        (
+            "/api/v1/veco/palette",
+            json!({ "get": { "summary": "Query ranked live ACL-filtered command palette index" } }),
+        ),
+        (
+            "/api/v1/veco/templates",
+            json!({ "get": { "summary": "List ACL-visible template repositories" } }),
+        ),
+        (
+            "/api/v1/veco/permalink/{repo_uuid}/{commit_oid}/{file_path}",
+            json!({ "get": { "summary": "Open an immutable commit-pinned file permalink by repository UUID" } }),
+        ),
+        (
+            "/api/v1/veco/repos/compare",
+            json!({ "post": { "summary": "Compare metadata, refs, COBs, and CI across multiple ACL-visible repositories" } }),
+        ),
+        (
+            "/api/v1/veco/repos/bulk",
+            json!({ "post": { "summary": "Preview or apply a bulk action across multiple repositories with per-repo ACL checks" } }),
+        ),
+        (
             "/api/v1/veco/repo/{repo_path}/-/{op}",
             json!({
                 "get": {
                     "summary": "Repository GET operations",
-                    "description": "info, summary, deploy-keys, branches, tags, commits, graph (?rev=...&limit=...&revset=...), commit, verify, tree, blob (?highlight=tokens|html), symbols (?rev=...&path=...), treemap (?rev=...), pulse (?rev=...&days=...), raw, blame, diff, compare, archive, releases, releases/links, wiki, issues, patches, patches/diff, patches/mergeable, rad, mirrors, webhooks, webhooks/deliveries, ci, badge/ci.svg, badge/release.svg, badge/issues.svg, feed/commits.atom, feed/releases.atom, feed/issues.atom"
+                    "description": "info, summary, deploy-keys, branches, tags, commits, graph (?rev=...&limit=...&revset=...), commit, verify, tree, blob (?highlight=tokens|html), symbols (?rev=...&path=...), treemap (?rev=...), pulse (?rev=...&days=...), raw, blame, diff, compare, archive, releases, releases/links, releases/compare, wiki, issues, patches, patches/diff, patches/mergeable, patches/stack, patches/changes, patches/pending, patches/reviewers/suggest, patches/timeline, patches/readiness, patches/conflicts, related, reputation, evolution, ownership, deps, references, health, trace, deployments, artifacts, rad, rad/availability, mirrors, webhooks, webhooks/deliveries, ci, commands, permalink, badge/ci.svg, badge/release.svg, badge/issues.svg, feed/commits.atom, feed/releases.atom, feed/issues.atom"
                 },
                 "post": {
                     "summary": "Repository POST operations",
-                    "description": "file, branch, tag, release, releases/links, wiki, deploy-keys, settings, mv, fork, sync-fork, star, watch, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, rad/publish, rad/unpublish, rad/sync, rad/delegates, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status"
+                    "description": "file, branch, tag, release, releases/links, wiki, deploy-keys, settings, template, mv, fork, sync-fork, star, watch, watch/preset, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, patches/stack, patches/reviewers, patches/resolve-thread, patches/review-file, patches/pending, patches/pending/submit, patches/pending/discard, patches/apply-suggestion, patches/resolve-conflicts, patches/auto-merge, patches/queue, patches/queue/process, patches/queue/dequeue, rad/publish, rad/unpublish, rad/sync, rad/delegates, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status, deployments"
                 },
                 "delete": {
                     "summary": "Repository DELETE operations",
