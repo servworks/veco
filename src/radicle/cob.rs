@@ -53,6 +53,26 @@ pub struct CommentLocation {
     pub suggestion: Option<String>,
 }
 
+impl CommentLocation {
+    pub(crate) fn pin_suggestion(&mut self, head: &str) -> Result<()> {
+        if self.suggestion.is_none() {
+            return Ok(());
+        }
+        if self.side.as_deref().is_some_and(|s| s != "new") {
+            return Err(VecoError::InvalidInput(
+                "suggestions require the new side of the diff".into(),
+            ));
+        }
+        let target = self.commit_oid.get_or_insert_with(|| head.to_owned());
+        if target != head {
+            return Err(VecoError::Conflict(
+                "suggestion targets an outdated revision".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Worktree-free mergeability check result for a patch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeabilityReport {
@@ -286,6 +306,9 @@ pub struct MergeQueueEntry {
     pub expected_base_oid: String,
     /// Expected patch head OID at enqueue time.
     pub expected_head_oid: String,
+    /// Exact commit published for candidate CI.
+    #[serde(default)]
+    pub candidate_oid: String,
     /// Optional failure or rejection reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -785,6 +808,10 @@ impl CobStore {
             ));
         }
         let patch = Self::get_patch(bare_dir, id_or_num)?;
+        let mut location = location;
+        if let Some(loc) = &mut location {
+            loc.pin_suggestion(&patch.head_oid)?;
+        }
         append_cob_op(
             bare_dir,
             PATCH_TYPE_NAME,
@@ -797,6 +824,47 @@ impl CobStore {
             author,
         )?;
         Self::get_patch(bare_dir, &patch.id)
+    }
+
+    pub(crate) fn submit_batch(
+        bare: &Path,
+        patch_id: &str,
+        pending: &[crate::workspace::PendingReviewComment],
+        verdict: ReviewVerdict,
+        summary: &str,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let full_ref = format!("refs/cobs/{PATCH_TYPE_NAME}/{patch_id}");
+        let tip = resolve_exact_ref(&open_gix(bare)?, &full_ref)?
+            .ok_or_else(|| VecoError::NotFound("patch not found".into()))?;
+        let patch = Self::get_patch(bare, patch_id)?;
+        let revision_id = patch
+            .revisions
+            .last()
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| patch.id.clone());
+        let mut parent = tip.clone();
+        for draft in pending {
+            if draft.revision_id != revision_id {
+                return Err(VecoError::Conflict(
+                    "patch changed since drafting; review the new revision first".into(),
+                ));
+            }
+            let op = PatchOp::Comment {
+                body: draft.body.clone(),
+                reply_to: draft.reply_to.clone(),
+                location: draft.location.clone(),
+            };
+            parent = write_cob_commit(bare, PATCH_TYPE_NAME, Some(&parent), &op, author)?;
+        }
+        let review = PatchOp::Review {
+            revision_id,
+            verdict,
+            summary: summary.to_owned(),
+        };
+        let next = write_cob_commit(bare, PATCH_TYPE_NAME, Some(&parent), &review, author)?;
+        update_ref_cas(bare, &full_ref, &next, &tip)?;
+        Self::get_patch(bare, patch_id)
     }
 
     /// Records a review verdict (`accept`, `reject`, or `comment`) on the patch's latest revision.
@@ -1043,6 +1111,100 @@ impl CobStore {
             author,
         )?;
         Self::get_patch(bare_dir, &patch.id)
+    }
+
+    pub(crate) fn finish_queued(
+        bare: &Path,
+        patch: &Patch,
+        tip: &str,
+        entry: MergeQueueEntry,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        crate::git::write::validate_ref_short_name(&patch.base_branch)?;
+        crate::git::write::validate_ref_short_name(&patch.head_branch)?;
+        let cob = format!("refs/cobs/{PATCH_TYPE_NAME}/{}", patch.id);
+        let merge = PatchOp::Merge {
+            commit_oid: entry.candidate_oid.clone(),
+            strategy: entry.strategy,
+        };
+        let merged = write_cob_commit(bare, PATCH_TYPE_NAME, Some(tip), &merge, author)?;
+        let completed = PatchOp::SetMergeQueue {
+            entry: Some(MergeQueueEntry {
+                status: "merged".into(),
+                updated_at: Utc::now(),
+                ..entry.clone()
+            }),
+        };
+        let next = write_cob_commit(bare, PATCH_TYPE_NAME, Some(&merged), &completed, author)?;
+        Self::publish_refs(
+            bare,
+            format!(
+                "verify refs/heads/{}\0{}\0update refs/heads/{}\0{}\0{}\0update {cob}\0{next}\0{tip}\0delete refs/pull/{}/merge\0{}\0",
+                patch.head_branch,
+                entry.expected_head_oid,
+                patch.base_branch,
+                entry.candidate_oid,
+                entry.expected_base_oid,
+                patch.number,
+                entry.candidate_oid
+            ),
+        )?;
+        Self::get_patch(bare, &patch.id)
+    }
+
+    pub(crate) fn publish_revision(
+        bare: &Path,
+        patch: &Patch,
+        head: &str,
+        base: &str,
+        description: &str,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        crate::git::write::validate_ref_short_name(&patch.base_branch)?;
+        crate::git::write::validate_ref_short_name(&patch.head_branch)?;
+        let tip = &patch.cob_head_oid;
+        let next = write_cob_commit(
+            bare,
+            PATCH_TYPE_NAME,
+            Some(tip),
+            &PatchOp::Revision {
+                base_oid: base.to_owned(),
+                head_oid: head.to_owned(),
+                description: description.to_owned(),
+            },
+            author,
+        )?;
+        Self::publish_refs(
+            bare,
+            format!(
+                "verify refs/heads/{}\0{base}\0update refs/heads/{}\0{head}\0{}\0update refs/cobs/{PATCH_TYPE_NAME}/{}\0{next}\0{tip}\0update refs/pull/{}/head\0{head}\0\0",
+                patch.base_branch, patch.head_branch, patch.head_oid, patch.id, patch.number
+            ),
+        )?;
+        Self::get_patch(bare, &patch.id)
+    }
+
+    fn publish_refs(bare: &Path, transaction: String) -> Result<()> {
+        let mut child = Command::new("git")
+            .arg("--git-dir")
+            .arg(bare)
+            .args(["update-ref", "--stdin", "-z"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let written = child
+            .stdin
+            .take()
+            .ok_or_else(|| VecoError::Git("missing update-ref input".into()))?
+            .write_all(transaction.as_bytes());
+        let out = child.wait_with_output()?;
+        written?;
+        if !out.status.success() {
+            return Err(VecoError::Conflict(
+                "patch, candidate or branch changed during publication".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Records or clears a merge queue entry on a patch COB.
@@ -1417,6 +1579,7 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 commit_oid,
                 strategy,
             } => {
+                auto_merge = None;
                 state = PatchState::Merged;
                 merges.push(PatchMergeRecord {
                     commit_oid,
@@ -1449,6 +1612,9 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 auto_merge = config;
             }
             PatchOp::SetMergeQueue { entry } => {
+                if entry.as_ref().is_some_and(|e| e.status == "rejected") {
+                    auto_merge = None;
+                }
                 merge_queue = entry;
             }
         }

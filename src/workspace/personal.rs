@@ -255,6 +255,9 @@ pub struct PatchReviewProgress {
 /// Draft review comment held until batch submission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingReviewComment {
+    /// Revision at the time the draft was written.
+    #[serde(default)]
+    pub revision_id: String,
     /// Unique pending comment ID.
     pub id: String,
     /// Markdown body.

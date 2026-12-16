@@ -2102,6 +2102,25 @@ pub fn handle_review(
         } => {
             let (rp, rec) = resolve_repo_path_and_record(store, &repo)?;
             let bare = rp.bare_disk_path(&cfg.repos_dir);
+            let patch = CobStore::get_patch(&bare, &id)?;
+            let acl = AclEngine::new(Policy::load_or_default(&cfg.policy_path())?, store.clone());
+            let decision = acl.evaluate(&AuthzRequest {
+                principal,
+                action: "ref:push".into(),
+                path: rp,
+                ref_name: Some(format!("refs/heads/{}", patch.head_branch)),
+                repo: Some(rec.clone()),
+            })?;
+            if !decision.allowed
+                || decision.requirements.require_approvals > 0
+                || decision.requirements.require_ci
+                || decision.requirements.require_signed_commits
+            {
+                return Err(VecoError::Forbidden(
+                    "cannot edit patch head directly".into(),
+                ));
+            }
+            let id = patch.id;
             let res = apply_suggestion(bus, &rec, &bare, &id, &comment_id, None, &author)?;
             if json {
                 return emit_json(&res);
@@ -2263,9 +2282,12 @@ pub fn handle_review(
             strategy,
         } => {
             let (rp, rec) = resolve_repo_path_and_record(store, &repo)?;
-            let bare = rp.bare_disk_path(&cfg.repos_dir);
             let strat = MergeStrategy::parse(&strategy)?;
-            let patch = MergeQueueEngine::set_auto_merge(&bare, &id, !disable, strat, &author)?;
+            let patch = if disable {
+                MergeQueueEngine::cancel(cfg, store, &rp, &id, &principal, &author)?
+            } else {
+                MergeQueueEngine::schedule(cfg, store, &rp, &id, strat, &principal, &author, true)?
+            };
             bus.publish(VecoEvent::CobChanged {
                 repo_uuid: rec.uuid,
                 kind: "patch".to_string(),
@@ -2319,8 +2341,7 @@ pub fn handle_review(
         }
         ReviewAction::QueueRemove { repo, id } => {
             let (rp, rec) = resolve_repo_path_and_record(store, &repo)?;
-            let bare = rp.bare_disk_path(&cfg.repos_dir);
-            let patch = MergeQueueEngine::dequeue_patch(&bare, &id, &author)?;
+            let patch = MergeQueueEngine::cancel(cfg, store, &rp, &id, &principal, &author)?;
             bus.publish(VecoEvent::CobChanged {
                 repo_uuid: rec.uuid,
                 kind: "patch".to_string(),

@@ -142,6 +142,15 @@ pub fn validate_ref_short_name(name: &str) -> Result<()> {
 
 /// Creates or updates a file directly in a bare repository on any branch with CAS ref update.
 pub fn write_file_in_bare_repo(bare_dir: &Path, req: &FileWriteRequest) -> Result<TreeWriteResult> {
+    let (result, expected) = prepare_file_write(bare_dir, req)?;
+    update_ref_cas(bare_dir, &result.full_ref, &result.commit_oid, &expected)?;
+    Ok(result)
+}
+
+pub(crate) fn prepare_file_write(
+    bare_dir: &Path,
+    req: &FileWriteRequest,
+) -> Result<(TreeWriteResult, String)> {
     validate_ref_short_name(&req.branch)?;
     let parts = validate_repo_file_path(&req.file_path)?;
 
@@ -206,13 +215,14 @@ pub fn write_file_in_bare_repo(bare_dir: &Path, req: &FileWriteRequest) -> Resul
     )?;
 
     let cas_old = current_oid.as_deref().unwrap_or(ZERO_OID);
-    update_ref_cas(bare_dir, &full_ref, &new_commit, cas_old)?;
-
-    Ok(TreeWriteResult {
-        commit_oid: new_commit,
-        full_ref,
-        mode: effective_mode,
-    })
+    Ok((
+        TreeWriteResult {
+            commit_oid: new_commit,
+            full_ref,
+            mode: effective_mode,
+        },
+        cas_old.to_owned(),
+    ))
 }
 
 /// Deletes a file directly in a bare repository on any branch with CAS ref update.

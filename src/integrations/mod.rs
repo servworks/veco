@@ -97,16 +97,7 @@ fn validate_path_id(label: &str, raw: &str) -> Result<String> {
 }
 
 fn commit_matches(candidate: &str, target: &str) -> bool {
-    let a = candidate.trim().to_ascii_lowercase();
-    let b = target.trim().to_ascii_lowercase();
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a == b {
-        return true;
-    }
-    let min_len = a.len().min(b.len());
-    min_len >= 7 && (a.starts_with(&b) || b.starts_with(&a))
+    !target.trim().is_empty() && candidate.trim().eq_ignore_ascii_case(target.trim())
 }
 
 fn parse_json_timestamp(val: Option<&Value>) -> Option<DateTime<Utc>> {
@@ -438,8 +429,9 @@ impl CastIntegration {
                     .and_then(|v| v.as_str())
                     .and_then(|id| repo_id_map.get(id).cloned())
             });
-            if let Some(ref rpath) = resolved_repo
-                && !rpath.eq_ignore_ascii_case(&canonical)
+            if !resolved_repo
+                .as_deref()
+                .is_some_and(|rpath| rpath.eq_ignore_ascii_case(&canonical))
             {
                 continue;
             }
@@ -543,6 +535,62 @@ impl CastIntegration {
             runs: matched_runs,
             ci_statuses: local_statuses,
         })
+    }
+
+    pub(crate) async fn verify_run(
+        cfg: &VecoConfig,
+        repo: &RepoPath,
+        run_id: &str,
+        job: Option<&str>,
+    ) -> Result<()> {
+        let id = validate_path_id("Cast run", run_id)?;
+        let base = cfg
+            .ci
+            .effective_url()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| VecoError::ServiceUnavailable("Cast is not configured".into()))?
+            .trim_end_matches('/');
+        let token = resolve_cast_token(cfg)?;
+        let client = build_http_client();
+        let mut req = client.get(format!("{base}/api/v1/runs/{id}"));
+        if let Some(tok) = &token {
+            req = req.bearer_auth(tok);
+        }
+        let unavailable = |_| VecoError::ServiceUnavailable("unable to verify Cast run".into());
+        let run = req
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(unavailable)?
+            .json::<Value>()
+            .await
+            .map_err(unavailable)?;
+        let path = if let Some(repo_id) = run["repo_id"].as_str() {
+            fetch_cast_repo_map(&client, base, token.as_deref())
+                .await
+                .remove(repo_id)
+        } else {
+            extract_run_repo_path(&run)
+        };
+        if run["id"].as_str() != Some(&id) || path.as_deref() != Some(&repo.canonical()) {
+            return Err(VecoError::Forbidden(
+                "Cast run is not associated with this repository".into(),
+            ));
+        }
+        if let Some(job_id) = job {
+            let job_id = validate_path_id("Cast job", job_id)?;
+            if !fetch_cast_run_jobs(&client, base, token.as_deref(), &id)
+                .await
+                .iter()
+                .any(|j| j.id == job_id)
+            {
+                return Err(VecoError::Forbidden(
+                    "Cast job does not belong to this run".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Proxies inline plain-text build log output from Cast (`GET /api/v1/jobs/{id}/log`).
@@ -1103,9 +1151,6 @@ impl BankIntegration {
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
 
         let mut matching_tags: BTreeSet<String> = BTreeSet::new();
-        if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
-            matching_tags.insert(t.to_string());
-        }
         let bare_dir = parent.bare_disk_path(&cfg.repos_dir);
         if bare_dir.exists() {
             for t in list_tags(&bare_dir).unwrap_or_default() {
@@ -1170,7 +1215,7 @@ impl BankIntegration {
         let base = raw_bank_url.trim_end_matches('/');
         let primary_tag = tag
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| matching_tags.contains(*s))
             .or_else(|| matching_tags.iter().next().map(String::as_str));
 
         let client = build_http_client();
@@ -1303,7 +1348,9 @@ async fn query_bank_artifacts(
                 "invalid JSON from bank artifacts endpoint".to_string(),
             );
         };
-        return BankQueryOutcome::Ok(parse_bank_artifacts_json(&payload, base, tag));
+        return BankQueryOutcome::Ok(parse_bank_artifacts_json(
+            &payload, base, repo_path, commit_oid, tag,
+        ));
     }
 
     BankQueryOutcome::Ok(Vec::new())
@@ -1312,6 +1359,8 @@ async fn query_bank_artifacts(
 fn parse_bank_artifacts_json(
     payload: &Value,
     base: &str,
+    repo_path: &str,
+    commit_oid: &str,
     fallback_tag: Option<&str>,
 ) -> Vec<PublishedArtifact> {
     let items = if let Some(arr) = payload.as_array() {
@@ -1328,6 +1377,22 @@ fn parse_bank_artifacts_json(
 
     let mut out = Vec::new();
     for item in items {
+        if item
+            .get("repo")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p != repo_path)
+            || item
+                .get("commit")
+                .or_else(|| item.get("commit_oid"))
+                .and_then(Value::as_str)
+                .is_some_and(|oid| !commit_matches(oid, commit_oid))
+            || item
+                .get("ref")
+                .and_then(Value::as_str)
+                .is_some_and(|r| Some(r) != fallback_tag && !commit_matches(r, commit_oid))
+        {
+            continue;
+        }
         let path_or_name = item
             .get("name")
             .or_else(|| item.get("path"))

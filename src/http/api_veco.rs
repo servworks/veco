@@ -1504,6 +1504,8 @@ async fn code_search(
 #[derive(Deserialize, Default)]
 struct ActivityHeatmapParams {
     #[serde(default)]
+    public_only: bool,
+    #[serde(default)]
     owner: Option<String>,
     #[serde(default)]
     days: Option<u32>,
@@ -1534,6 +1536,9 @@ async fn activity_heatmap(
 
     let mut bare_dirs = Vec::new();
     for rec in candidate_repos {
+        if params.public_only && rec.private {
+            continue;
+        }
         if bare_dirs.len() >= 30 {
             break;
         }
@@ -1749,6 +1754,19 @@ async fn repo_ops_get(
     let bare = rp.bare_disk_path(&state.config.repos_dir);
 
     match op {
+        "watch/preset" => {
+            let username = require_user_principal(&principal)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let personal = crate::workspace::PersonalStateStore::load(&state.store, &username)?;
+            let preset = crate::workspace::WorkspaceEngine::effective_watch_preset(
+                &personal, &rec, &username,
+            )
+            .unwrap_or(crate::workspace::WatchPreset::Ignore);
+            Ok(Json(preset).into_response())
+        }
         "info" => {
             let rec = state
                 .store
@@ -3314,6 +3332,18 @@ async fn repo_ops_post(
         "patches/apply-suggestion" => {
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let id = str_field(&body, "id")?;
+            let patch = CobStore::get_patch(&bare, &id)?;
+            let head = format!("refs/heads/{}", patch.head_branch);
+            let decision = authorize(&state, &principal, "ref:push", &rp, Some(&head))?;
+            if decision.requirements.require_approvals > 0
+                || decision.requirements.require_ci
+                || decision.requirements.require_signed_commits
+            {
+                return Err(
+                    VecoError::Forbidden("cannot edit protected branch directly".into()).into(),
+                );
+            }
+            let id = patch.id;
             let comment_id = str_field(&body, "comment_id")?;
             let message = body.get("message").and_then(Value::as_str);
             let rec = state
@@ -3334,13 +3364,33 @@ async fn repo_ops_post(
         "patches/resolve-conflicts" => {
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let id = str_field(&body, "id")?;
+            let patch = CobStore::get_patch(&bare, &id)?;
+            let head = format!("refs/heads/{}", patch.head_branch);
+            let decision = authorize(&state, &principal, "ref:push", &rp, Some(&head))?;
+            if decision.requirements.require_approvals > 0
+                || decision.requirements.require_ci
+                || decision.requirements.require_signed_commits
+            {
+                return Err(
+                    VecoError::Forbidden("cannot edit protected branch directly".into()).into(),
+                );
+            }
+            let id = patch.id;
             let raw_res = body
                 .get("resolutions")
                 .cloned()
                 .ok_or_else(|| VecoError::InvalidInput("missing 'resolutions' map".into()))?;
             let resolutions: std::collections::BTreeMap<String, String> =
                 serde_json::from_value(raw_res)?;
-            let patch = crate::review::resolve_conflicts(&bare, &id, resolutions, &author)?;
+            let patch = crate::review::resolve_conflicts_at(
+                &bare,
+                &id,
+                resolutions,
+                &author,
+                body.get("base_oid").and_then(Value::as_str),
+                body.get("head_oid").and_then(Value::as_str),
+            )?;
+            publish_api_push(&state, &rp, &actor, &head, &patch.head_oid);
             publish_api_cob(&state, &rp, "patch", &patch.id, "synchronize", &actor);
             Ok(Json(serde_json::to_value(patch)?))
         }
@@ -3353,9 +3403,27 @@ async fn repo_ops_post(
                     .and_then(Value::as_str)
                     .unwrap_or("merge"),
             )?;
-            let patch = crate::review::MergeQueueEngine::set_auto_merge(
-                &bare, &id, enabled, strategy, &author,
-            )?;
+            let patch = if enabled {
+                crate::review::MergeQueueEngine::schedule(
+                    &state.config,
+                    &state.store,
+                    &rp,
+                    &id,
+                    strategy,
+                    &principal,
+                    &author,
+                    true,
+                )?
+            } else {
+                crate::review::MergeQueueEngine::cancel(
+                    &state.config,
+                    &state.store,
+                    &rp,
+                    &id,
+                    &principal,
+                    &author,
+                )?
+            };
             publish_api_cob(&state, &rp, "patch", &patch.id, "auto_merge", &actor);
             if body
                 .get("try_now")
@@ -3413,7 +3481,14 @@ async fn repo_ops_post(
         "patches/queue/dequeue" => {
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let id = str_field(&body, "id")?;
-            let patch = crate::review::MergeQueueEngine::dequeue_patch(&bare, &id, &author)?;
+            let patch = crate::review::MergeQueueEngine::cancel(
+                &state.config,
+                &state.store,
+                &rp,
+                &id,
+                &principal,
+                &author,
+            )?;
             publish_api_cob(&state, &rp, "patch", &patch.id, "dequeue", &actor);
             Ok(Json(serde_json::to_value(patch)?))
         }

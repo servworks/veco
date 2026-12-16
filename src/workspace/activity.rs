@@ -176,6 +176,53 @@ pub fn extract_mentions(text: &str) -> Vec<String> {
 struct ActivityIndexDoc {
     #[serde(default)]
     items: Vec<ActivityItem>,
+    #[serde(default)]
+    reviews: HashMap<Uuid, Vec<ReviewSummary>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReviewSummary {
+    item: ReviewQueueItem,
+    requested: Vec<String>,
+    approved: BTreeSet<String>,
+}
+
+impl ReviewSummary {
+    fn new(repo: &RepoRecord, patch: &Patch) -> Option<Self> {
+        if !matches!(patch.state, PatchState::Open | PatchState::Draft) {
+            return None;
+        }
+        let latest = patch.revisions.last()?;
+        let mut approved = BTreeSet::new();
+        for r in patch.reviews.iter().filter(|r| r.revision_id == latest.id) {
+            let name = normalize_actor(&r.reviewer).to_ascii_lowercase();
+            if r.verdict == ReviewVerdict::Accept {
+                approved.insert(name);
+            } else {
+                approved.remove(&name);
+            }
+        }
+        let item = ReviewQueueItem {
+            repo_uuid: repo.uuid,
+            repo_path: repo.path.clone(),
+            patch_id: patch.id.clone(),
+            short_id: patch.short_id.clone(),
+            number: patch.number,
+            title: patch.title.clone(),
+            state: patch.state,
+            author: normalize_actor(&patch.author),
+            base_branch: patch.base_branch.clone(),
+            head_branch: patch.head_branch.clone(),
+            approvals: patch.approval_count(),
+            explicitly_requested: false,
+            updated_at: patch.updated_at,
+        };
+        Some(Self {
+            item,
+            requested: patch.requested_reviewers.clone(),
+            approved,
+        })
+    }
 }
 
 /// Rebuildable activity index persisted at `<state_dir>/index/activity.json`.
@@ -215,7 +262,15 @@ impl ActivityIndexStore {
 
     /// Upserts `items` deduplicated by deterministic `id`, sorted newest-first, capped at `10_000`.
     pub fn upsert_items(store: &StateStore, items: Vec<ActivityItem>) -> Result<usize> {
-        if items.is_empty() {
+        Self::update_index(store, items, HashMap::new())
+    }
+
+    fn update_index(
+        store: &StateStore,
+        items: Vec<ActivityItem>,
+        changes: HashMap<Uuid, Vec<ReviewSummary>>,
+    ) -> Result<usize> {
+        if items.is_empty() && changes.is_empty() {
             return Ok(0);
         }
         let _lock = FileLock::exclusive(&Self::index_lock(store))?;
@@ -241,7 +296,16 @@ impl ActivityIndexStore {
         });
         merged.truncate(MAX_ACTIVITY_ITEMS);
 
-        write_json_atomic(&path, &ActivityIndexDoc { items: merged }, false)?;
+        let mut reviews = doc.reviews;
+        reviews.extend(changes);
+        write_json_atomic(
+            &path,
+            &ActivityIndexDoc {
+                items: merged,
+                reviews,
+            },
+            false,
+        )?;
         Ok(incoming)
     }
 
@@ -273,6 +337,7 @@ impl ActivityIndexStore {
             repos.iter().map(|r| (r.uuid, r.clone())).collect();
 
         let mut collected = Vec::new();
+        let mut reviews = HashMap::new();
         let mut commit_pushers: HashMap<(Uuid, String), BTreeSet<String>> = HashMap::new();
 
         // Scan persistent push log entries for branch commits, tag pushes, and commit pushers.
@@ -349,13 +414,20 @@ impl ActivityIndexStore {
             }
 
             if let Ok(patches) = CobStore::list_patches(&bare, None) {
+                reviews.insert(
+                    repo.uuid,
+                    patches
+                        .iter()
+                        .filter_map(|p| ReviewSummary::new(repo, p))
+                        .collect(),
+                );
                 for patch in &patches {
                     collected.extend(patch_to_items(repo, patch));
                 }
             }
         }
 
-        Self::upsert_items(store, collected)
+        Self::update_index(store, collected, reviews)
     }
 
     /// Indexes a single live `VecoEvent` with the same deterministic IDs used by `reconcile`.
@@ -400,10 +472,23 @@ impl ActivityIndexStore {
                         Ok(issue) => issue_to_items(&repo, &issue),
                         Err(_) => Vec::new(),
                     },
-                    "patch" => match CobStore::get_patch(&bare, object_id) {
-                        Ok(patch) => patch_to_items(&repo, &patch),
-                        Err(_) => Vec::new(),
-                    },
+                    "patch" => {
+                        let patches = CobStore::list_patches(&bare, None)?;
+                        let rows = patches
+                            .iter()
+                            .filter_map(|p| ReviewSummary::new(&repo, p))
+                            .collect();
+                        let items = patches
+                            .iter()
+                            .find(|p| p.id == *object_id)
+                            .map(|p| patch_to_items(&repo, p))
+                            .unwrap_or_default();
+                        return Self::update_index(
+                            store,
+                            items,
+                            HashMap::from([(repo.uuid, rows)]),
+                        );
+                    }
                     _ => Vec::new(),
                 };
                 Self::upsert_items(store, items)
@@ -673,12 +758,30 @@ impl WorkspaceEngine {
             Some(u) => PersonalStateStore::load(store, u)?,
             None => UserWorkspaceState::default(),
         };
+        Self::filtered_feed(
+            &visible,
+            &personal,
+            principal,
+            ActivityIndexStore::load_all(store)?.into_iter(),
+            limit,
+            repo_filter,
+        )
+    }
+
+    fn filtered_feed(
+        visible: &HashMap<Uuid, RepoRecord>,
+        personal: &UserWorkspaceState,
+        principal: &Principal,
+        activity: impl Iterator<Item = ActivityItem>,
+        limit: usize,
+        repo_filter: Option<&str>,
+    ) -> Result<Vec<ActivityItem>> {
         let norm_filter = repo_filter
             .map(|s| s.trim().trim_matches('/'))
             .filter(|s| !s.is_empty());
 
         let mut items = Vec::new();
-        for mut item in ActivityIndexStore::load_all(store)? {
+        for mut item in activity {
             if !item.kind.is_feed_kind() {
                 continue;
             }
@@ -694,7 +797,7 @@ impl WorkspaceEngine {
             }
 
             if let Some(username) = principal.username() {
-                match Self::effective_watch_preset(&personal, repo, username) {
+                match Self::effective_watch_preset(personal, repo, username) {
                     Some(WatchPreset::Ignore) => continue,
                     Some(preset) => {
                         if !preset.matches_kind(item.kind.as_str()) {
@@ -739,8 +842,28 @@ impl WorkspaceEngine {
         let visible = Self::visible_repos_map(cfg, store, principal)?;
         let personal = PersonalStateStore::load(store, &user_lower)?;
 
+        Self::filtered_inbox(
+            &visible,
+            &personal,
+            &user_lower,
+            ActivityIndexStore::load_all(store)?.into_iter(),
+            unread_only,
+            kind_filter,
+            limit,
+        )
+    }
+
+    fn filtered_inbox(
+        visible: &HashMap<Uuid, RepoRecord>,
+        personal: &UserWorkspaceState,
+        user_lower: &str,
+        activity: impl Iterator<Item = ActivityItem>,
+        unread_only: bool,
+        kind_filter: Option<ActivityKind>,
+        limit: usize,
+    ) -> Result<InboxResponse> {
         let mut matched = Vec::new();
-        for mut item in ActivityIndexStore::load_all(store)? {
+        for mut item in activity {
             if !item.kind.is_inbox_kind() {
                 continue;
             }
@@ -758,7 +881,7 @@ impl WorkspaceEngine {
                 ActivityKind::Mention | ActivityKind::Assignment | ActivityKind::ReviewRequest => {
                     item.recipients
                         .iter()
-                        .any(|r| r.eq_ignore_ascii_case(&user_lower))
+                        .any(|r| r.eq_ignore_ascii_case(user_lower))
                 }
                 ActivityKind::CiFailure => {
                     let is_owner = RepoPath::parse(&repo.path)
@@ -771,11 +894,11 @@ impl WorkspaceEngine {
                                 || repo
                                     .watchers
                                     .iter()
-                                    .any(|w| w.eq_ignore_ascii_case(&user_lower))
+                                    .any(|w| w.eq_ignore_ascii_case(user_lower))
                                 || item
                                     .recipients
                                     .iter()
-                                    .any(|r| r.eq_ignore_ascii_case(&user_lower))
+                                    .any(|r| r.eq_ignore_ascii_case(user_lower))
                         }
                     }
                 }
@@ -848,6 +971,17 @@ impl WorkspaceEngine {
         let visible = Self::visible_repos_map(cfg, store, principal)?;
         let personal = PersonalStateStore::load(store, &user_lower)?;
 
+        let doc: ActivityIndexDoc = read_json_or_default(&ActivityIndexStore::index_path(store))?;
+        Self::filtered_reviews(cfg, &visible, &personal, &user_lower, doc.reviews)
+    }
+
+    fn filtered_reviews(
+        cfg: &VecoConfig,
+        visible: &HashMap<Uuid, RepoRecord>,
+        personal: &UserWorkspaceState,
+        user_lower: &str,
+        mut reviews: HashMap<Uuid, Vec<ReviewSummary>>,
+    ) -> Result<ReviewQueueResponse> {
         let mut awaiting_my_review = Vec::new();
         let mut authored_by_me = Vec::new();
 
@@ -855,73 +989,31 @@ impl WorkspaceEngine {
             let Ok(rp) = RepoPath::parse(&repo.path) else {
                 continue;
             };
-            let bare = rp.bare_disk_path(&cfg.repos_dir);
-            if !bare.exists() {
-                continue;
-            }
-            let Ok(patches) = CobStore::list_patches(&bare, None) else {
-                continue;
-            };
-
-            let is_owner = rp.owner().to_lower() == user_lower;
-            let explicit_preset = personal.watch_presets.get(&repo.uuid.to_string());
-            let watches_patches = match explicit_preset {
-                Some(preset) => preset.matches_kind("patch"),
-                None => {
-                    is_owner
-                        || repo
-                            .watchers
-                            .iter()
-                            .any(|w| w.eq_ignore_ascii_case(&user_lower))
-                }
-            };
-
-            for patch in patches {
-                if !matches!(patch.state, PatchState::Open | PatchState::Draft) {
-                    continue;
-                }
-                let author_norm = normalize_actor(&patch.author);
-                let is_author = author_norm.eq_ignore_ascii_case(&user_lower);
-                let explicitly_requested = patch
-                    .requested_reviewers
+            let rows = match reviews.remove(&repo.uuid) {
+                Some(rows) => rows,
+                None => CobStore::list_patches(&rp.bare_disk_path(&cfg.repos_dir), None)
+                    .unwrap_or_default()
                     .iter()
-                    .any(|r| r.eq_ignore_ascii_case(&user_lower));
-
-                let item = ReviewQueueItem {
-                    repo_uuid: repo.uuid,
-                    repo_path: repo.path.clone(),
-                    patch_id: patch.id.clone(),
-                    short_id: patch.short_id.clone(),
-                    number: patch.number,
-                    title: patch.title.clone(),
-                    state: patch.state,
-                    author: author_norm,
-                    base_branch: patch.base_branch.clone(),
-                    head_branch: patch.head_branch.clone(),
-                    approvals: patch.approval_count(),
-                    explicitly_requested,
-                    updated_at: patch.updated_at,
-                };
-
-                if is_author {
+                    .filter_map(|p| ReviewSummary::new(repo, p))
+                    .collect(),
+            };
+            let watching = Self::effective_watch_preset(personal, repo, user_lower).map_or_else(
+                || rp.owner().to_lower() == user_lower,
+                |p| p.matches_kind("patch"),
+            );
+            for ReviewSummary {
+                mut item,
+                requested,
+                approved,
+            } in rows
+            {
+                item.repo_path = repo.path.clone();
+                item.explicitly_requested =
+                    requested.iter().any(|r| r.eq_ignore_ascii_case(user_lower));
+                if item.author.eq_ignore_ascii_case(user_lower) {
                     authored_by_me.push(item);
-                    continue;
-                }
-
-                let latest_rev_id = patch.revisions.last().map(|r| r.id.as_str());
-                let already_approved = latest_rev_id.is_some_and(|rev_id| {
-                    patch
-                        .reviews
-                        .iter()
-                        .rev()
-                        .find(|r| {
-                            r.revision_id == rev_id
-                                && normalize_actor(&r.reviewer).eq_ignore_ascii_case(&user_lower)
-                        })
-                        .is_some_and(|r| r.verdict == ReviewVerdict::Accept)
-                });
-
-                if !already_approved && (explicitly_requested || watches_patches) {
+                } else if !approved.contains(user_lower) && (item.explicitly_requested || watching)
+                {
                     awaiting_my_review.push(item);
                 }
             }
@@ -959,9 +1051,32 @@ impl WorkspaceEngine {
             None => UserWorkspaceState::default(),
         };
 
-        let feed = Self::feed(cfg, store, principal, 25, None)?;
-        let inbox = Self::inbox(cfg, store, principal, false, None, 20)?;
-        let review_queue = Self::review_queue(cfg, store, principal)?;
+        let doc: ActivityIndexDoc = read_json_or_default(&ActivityIndexStore::index_path(store))?;
+        let feed = Self::filtered_feed(
+            &visible,
+            &personal,
+            principal,
+            doc.items.iter().filter(|i| i.kind.is_feed_kind()).cloned(),
+            25,
+            None,
+        )?;
+        let (inbox, review_queue) = if let Some(user) = principal.username() {
+            let lower = user.to_ascii_lowercase();
+            (
+                Self::filtered_inbox(
+                    &visible,
+                    &personal,
+                    &lower,
+                    doc.items.into_iter(),
+                    false,
+                    None,
+                    20,
+                )?,
+                Self::filtered_reviews(cfg, &visible, &personal, &lower, doc.reviews)?,
+            )
+        } else {
+            (InboxResponse::default(), ReviewQueueResponse::default())
+        };
 
         let mut continue_working = Vec::new();
         for entry in &personal.recent_work {

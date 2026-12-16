@@ -246,6 +246,13 @@ async fn phase1_dashboard_inbox_restart_reconcile_and_acl_revocation() {
         })
         .unwrap();
 
+    WorkspaceEngine::set_watch_preset(&store, "bob", app_rec.uuid, WatchPreset::Releases).unwrap();
+    mgr.set_watch(&app_rp, "bob", false).unwrap();
+    let user = veco::workspace::PersonalStateStore::load(&store, "bob").unwrap();
+    assert_eq!(
+        user.watch_presets.get(&app_rec.uuid.to_string()),
+        Some(&WatchPreset::Ignore)
+    );
     // Bob follows both nested repos, pins net, and saves a search.
     WorkspaceEngine::set_watch_preset(&store, "bob", net_rec.uuid, WatchPreset::All).unwrap();
     WorkspaceEngine::set_watch_preset(&store, "bob", app_rec.uuid, WatchPreset::All).unwrap();
@@ -273,6 +280,12 @@ async fn phase1_dashboard_inbox_restart_reconcile_and_acl_revocation() {
     ActivityIndexStore::reconcile(&cfg, &store).unwrap();
     ActivityIndexStore::reconcile(&cfg, &store).unwrap();
 
+    let (status, dash) =
+        send_json(&router, "GET", "/api/v1/veco/dashboard", Some("bob"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let queued = &dash["review_queue"]["awaiting_my_review"][0];
+    assert_eq!(queued["patch_id"], patch.id);
+    assert_eq!(queued["explicitly_requested"], true);
     let (st, inbox_before) =
         send_json(&router, "GET", "/api/v1/veco/inbox", Some("bob"), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -427,6 +440,16 @@ async fn phase2_social_privacy_isolation_and_endorsement_acl_independence() {
     let timeline = prof["timeline"].as_array().unwrap();
     assert!(timeline.iter().all(|e| e["repo_path"] != "alice/secret"));
     assert!(timeline.iter().any(|e| e["repo_path"] == "alice/open"));
+    let (st, public) = send_json(
+        &router,
+        "GET",
+        "/api/v1/veco/users/alice/profile?public_only=true&days=30",
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(public["timeline"], prof["timeline"]);
 
     let (st, trending) = send_json(
         &router,
@@ -641,6 +664,15 @@ async fn phase3_patch_stacks_review_delta_suggestions_and_merge_queue_invariants
         .unwrap()
         .to_string();
 
+    let (st, _) = send_json(
+        &router,
+        "POST",
+        "/api/v1/veco/repo/alice/core/-/patches/apply-suggestion",
+        Some("bob"),
+        Some(json!({"id":p1.id,"comment_id":comment_id})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
     // 3. Alice applies inline suggestion (creates new revision!) -> Bob checks "Changes since last review" on device B
     let (st, applied) = send_json(
         &router,
@@ -1043,12 +1075,18 @@ async fn phase5_integrations_commit_trace_and_graceful_degradation() {
     // 2. With mock Cast & Bank servers + recorded deployment + Gate profile link
     let oid_clone = oid.clone();
     let mock_cast = Router::new()
+        .route("/api/v1/runs/run-42",get(||async{Json(json!({"id":"run-42","repo_id":"repo-1"}))}))
+        .route("/api/v1/repos",get(||async{Json(json!([{"id":"repo-1","owner":"alice","name":"svc"}]))}))
         .route(
             "/api/v1/runs",
             get(move || {
                 let c = oid_clone.clone();
                 async move {
-                    Json(json!([{"id":"run-42","repo":"alice/svc","branch":"main","commit":c,"status":"succeeded"}]))
+                    Json(json!([
+                        {"id":"run-42","repo_id":"repo-1","branch":"main","commit":c,"status":"succeeded"},
+                        {"id":"run-43","repo_id":"missing","branch":"main","commit":c,"status":"succeeded"},
+                        {"id":"run-44","repo_id":"repo-1","branch":"main","commit":&c[..7],"status":"succeeded"}
+                    ]))
                 }
             }),
         )
@@ -1066,9 +1104,14 @@ async fn phase5_integrations_commit_trace_and_graceful_degradation() {
     });
 
     let mock_bank = Router::new().route(
-        "/api/v1/artifacts",
-        get(|| async {
-            Json(json!([{"name":"svc-linux.tar.gz","version":"0.1.0","url":"https://bank.local/svc.tar.gz"}]))
+        "/releases/artifacts",
+        get(|axum::extract::Query(q):axum::extract::Query<std::collections::BTreeMap<String,String>>| async move {
+            assert_eq!(q["repo"],"alice/svc");
+            Json(json!([
+                {"repo":"alice/svc","ref":q["ref"],"path":"build/svc-linux.tar.gz","url":"/releases/files/build/svc-linux.tar.gz"},
+                {"repo":"other/svc","ref":q["ref"],"path":"build/wrong-project"},
+                {"repo":"alice/svc","ref":"other-revision","path":"build/wrong-revision"}
+            ]))
         }),
     );
     let bank_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1114,12 +1157,44 @@ async fn phase5_integrations_commit_trace_and_graceful_degradation() {
     assert_eq!(trace["cast_status"], "ok");
     assert_eq!(trace["cast_runs"].as_array().unwrap().len(), 1);
     assert_eq!(trace["bank_status"], "ok");
+    assert_eq!(trace["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["artifacts"][0]["version"], oid);
+    assert_eq!(trace["artifacts"][0]["name"], "svc-linux.tar.gz");
+    assert_eq!(
+        trace["artifacts"][0]["url"],
+        format!("http://{bank_addr}/releases/files/build/svc-linux.tar.gz")
+    );
     assert_eq!(trace["deployments"].as_array().unwrap().len(), 1);
+    for viewer in [Some("alice"), None] {
+        let (st, profile) = send_json(
+            &router_live,
+            "GET",
+            "/api/v1/veco/users/alice/profile?public_only=true",
+            viewer,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            profile.get("gate_linked").and_then(Value::as_bool),
+            viewer.map(|_| true)
+        );
+        assert!(profile.get("gate_subject").is_none());
+    }
 
+    let (st, _) = send_json(
+        &router_live,
+        "GET",
+        "/api/v1/veco/cast/jobs/job-2/log?repo=alice/svc&run_id=run-42",
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
     let (st, log_resp) = send_json(
         &router_live,
         "GET",
-        "/api/v1/veco/cast/jobs/job-1/log",
+        "/api/v1/veco/cast/jobs/job-1/log?repo=alice/svc&run_id=run-42",
         Some("alice"),
         None,
     )

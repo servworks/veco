@@ -631,7 +631,13 @@ async fn list_notes(
     let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let username = require_authenticated_user(&principal)?;
     let personal = PersonalStateStore::load(&state.store, &username)?;
-    Ok(Json(serde_json::to_value(personal.notes)?))
+    let visible = WorkspaceEngine::visible_repos_map(&state.config, &state.store, &principal)?;
+    let notes = personal
+        .notes
+        .into_iter()
+        .filter(|n| n.repo_uuid.is_none_or(|id| visible.contains_key(&id)))
+        .collect::<Vec<_>>();
+    Ok(Json(serde_json::to_value(notes)?))
 }
 
 #[derive(Deserialize)]
@@ -704,7 +710,16 @@ async fn list_bookmarks(
     let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let username = require_authenticated_user(&principal)?;
     let personal = PersonalStateStore::load(&state.store, &username)?;
-    Ok(Json(serde_json::to_value(personal.bookmarks)?))
+    let visible = WorkspaceEngine::visible_repos_map(&state.config, &state.store, &principal)?;
+    let mut items = Vec::new();
+    for bookmark in personal.bookmarks {
+        if let Some(repo) = visible.get(&bookmark.repo_uuid) {
+            let mut item = serde_json::to_value(bookmark)?;
+            item["repo_path"] = json!(repo.path);
+            items.push(item);
+        }
+    }
+    Ok(Json(Value::Array(items)))
 }
 
 #[derive(Deserialize)]
@@ -799,6 +814,8 @@ async fn delete_bookmark(
 struct ProfileQuery {
     #[serde(default)]
     days: Option<usize>,
+    #[serde(default)]
+    public_only: bool,
 }
 
 async fn get_user_profile(
@@ -811,18 +828,32 @@ async fn get_user_profile(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let viewer = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let days = q.days.unwrap_or(90);
+    let own = viewer.username() == Some(&username);
     let cfg = state.config.clone();
     let store = state.store.clone();
     let profile = tokio::time::timeout(
         Duration::from_secs(COMPUTE_TIMEOUT_SECS),
         tokio::task::spawn_blocking(move || {
-            SocialEngine::developer_profile(&cfg, &store, &viewer, &username, days)
+            SocialEngine::developer_profile_scoped(
+                &cfg,
+                &store,
+                &viewer,
+                &username,
+                days,
+                q.public_only,
+            )
         }),
     )
     .await
     .map_err(|_| VecoError::ServiceUnavailable("developer profile query timed out".into()))?
     .map_err(|e| VecoError::Internal(format!("developer profile task failed: {e}")))??;
-    Ok(Json(serde_json::to_value(profile)?))
+    let mut result = serde_json::to_value(&profile)?;
+    if own {
+        let user = state.store.get_user(&profile.user.username)?;
+        let gate = GateIntegration::profile_status(&state.config, user.as_ref());
+        result["gate_linked"] = json!(gate.linked);
+    }
+    Ok(Json(result))
 }
 
 async fn patch_user_profile(
@@ -1433,6 +1464,7 @@ async fn intel_symbols(
 
 #[derive(Deserialize, Default)]
 struct CastRepoQuery {
+    run_id: Option<String>,
     #[serde(default)]
     repo: Option<String>,
 }
@@ -1447,10 +1479,17 @@ async fn cast_job_log(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     require_authenticated_user(&principal)?;
-    if let Some(raw_repo) = q.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let rp = RepoPath::parse(raw_repo)?;
-        authorize(&state, &principal, "repo:read", &rp, None)?;
-    }
+    let rp = RepoPath::parse(
+        q.repo
+            .as_deref()
+            .ok_or_else(|| VecoError::InvalidInput("repo is required".into()))?,
+    )?;
+    let run = q
+        .run_id
+        .as_deref()
+        .ok_or_else(|| VecoError::InvalidInput("run_id is required".into()))?;
+    authorize(&state, &principal, "repo:read", &rp, None)?;
+    CastIntegration::verify_run(&state.config, &rp, run, Some(&id)).await?;
     let report = CastIntegration::fetch_job_log(&state.config, &id).await?;
     Ok(Json(serde_json::to_value(report)?))
 }
@@ -1486,16 +1525,11 @@ async fn cast_run_rebuild(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or(repo_from_body);
-    if let Some(repo_str) = repo_opt {
-        let rp = RepoPath::parse(&repo_str)?;
-        authorize(&state, &principal, "repo:write", &rp, None)?;
-    } else if !principal.is_admin() {
-        return Err(VecoError::Forbidden(
-            "administrator privileges or an authorized 'repo' parameter required to rebuild Cast runs"
-                .into(),
-        )
-        .into());
-    }
+    let rp = RepoPath::parse(
+        &repo_opt.ok_or_else(|| VecoError::InvalidInput("repo is required".into()))?,
+    )?;
+    authorize(&state, &principal, "repo:write", &rp, None)?;
+    CastIntegration::verify_run(&state.config, &rp, &id, None).await?;
     let report = CastIntegration::trigger_rebuild(&state.config, &id).await?;
     Ok(Json(serde_json::to_value(report)?))
 }

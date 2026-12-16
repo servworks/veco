@@ -1125,6 +1125,7 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
         .spawn_event_listener(bus.clone());
     let ci_task = crate::ci::CiEngine::new(cfg.clone(), store.clone(), bus.clone())
         .spawn_event_listener(bus.clone());
+    let merge_task = crate::review::queue::spawn(cfg.clone(), store.clone(), bus.clone());
     let maint_task = crate::maint::spawn_scheduler(cfg.clone(), store.clone());
 
     let http_listener = tokio::net::TcpListener::bind(&cfg.server.http_addr).await?;
@@ -1186,6 +1187,7 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     let _ = stop_tx.send(true);
     signal_task.abort();
     workspace_task.abort();
+    merge_task.abort();
     rad_task.abort();
     mirror_task.abort();
     webhook_task.abort();

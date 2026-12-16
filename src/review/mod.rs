@@ -1,5 +1,7 @@
 //! Advanced patch review workflows, patch stacks, inline suggestions, conflict resolution, and merge queue.
 
+pub(crate) mod queue;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Write;
@@ -24,8 +26,7 @@ use crate::git::read::{
     resolve_commit_oid,
 };
 use crate::git::write::{
-    CommitAuthor, FileWriteRequest, commit_tree, resolve_exact_ref, update_ref_cas,
-    write_file_in_bare_repo,
+    CommitAuthor, FileWriteRequest, commit_tree, prepare_file_write, resolve_exact_ref,
 };
 use crate::path::RepoPath;
 use crate::radicle::cob::{
@@ -508,8 +509,14 @@ pub fn changes_since_last_review(
     let progress = ws.review_progress.get(&key);
 
     let gix_repo = open_gix(bare_dir)?;
-    let delta_from_oid = progress
-        .and_then(|p| p.last_reviewed_head_oid.as_deref())
+    let last = patch
+        .reviews
+        .iter()
+        .rev()
+        .find(|r| r.reviewer.eq_ignore_ascii_case(username));
+    let reviewed = last.and_then(|r| patch.revisions.iter().find(|v| v.id == r.revision_id));
+    let delta_from_oid = reviewed
+        .map(|r| r.head_oid.as_str())
         .filter(|oid| {
             resolve_commit_oid(&gix_repo, Some(oid))
                 .ok()
@@ -566,9 +573,9 @@ pub fn changes_since_last_review(
         patch_id: patch.id,
         base_oid: patch.base_oid,
         head_oid: patch.head_oid,
-        last_reviewed_revision_id: progress.and_then(|p| p.last_reviewed_revision_id.clone()),
-        last_reviewed_head_oid: progress.and_then(|p| p.last_reviewed_head_oid.clone()),
-        last_reviewed_at: progress.and_then(|p| p.last_reviewed_at),
+        last_reviewed_revision_id: reviewed.map(|r| r.id.clone()),
+        last_reviewed_head_oid: reviewed.map(|r| r.head_oid.clone()),
+        last_reviewed_at: last.map(|r| r.created_at),
         delta_from_oid,
         delta,
         files,
@@ -638,7 +645,16 @@ pub fn add_pending_comment(
     }
     let patch = CobStore::get_patch(bare_dir, patch_id)?;
     let key = patch_progress_key(repo_uuid, &patch.id);
+    let mut location = location;
+    if let Some(loc) = &mut location {
+        loc.pin_suggestion(&patch.head_oid)?;
+    }
     let item = PendingReviewComment {
+        revision_id: patch
+            .revisions
+            .last()
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| patch.id.clone()),
         id: Uuid::new_v4().to_string(),
         body: body.to_string(),
         reply_to,
@@ -703,37 +719,17 @@ pub fn submit_pending_review(
 ) -> Result<SubmittedBatchReview> {
     let patch = CobStore::get_patch(bare_dir, patch_id)?;
     let key = patch_progress_key(repo.uuid, &patch.id);
-    let ws = PersonalStateStore::load(store, &author.name)?;
-    let pending = ws.pending_reviews.get(&key).cloned().unwrap_or_default();
-
-    let mut comments_posted = 0usize;
-    for comment in &pending {
-        CobStore::comment_patch_inline(
-            bare_dir,
-            &patch.id,
-            &comment.body,
-            comment.reply_to.clone(),
-            comment.location.clone(),
-            author,
-        )?;
-        comments_posted += 1;
-    }
-
-    let updated_patch = CobStore::review_patch(bare_dir, &patch.id, verdict, summary, author)?;
-    let rev_id = updated_patch
-        .revisions
-        .last()
-        .map(|r| r.id.clone())
-        .unwrap_or_else(|| updated_patch.id.clone());
-
-    let progress = PersonalStateStore::update(store, &author.name, |ws| {
-        ws.pending_reviews.remove(&key);
-        let entry = ws.review_progress.entry(key).or_default();
-        entry.last_reviewed_revision_id = Some(rev_id);
-        entry.last_reviewed_head_oid = Some(updated_patch.head_oid.clone());
-        entry.last_reviewed_at = Some(Utc::now());
-        Ok(entry.clone())
-    })?;
+    let (updated_patch, comments_posted, progress) =
+        PersonalStateStore::update(store, &author.name, |ws| {
+            let pending = ws.pending_reviews.remove(&key).unwrap_or_default();
+            let updated =
+                CobStore::submit_batch(bare_dir, &patch.id, &pending, verdict, summary, author)?;
+            let entry = ws.review_progress.entry(key).or_default();
+            entry.last_reviewed_revision_id = patch.revisions.last().map(|r| r.id.clone());
+            entry.last_reviewed_head_oid = Some(patch.head_oid.clone());
+            entry.last_reviewed_at = Some(Utc::now());
+            Ok((updated, pending.len(), entry.clone()))
+        })?;
 
     bus.publish(VecoEvent::CobChanged {
         repo_uuid: repo.uuid,
@@ -830,6 +826,14 @@ pub fn apply_suggestion(
         ))
     })?;
 
+    if loc.commit_oid.as_deref() != Some(&old_head_oid)
+        || patch.head_oid != old_head_oid
+        || loc.side.as_deref().is_some_and(|s| s != "new")
+    {
+        return Err(VecoError::Conflict(
+            "suggestion does not target the current patch head".into(),
+        ));
+    }
     let blob = read_blob(bare_dir, Some(&old_head_oid), &loc.file_path)?;
     if blob.is_binary {
         return Err(VecoError::InvalidInput(format!(
@@ -858,9 +862,10 @@ pub fn apply_suggestion(
     };
     lines.splice((start_line as usize - 1)..(end_line as usize), replacement);
 
-    let mut updated_content = lines.join("\n");
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut updated_content = lines.join(newline);
     if !lines.is_empty() && (had_trailing_nl || suggestion.ends_with('\n')) {
-        updated_content.push('\n');
+        updated_content.push_str(newline);
     }
 
     let msg = commit_message
@@ -868,7 +873,9 @@ pub fn apply_suggestion(
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("Apply review suggestion on {}", loc.file_path));
 
-    let write_res = write_file_in_bare_repo(
+    let base = resolve_exact_ref(&gix_repo, &format!("refs/heads/{}", patch.base_branch))?
+        .ok_or_else(|| VecoError::NotFound("missing base branch".into()))?;
+    let (write_res, _) = prepare_file_write(
         bare_dir,
         &FileWriteRequest {
             branch: patch.head_branch.clone(),
@@ -882,7 +889,7 @@ pub fn apply_suggestion(
     )?;
 
     let updated_patch =
-        CobStore::add_patch_revision(bare_dir, &patch.id, &write_res.commit_oid, &msg, author)?;
+        CobStore::publish_revision(bare_dir, &patch, &write_res.commit_oid, &base, &msg, author)?;
 
     bus.publish(VecoEvent::Push {
         repo_uuid: repo.uuid,
@@ -1654,6 +1661,17 @@ pub fn resolve_conflicts(
     resolutions: BTreeMap<String, String>,
     author: &CommitAuthor,
 ) -> Result<Patch> {
+    resolve_conflicts_at(bare_dir, patch_id, resolutions, author, None, None)
+}
+
+pub(crate) fn resolve_conflicts_at(
+    bare_dir: &Path,
+    patch_id: &str,
+    resolutions: BTreeMap<String, String>,
+    author: &CommitAuthor,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> Result<Patch> {
     let patch = CobStore::get_patch(bare_dir, patch_id)?;
     if matches!(patch.state, PatchState::Merged | PatchState::Archived) {
         return Err(VecoError::Conflict(
@@ -1675,6 +1693,11 @@ pub fn resolve_conflicts(
     let current_head_oid = resolve_exact_ref(&gix_repo, &head_ref)?.ok_or_else(|| {
         VecoError::NotFound(format!("head branch not found: {}", patch.head_branch))
     })?;
+    if base.is_some_and(|b| b != current_base_oid) || head.is_some_and(|h| h != current_head_oid) {
+        return Err(VecoError::Conflict(
+            "conflicts changed; refresh the patch".into(),
+        ));
+    }
     if current_head_oid != patch.head_oid {
         return Err(VecoError::Conflict(format!(
             "patch head branch moved: expected {}, found {current_head_oid}",
@@ -1690,6 +1713,15 @@ pub fn resolve_conflicts(
         .map(|(k, v)| (k.trim().trim_matches('/').to_string(), v))
         .collect();
 
+    if conflicted_paths.is_empty()
+        || normalized_resolutions
+            .keys()
+            .any(|f| !conflicted_paths.contains(f))
+    {
+        return Err(VecoError::Conflict(
+            "resolutions must match the current conflicted files".into(),
+        ));
+    }
     for conflict_path in &conflicted_paths {
         if !normalized_resolutions.contains_key(conflict_path) {
             return Err(VecoError::InvalidInput(format!(
@@ -1740,9 +1772,14 @@ pub fn resolve_conflicts(
         &msg,
         author,
     )?;
-    update_ref_cas(bare_dir, &head_ref, &merge_commit_oid, &current_head_oid)?;
-
-    CobStore::add_patch_revision(bare_dir, &patch.id, &merge_commit_oid, &msg, author)
+    CobStore::publish_revision(
+        bare_dir,
+        &patch,
+        &merge_commit_oid,
+        &current_base_oid,
+        &msg,
+        author,
+    )
 }
 
 fn run_merge_tree_name_only(
@@ -2070,61 +2107,15 @@ impl MergeQueueEngine {
         principal: &Principal,
         author: &CommitAuthor,
     ) -> Result<Patch> {
-        let parent = repo_path.parent_repo();
-        let repo_rec = store
-            .get_repo_by_path(&parent)?
-            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
-        let patch = CobStore::get_patch(bare_dir, patch_id)?;
-        if patch.state != PatchState::Open {
-            return Err(VecoError::Conflict(format!(
-                "patch #{} is not open and cannot be queued",
-                patch.number
-            )));
+        if bare_dir != repo_path.bare_disk_path(&cfg.repos_dir) {
+            return Err(VecoError::InvalidPath("unexpected queue repository".into()));
         }
-
-        let (allowed, _) = eval_live_merge_policy(
-            cfg,
-            store,
-            &parent,
-            &repo_rec,
-            &patch.base_branch,
-            principal,
-        )?;
-        if !allowed {
-            return Err(VecoError::Forbidden(format!(
-                "principal lacks patch:merge permission on refs/heads/{}",
-                patch.base_branch
-            )));
-        }
-
-        let readiness = merge_readiness(cfg, store, &parent, bare_dir, &patch.id, principal)?;
-        if !readiness.ready {
-            let failing: Vec<String> = readiness
-                .items
-                .iter()
-                .filter(|i| i.required && !i.passed)
-                .map(|i| format!("{}: {}", i.key, i.detail))
-                .collect();
-            return Err(VecoError::Forbidden(format!(
-                "patch #{} is not ready for merge queue: {}",
-                patch.number,
-                failing.join("; ")
-            )));
-        }
-
-        let entry = MergeQueueEntry {
-            status: "queued".to_string(),
-            strategy,
-            queued_by: author.name.clone(),
-            expected_base_oid: readiness.base_oid,
-            expected_head_oid: patch.head_oid.clone(),
-            reason: None,
-            updated_at: Utc::now(),
-        };
-        CobStore::set_patch_merge_queue(bare_dir, &patch.id, Some(entry), author)
+        Self::schedule(
+            cfg, store, repo_path, patch_id, strategy, principal, author, false,
+        )
     }
 
-    /// Re-validates all 5 live invariants against current disk/state and executes CAS merge only if all pass.
+    /// Rechecks queue permissions, reviews and CI before atomically updating Git refs.
     pub fn process_queue_item(
         cfg: &VecoConfig,
         store: &StateStore,
@@ -2134,13 +2125,53 @@ impl MergeQueueEngine {
         principal: &Principal,
         author: &CommitAuthor,
     ) -> Result<MergeQueueOutcome> {
+        let rec = store
+            .get_repo_by_path(repo_path)?
+            .ok_or_else(|| VecoError::NotFound("missing repository".into()))?;
+        let _guard = queue::guard(store, rec.uuid)?;
+        let bare = repo_path.bare_disk_path(&cfg.repos_dir);
+        let patch = CobStore::get_patch(&bare, patch_id)?;
+        if !eval_live_merge_policy(cfg, store, repo_path, &rec, &patch.base_branch, principal)?.0
+            && patch
+                .merge_queue
+                .as_ref()
+                .is_none_or(|e| Some(e.queued_by.as_str()) != principal.username())
+        {
+            return Err(VecoError::Forbidden(
+                "patch merge permission required".into(),
+            ));
+        }
+        let result = Self::process_locked(cfg, store, bus, repo_path, &patch.id, author)?;
+        if (result.merged || result.status == "rejected")
+            && let Some(entry) = patch.merge_queue
+        {
+            queue::cleanup(store, rec.uuid, &bare, &patch.id, patch.number, &entry);
+        }
+        Ok(result)
+    }
+
+    fn process_locked(
+        cfg: &VecoConfig,
+        store: &StateStore,
+        bus: &EventBus,
+        repo_path: &RepoPath,
+        patch_id: &str,
+        author: &CommitAuthor,
+    ) -> Result<MergeQueueOutcome> {
         let parent = repo_path.parent_repo();
         let bare_dir = parent.bare_disk_path(&cfg.repos_dir);
         let repo_rec = store
             .get_repo_by_path(&parent)?
-            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
+            .ok_or_else(|| VecoError::NotFound("missing repository".into()))?;
+        let tip = resolve_exact_ref(
+            &open_gix(&bare_dir)?,
+            &format!(
+                "refs/cobs/{}/{patch_id}",
+                crate::radicle::cob::PATCH_TYPE_NAME
+            ),
+        )?
+        .ok_or_else(|| VecoError::NotFound("patch not found".into()))?;
         let patch = CobStore::get_patch(&bare_dir, patch_id)?;
-
         let Some(entry) = patch.merge_queue.clone() else {
             return Ok(MergeQueueOutcome {
                 merged: false,
@@ -2175,7 +2206,28 @@ impl MergeQueueEngine {
             );
         }
 
-        // Invariant 1: Principal still holds live patch:merge ACL on refs/heads/<base_branch>.
+        let ticket = queue::load(store, repo_rec.uuid, &patch)?;
+        let Ok(live) = ticket.live_principal(store) else {
+            return reject_queue_item(
+                &bare_dir,
+                &patch.id,
+                entry,
+                "acl_denied",
+                "queue user no longer exists",
+                author,
+            );
+        };
+        let principal = &live;
+        let wait = |code: &str, detail: &str| {
+            Ok(MergeQueueOutcome {
+                merged: false,
+                status: "waiting".into(),
+                reason_code: Some(code.into()),
+                detail: detail.into(),
+                patch: patch.clone(),
+                merge_result: None,
+            })
+        };
         let (allowed, requirements) = eval_live_merge_policy(
             cfg,
             store,
@@ -2231,9 +2283,8 @@ impl MergeQueueEngine {
             return reject_queue_item(&bare_dir, &patch.id, entry, "stale_head", &detail, author);
         }
         let head_ref = format!("refs/heads/{}", patch.head_branch);
-        if let Some(live_head_oid) = resolve_exact_ref(&gix_repo, &head_ref)?
-            && live_head_oid != entry.expected_head_oid
-        {
+        let live_head_oid = resolve_exact_ref(&gix_repo, &head_ref)?.unwrap_or_default();
+        if live_head_oid != entry.expected_head_oid {
             let detail = format!(
                 "head branch '{}' moved from {} to {}",
                 patch.head_branch, entry.expected_head_oid, live_head_oid
@@ -2244,6 +2295,9 @@ impl MergeQueueEngine {
         // Invariant 4: Live branch requirements (approvals, CI checks, signed commits, stack parent).
         let approvals = patch.approval_count();
         if requirements.require_approvals > 0 && approvals < requirements.require_approvals {
+            if ticket.automatic {
+                return wait("approvals_missing", "waiting for approvals");
+            }
             return reject_queue_item(
                 &bare_dir,
                 &patch.id,
@@ -2267,6 +2321,9 @@ impl MergeQueueEngine {
             .any(|s| s.state == "failure" || s.state == "error");
         let req_ci_failed = requirements.require_ci
             && (head_checks.is_empty() || head_checks.iter().any(|s| s.state != "success"));
+        if !has_ci_failure && req_ci_failed && ticket.automatic {
+            return wait("head_ci_pending", "waiting for patch CI");
+        }
         if has_ci_failure || req_ci_failed {
             return reject_queue_item(
                 &bare_dir,
@@ -2302,6 +2359,9 @@ impl MergeQueueEngine {
                 .find(|p| p.change_id.as_deref() == Some(parent_cid.as_str()))
                 .is_some_and(|p| p.state == PatchState::Merged);
             if !parent_merged {
+                if ticket.automatic {
+                    return wait("parent_unmerged", "waiting for parent");
+                }
                 return reject_queue_item(
                     &bare_dir,
                     &patch.id,
@@ -2313,53 +2373,51 @@ impl MergeQueueEngine {
             }
         }
 
-        // Invariant 5: Clean merge-tree on the actual (current_base_oid, current_head_oid) candidate.
-        let merge_rep = CobStore::check_mergeable(&bare_dir, &patch.id)?;
-        if merge_rep.base_oid != entry.expected_base_oid {
+        let candidate = &entry.candidate_oid;
+        if resolve_exact_ref(&gix_repo, &format!("refs/pull/{}/merge", patch.number))?.as_ref()
+            != Some(candidate)
+        {
             return reject_queue_item(
                 &bare_dir,
                 &patch.id,
                 entry,
-                "stale_base",
-                "base branch moved during mergeability check",
+                "candidate_moved",
+                "candidate ref changed",
                 author,
             );
         }
-        if !merge_rep.mergeable {
+        let checks: Vec<_> = repo_rec
+            .ci_statuses
+            .iter()
+            .filter(|c| &c.commit == candidate)
+            .collect();
+        if checks
+            .iter()
+            .any(|c| matches!(c.state.as_str(), "failure" | "error"))
+        {
             return reject_queue_item(
                 &bare_dir,
                 &patch.id,
                 entry,
-                "merge_conflicts",
-                &format!("merge conflicts in: {}", merge_rep.conflicts.join(", ")),
+                "ci_failed",
+                "merge candidate failed CI",
                 author,
             );
         }
-
-        // All 5 live invariants passed: execute CAS merge via CobStore.
-        let (merged_patch, merge_res) = CobStore::merge_patch_with_options(
-            &bare_dir,
-            &patch.id,
-            entry.strategy,
-            author,
-            requirements,
-            repo_rec.ci_statuses,
-            false,
-        )?;
-
-        let final_entry = MergeQueueEntry {
-            status: "merged".to_string(),
-            reason: None,
-            updated_at: Utc::now(),
-            ..entry
-        };
-        let final_patch = CobStore::set_patch_merge_queue(
-            &bare_dir,
-            &merged_patch.id,
-            Some(final_entry),
-            author,
-        )?;
-
+        if requirements.require_ci && checks.is_empty() {
+            return wait(
+                "candidate_ci_missing",
+                "waiting for CI on the exact merge commit",
+            );
+        }
+        if checks.iter().any(|c| c.state != "success") {
+            return wait(
+                "candidate_ci_pending",
+                "merge candidate CI is still running",
+            );
+        }
+        let merge_res = ticket.result;
+        let final_patch = CobStore::finish_queued(&bare_dir, &patch, &tip, entry, author)?;
         bus.publish(VecoEvent::Push {
             repo_uuid: repo_rec.uuid,
             repo_path: repo_rec.path.clone(),
@@ -2428,28 +2486,22 @@ impl MergeQueueEngine {
             });
         }
 
-        let already_queued = patch
+        if !patch
             .merge_queue
             .as_ref()
-            .is_some_and(|e| e.status == "queued");
-        if !already_queued {
-            let gix_repo = open_gix(&bare_dir)?;
-            let base_ref = format!("refs/heads/{}", patch.base_branch);
-            let current_base_oid = resolve_exact_ref(&gix_repo, &base_ref)?.ok_or_else(|| {
-                VecoError::NotFound(format!("base branch not found: {}", patch.base_branch))
-            })?;
-            let entry = MergeQueueEntry {
-                status: "queued".to_string(),
-                strategy: auto_cfg.strategy,
-                queued_by: author.name.clone(),
-                expected_base_oid: current_base_oid,
-                expected_head_oid: patch.head_oid.clone(),
-                reason: None,
-                updated_at: Utc::now(),
-            };
-            CobStore::set_patch_merge_queue(&bare_dir, &patch.id, Some(entry), author)?;
+            .is_some_and(|e| e.status == "queued")
+        {
+            Self::schedule(
+                cfg,
+                store,
+                &parent,
+                &patch.id,
+                auto_cfg.strategy,
+                principal,
+                author,
+                true,
+            )?;
         }
-
         Self::process_queue_item(cfg, store, bus, &parent, &patch.id, principal, author)
     }
 }
@@ -2484,7 +2536,7 @@ mod tests {
     use super::*;
     use crate::acl::{Effect, PolicyRule};
     use crate::git::RepoManager;
-    use crate::git::write::create_branch;
+    use crate::git::write::{create_branch, write_file_in_bare_repo};
     use crate::radicle::NewPatchRequest;
 
     fn setup_review_fixture() -> (
@@ -2711,6 +2763,15 @@ mod tests {
         let delta2 =
             changes_since_last_review(&cfg, &store, "alice", rec.uuid, &bare, &p1.id).unwrap();
         assert_eq!(delta2.stale_count, 1);
+        assert!(matches!(
+            apply_suggestion(&bus, &rec, &bare, &p1.id, &comment_id, None, &bob),
+            Err(VecoError::Conflict(_))
+        ));
+        CobStore::review_patch(&bare, &p1.id, ReviewVerdict::Accept, "reviewed", &alice).unwrap();
+        let after =
+            changes_since_last_review(&cfg, &store, "alice", rec.uuid, &bare, &p1.id).unwrap();
+        assert_eq!(after.delta_from_oid, applied.commit_oid);
+        assert!(after.delta.files.is_empty());
         assert_eq!(
             delta2.files[0].review_status,
             FileReviewStatus::ChangedSinceReview
@@ -2728,8 +2789,8 @@ mod tests {
         assert!(tl.iter().any(|e| e.kind == "review"));
     }
 
-    #[test]
-    fn conflict_inspect_resolve_and_merge_queue_live_rechecks() {
+    #[tokio::test]
+    async fn conflict_inspect_resolve_and_merge_queue_live_rechecks() {
         let (_tmp, cfg, store, bus, rp, rec, bare) = setup_review_fixture();
         let alice = CommitAuthor {
             name: "alice".into(),
@@ -2811,6 +2872,17 @@ mod tests {
             "src/lib.rs".to_string(),
             "pub fn add(a: i32, b: i32) -> i32 {\n    a + b + 3\n}\n".to_string(),
         );
+        assert!(matches!(
+            resolve_conflicts_at(
+                &bare,
+                &patch.id,
+                resolutions.clone(),
+                &bob,
+                Some("outdated"),
+                None
+            ),
+            Err(VecoError::Conflict(_))
+        ));
         let resolved = resolve_conflicts(&bare, &patch.id, resolutions, &bob).unwrap();
         assert!(
             CobStore::check_mergeable(&bare, &resolved.id)
@@ -2933,7 +3005,112 @@ mod tests {
             &alice,
         )
         .unwrap();
-        assert!(merged_outcome.merged);
-        assert_eq!(merged_outcome.patch.state, PatchState::Merged);
+        assert!(!merged_outcome.merged);
+        assert_eq!(
+            merged_outcome.reason_code.as_deref(),
+            Some("candidate_ci_missing")
+        );
+        let candidate = merged_outcome.patch.merge_queue.unwrap().candidate_oid;
+        assert_ne!(candidate, resolved.head_oid);
+        let ci = crate::ci::CiEngine::new(cfg.clone(), store.clone(), bus.clone());
+        ci.record_status(&rp, &candidate, "cast", "failure", None, "failed")
+            .unwrap();
+        let failed = MergeQueueEngine::process_queue_item(
+            &cfg,
+            &store,
+            &bus,
+            &rp,
+            &resolved.id,
+            &alice_principal(),
+            &alice,
+        )
+        .unwrap();
+        assert_eq!(failed.reason_code.as_deref(), Some("ci_failed"));
+        let queued = MergeQueueEngine::schedule(
+            &cfg,
+            &store,
+            &rp,
+            &resolved.id,
+            MergeStrategy::Merge,
+            &alice_principal(),
+            &alice,
+            true,
+        )
+        .unwrap();
+        let candidate = queued.merge_queue.unwrap().candidate_oid;
+        assert_ne!(
+            resolve_exact_ref(&open_gix(&bare).unwrap(), "refs/heads/main")
+                .unwrap()
+                .unwrap(),
+            candidate
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut worker_cfg = cfg.clone();
+        worker_cfg.ci.cast_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let app = axum::Router::new().route(
+            &format!("/api/v1/repos/{}/triggers", rp.canonical()),
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    tx.send(body).await.unwrap();
+                    axum::Json(serde_json::json!({"action":"queued","run_id":"candidate"}))
+                },
+            ),
+        );
+        let cast = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let task = queue::spawn(
+            worker_cfg,
+            StateStore::open(&cfg.state_dir).unwrap(),
+            bus.clone(),
+        );
+        let request = tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request["kind"], "change");
+        assert_eq!(
+            request["ref"],
+            format!("refs/pull/{}/merge", resolved.number)
+        );
+        assert_eq!(request["change"]["base_ref"], "refs/heads/main");
+        assert!(request["change"].get("head_ref").is_none());
+        assert_eq!(request["commit"], candidate);
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while !ci
+                .list_statuses(&rp, Some(&candidate))
+                .unwrap()
+                .iter()
+                .any(|s| s.state == "pending")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        cast.abort();
+        ci.record_status(&rp, &candidate, "cast", "success", None, "ok")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while CobStore::get_patch(&bare, &resolved.id).unwrap().state != PatchState::Merged {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert_eq!(
+            resolve_exact_ref(&open_gix(&bare).unwrap(), "refs/heads/main")
+                .unwrap()
+                .unwrap(),
+            candidate
+        );
+        assert_eq!(
+            CobStore::get_patch(&bare, &resolved.id)
+                .unwrap()
+                .merge_queue
+                .unwrap()
+                .status,
+            "merged"
+        );
     }
 }

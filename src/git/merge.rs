@@ -79,6 +79,12 @@ pub struct MergeResult {
 
 /// Performs a worktree-free merge, squash, or true commit-replay rebase with conflict detection and CAS.
 pub fn merge_branches(bare_dir: &Path, req: &MergeRequest) -> Result<MergeResult> {
+    let (base, result) = prepare_merge(bare_dir, req)?;
+    update_ref_cas(bare_dir, &result.full_ref, &result.commit_oid, &base)?;
+    Ok(result)
+}
+
+pub(crate) fn prepare_merge(bare_dir: &Path, req: &MergeRequest) -> Result<(String, MergeResult)> {
     validate_ref_short_name(&req.base_branch)?;
     let full_ref = format!("refs/heads/{}", req.base_branch);
     let repo = open_gix(bare_dir)?;
@@ -129,7 +135,7 @@ pub fn merge_branches(bare_dir: &Path, req: &MergeRequest) -> Result<MergeResult
         }
     }
 
-    match req.strategy {
+    let result = match req.strategy {
         MergeStrategy::Merge => {
             let tree_oid = merge_tree_write(bare_dir, None, &base_oid, &head_oid)?;
             let new_oid = commit_tree(
@@ -139,35 +145,36 @@ pub fn merge_branches(bare_dir: &Path, req: &MergeRequest) -> Result<MergeResult
                 &req.message,
                 &req.author,
             )?;
-            update_ref_cas(bare_dir, &full_ref, &new_oid, &base_oid)?;
-            Ok(MergeResult {
+            MergeResult {
                 commit_oid: new_oid,
                 strategy: MergeStrategy::Merge,
                 commits_created: 1,
                 full_ref,
-            })
+            }
         }
         MergeStrategy::Squash => {
             let tree_oid = merge_tree_write(bare_dir, None, &base_oid, &head_oid)?;
             let new_oid =
                 commit_tree(bare_dir, &tree_oid, &[&base_oid], &req.message, &req.author)?;
-            update_ref_cas(bare_dir, &full_ref, &new_oid, &base_oid)?;
-            Ok(MergeResult {
+            MergeResult {
                 commit_oid: new_oid,
                 strategy: MergeStrategy::Squash,
                 commits_created: 1,
                 full_ref,
-            })
+            }
         }
         MergeStrategy::Rebase => {
             let to_replay = list_commits_to_replay(bare_dir, &base_oid, &head_oid)?;
             if to_replay.is_empty() {
-                return Ok(MergeResult {
-                    commit_oid: base_oid,
-                    strategy: MergeStrategy::Rebase,
-                    commits_created: 0,
-                    full_ref,
-                });
+                return Ok((
+                    base_oid.clone(),
+                    MergeResult {
+                        commit_oid: base_oid,
+                        strategy: MergeStrategy::Rebase,
+                        commits_created: 0,
+                        full_ref,
+                    },
+                ));
             }
 
             let mut current_tip = base_oid.clone();
@@ -191,15 +198,15 @@ pub fn merge_branches(bare_dir: &Path, req: &MergeRequest) -> Result<MergeResult
                 created += 1;
             }
 
-            update_ref_cas(bare_dir, &full_ref, &current_tip, &base_oid)?;
-            Ok(MergeResult {
+            MergeResult {
                 commit_oid: current_tip,
                 strategy: MergeStrategy::Rebase,
                 commits_created: created,
                 full_ref,
-            })
+            }
         }
-    }
+    };
+    Ok((base_oid, result))
 }
 
 /// Verifies that a commit carries a valid cryptographic signature (SSH) or PGP signature header.

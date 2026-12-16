@@ -678,14 +678,16 @@ impl RepoManager {
             .store
             .get_repo_by_path(repo_path)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo_path}")))?;
-        self.store.update_repo(rec.uuid, |r| {
-            r.watchers.retain(|u| u != &user_lower);
-            if watching {
-                r.watchers.push(user_lower);
-                r.watchers.sort();
-            }
-            Ok(())
-        })
+        use crate::workspace::{WatchPreset, WorkspaceEngine};
+        let preset = if watching {
+            WatchPreset::All
+        } else {
+            WatchPreset::Ignore
+        };
+        WorkspaceEngine::set_watch_preset(&self.store, &user_lower, rec.uuid, preset)?;
+        self.store
+            .get_repo_by_uuid(rec.uuid)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo_path}")))
     }
 
     // -------------------------------------------------------------------------
