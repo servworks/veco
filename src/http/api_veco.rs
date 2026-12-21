@@ -1196,6 +1196,11 @@ async fn list_repos(
             visible.push(sanitized);
         }
     }
+    visible.sort_by(|a, b| {
+        b.last_activity_at()
+            .cmp(&a.last_activity_at())
+            .then_with(|| a.path.cmp(&b.path))
+    });
     Ok(Json(serde_json::to_value(visible)?))
 }
 
@@ -1871,7 +1876,7 @@ async fn activity_heatmap(
         Some(ns) => state.store.list_repos_under(&NamespacePath::parse(ns)?)?,
         None => state.store.list_repos()?,
     };
-    candidate_repos.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    candidate_repos.sort_by_key(|a| std::cmp::Reverse(a.last_activity_at()));
 
     let mut bare_dirs = Vec::new();
     for rec in candidate_repos {
@@ -2321,16 +2326,22 @@ async fn repo_ops_get(
                     Some((lang, color)) => (Some(lang), Some(color)),
                     None => (None, None),
                 };
-            if rec.primary_language_oid.as_deref() != Some(tip_key.as_str()) {
+            let latest_pushed_at =
+                crate::git::summary::detect_latest_commit_time(&bare, &rec.default_branch);
+            if rec.primary_language_oid.as_deref() != Some(tip_key.as_str())
+                || rec.pushed_at != latest_pushed_at
+            {
                 let _ = state.store.set_repo_language_cache(
                     rec.uuid,
                     top_lang.clone(),
                     top_color.clone(),
                     Some(tip_key.clone()),
+                    latest_pushed_at,
                 );
                 summary.repo.primary_language = top_lang;
                 summary.repo.primary_language_color = top_color;
                 summary.repo.primary_language_oid = Some(tip_key);
+                summary.repo.pushed_at = latest_pushed_at;
             }
             Ok(Json(summary).into_response())
         }
@@ -3379,9 +3390,14 @@ async fn repo_ops_post(
                 strat,
                 &author,
                 dec.requirements,
-                rec.ci_statuses,
+                rec.ci_statuses.clone(),
                 delete_branch,
             )?;
+            let _ = crate::git::summary::refresh_repo_language_cache(
+                &state.config,
+                &state.store,
+                &rec,
+            );
             publish_api_push(&state, &rp, &actor, &res.full_ref, &res.commit_oid);
             publish_api_cob(&state, &rp, "patch", &merged.id, "merge", &actor);
             Ok(Json(json!({ "patch": merged, "merge": res })))

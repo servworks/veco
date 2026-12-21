@@ -160,6 +160,7 @@ impl RepoManager {
             primary_language: None,
             primary_language_color: None,
             primary_language_oid: None,
+            pushed_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -327,6 +328,7 @@ impl RepoManager {
             primary_language: src_rec.primary_language,
             primary_language_color: src_rec.primary_language_color,
             primary_language_oid: src_rec.primary_language_oid,
+            pushed_at: src_rec.pushed_at,
             created_at: now,
             updated_at: now,
         };
