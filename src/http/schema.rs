@@ -131,6 +131,7 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             "/api/v1/veco/orgs/{name}",
             json!({
                 "get": { "summary": "Get organization details" },
+                "patch": { "summary": "Update organization metadata (owner or admin)" },
                 "delete": { "summary": "Delete organization (admin)" }
             }),
         ),
@@ -271,6 +272,14 @@ pub fn build_openapi_schema(domain: &str) -> Value {
         (
             "/api/v1/veco/mirrors",
             json!({ "get": { "summary": "List mirrors across authorized repositories" } }),
+        ),
+        (
+            "/api/v1/veco/mirrors/probe",
+            json!({ "post": { "summary": "Probe reachability of a remote Git mirror URL (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/webhooks/replay",
+            json!({ "post": { "summary": "Replay a previously logged webhook delivery by UUID" } }),
         ),
         (
             "/api/v1/veco/doctor",
@@ -471,7 +480,7 @@ pub fn build_openapi_schema(domain: &str) -> Value {
                 },
                 "post": {
                     "summary": "Repository POST operations",
-                    "description": "file, branch, tag, release, releases/links, wiki, deploy-keys, settings, template, mv, fork, sync-fork, star, watch, watch/preset, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, patches/stack, patches/reviewers, patches/resolve-thread, patches/review-file, patches/pending, patches/pending/submit, patches/pending/discard, patches/apply-suggestion, patches/resolve-conflicts, patches/auto-merge, patches/queue, patches/queue/process, patches/queue/dequeue, rad/publish, rad/unpublish, rad/sync, rad/delegates, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status, deployments"
+                    "description": "file, branch, tag, release, release/edit, releases/links, wiki, deploy-keys, settings, template, mv, fork, sync-fork, star, watch, watch/preset, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, patches/stack, patches/reviewers, patches/resolve-thread, patches/review-file, patches/pending, patches/pending/submit, patches/pending/discard, patches/apply-suggestion, patches/resolve-conflicts, patches/auto-merge, patches/queue, patches/queue/process, patches/queue/dequeue, rad/publish, rad/unpublish, rad/sync, rad/delegates, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status, deployments"
                 },
                 "delete": {
                     "summary": "Repository DELETE operations",

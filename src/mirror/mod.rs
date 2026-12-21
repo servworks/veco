@@ -149,8 +149,8 @@ impl MirrorEngine {
     }
 
     /// Probes a remote Git mirror URL.
-    pub fn probe(&self, remote_url: &str) -> Result<ProbeReport> {
-        ssh::probe_remote_inner(&self.config, remote_url, self.allow_local_remotes)
+    pub async fn probe(&self, remote_url: &str) -> Result<ProbeReport> {
+        ssh::probe_remote_inner(&self.config, remote_url, self.allow_local_remotes).await
     }
 
     /// Sets or reads a user's default mirror namespace.
@@ -225,8 +225,8 @@ mod tests {
     use crate::git::write::{CommitAuthor, FileWriteRequest, write_file_in_bare_repo};
     use tempfile::tempdir;
 
-    #[test]
-    fn three_way_mirror_push_pull_diverge_probe_and_private_guard() {
+    #[tokio::test]
+    async fn three_way_mirror_push_pull_diverge_probe_and_private_guard() {
         let tmp = tempdir().unwrap();
         let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
         let store = StateStore::open(&cfg.state_dir).unwrap();
@@ -259,7 +259,7 @@ mod tests {
         .unwrap();
 
         let mirror = MirrorEngine::new(cfg.clone(), store.clone()).with_local_remotes_for_tests();
-        let probe = mirror.probe(remote_bare.to_str().unwrap()).unwrap();
+        let probe = mirror.probe(remote_bare.to_str().unwrap()).await.unwrap();
         assert!(probe.reachable);
 
         mirror

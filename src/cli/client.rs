@@ -105,7 +105,12 @@ impl RemoteClient {
                 .map_err(|e| VecoError::Internal(format!("failed to read HTTP bytes: {e}")))?;
             return Ok(bytes.to_vec());
         }
-        Err(parse_response(resp).await.unwrap_err())
+        match parse_response(resp).await {
+            Err(err) => Err(err),
+            Ok(_) => Err(VecoError::Internal(format!(
+                "unexpected HTTP error status {status}"
+            ))),
+        }
     }
 
     /// Performs a `GET` request and returns plain text.
@@ -875,8 +880,9 @@ impl RemoteClient {
                     .unwrap_or_else(|| PathBuf::from(rp.name().as_str()));
                 let mut cmd = std::process::Command::new("git");
                 if let Some(ref tok) = self.token {
-                    cmd.arg("-c")
-                        .arg(format!("http.extraHeader=Authorization: Bearer {tok}"));
+                    cmd.env("GIT_CONFIG_COUNT", "1")
+                        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                        .env("GIT_CONFIG_VALUE_0", format!("Authorization: Bearer {tok}"));
                 }
                 let out = cmd
                     .arg("clone")
@@ -1022,7 +1028,7 @@ impl RemoteClient {
                         repo,
                         tag,
                         name,
-                        url,
+                        asset_url,
                         sha256,
                         size,
                         content_type,
@@ -1033,7 +1039,7 @@ impl RemoteClient {
                             &json!({
                                 "tag": tag,
                                 "name": name,
-                                "url": url,
+                                "url": asset_url,
                                 "sha256": sha256,
                                 "size": size,
                                 "content_type": content_type,
@@ -1197,7 +1203,7 @@ impl RemoteClient {
                 let mut qs = format!(
                     "/api/v1/veco/repo/{}/-/archive?format={}",
                     args.repo,
-                    url_encode(&args.format)
+                    url_encode(&args.archive_format)
                 );
                 if let Some(ref rev) = args.rev {
                     qs.push_str(&format!("&rev={}", url_encode(rev)));
@@ -1279,13 +1285,19 @@ impl RemoteClient {
                 .await
             }
             RepoFileAction::Rm {
-                repo, branch, path, ..
+                repo,
+                branch,
+                path,
+                message,
             } => {
-                self.delete_json(&format!(
-                    "/api/v1/veco/repo/{repo}/-/file?rev={}&path={}",
-                    url_encode(branch),
-                    url_encode(path)
-                ))
+                self.delete_json_with_body(
+                    &format!(
+                        "/api/v1/veco/repo/{repo}/-/file?rev={}&path={}",
+                        url_encode(branch),
+                        url_encode(path)
+                    ),
+                    &json!({ "message": message }),
+                )
                 .await
             }
         }
@@ -1973,28 +1985,28 @@ impl RemoteClient {
                 }
                 None => self.get_json("/api/v1/veco/mirrors").await,
             },
-            MirrorAction::Probe { url, repo } => match repo {
+            MirrorAction::Probe { mirror_url, repo } => match repo {
                 Some(r) => {
                     self.post_json(
                         &format!("/api/v1/veco/repo/{r}/-/mirrors/probe"),
-                        &json!({ "url": url }),
+                        &json!({ "url": mirror_url }),
                     )
                     .await
                 }
                 None => {
-                    self.post_json("/api/v1/veco/mirrors/probe", &json!({ "url": url }))
+                    self.post_json("/api/v1/veco/mirrors/probe", &json!({ "url": mirror_url }))
                         .await
                 }
             },
             MirrorAction::Add {
                 repo,
                 name,
-                url,
+                mirror_url,
                 direction,
             } => {
                 self.post_json(
                     &format!("/api/v1/veco/repo/{repo}/-/mirrors"),
-                    &json!({ "name": name, "url": url, "direction": direction }),
+                    &json!({ "name": name, "url": mirror_url, "direction": direction }),
                 )
                 .await
             }
@@ -2029,7 +2041,7 @@ impl RemoteClient {
             }
             WebhookAction::Add {
                 repo,
-                url,
+                target_url,
                 events,
                 secret,
             } => {
@@ -2040,7 +2052,7 @@ impl RemoteClient {
                     .collect();
                 self.post_json(
                     &format!("/api/v1/veco/repo/{repo}/-/webhooks"),
-                    &json!({ "url": url, "events": evs, "secret": secret }),
+                    &json!({ "url": target_url, "events": evs, "secret": secret }),
                 )
                 .await
             }
@@ -2111,7 +2123,7 @@ impl RemoteClient {
                 commit,
                 context,
                 state,
-                url,
+                target_url,
                 description,
             } => {
                 self.post_json(
@@ -2120,7 +2132,7 @@ impl RemoteClient {
                         "commit": commit,
                         "context": context,
                         "state": state,
-                        "target_url": url,
+                        "target_url": target_url,
                         "description": description,
                     }),
                 )

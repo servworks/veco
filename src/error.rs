@@ -101,10 +101,10 @@ impl VecoError {
             Self::Unauthorized(_) => 3,
             Self::Forbidden(_) => 4,
             Self::NotFound(_) => 5,
-            Self::Conflict(_) => 6,
-            Self::Locked(_) => 7,
-            Self::TooManyRequests(_) | Self::ServiceUnavailable(_) => 8,
-            Self::Git(_)
+            Self::Conflict(_) | Self::Locked(_) => 6,
+            Self::TooManyRequests(_)
+            | Self::ServiceUnavailable(_)
+            | Self::Git(_)
             | Self::Radicle(_)
             | Self::Internal(_)
             | Self::Io(_)

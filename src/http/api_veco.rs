@@ -976,19 +976,37 @@ async fn edit_org(
     Json(req): Json<EditOrgReq>,
 ) -> std::result::Result<Json<Value>, ApiError> {
     let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) {
+    let is_admin = caller.is_admin();
+    let Principal::User {
+        ref username,
+        ref token_scopes,
+        ref repo_grants,
+        ..
+    } = caller
+    else {
         return Err(VecoError::Unauthorized("authentication required".into()).into());
+    };
+    if !is_admin && repo_grants.as_ref().is_some_and(|g| !g.is_empty()) {
+        return Err(
+            VecoError::Forbidden("repo-scoped tokens cannot edit organizations".into()).into(),
+        );
+    }
+    if let Some(scopes) = token_scopes
+        && !scopes
+            .iter()
+            .any(|s| matches!(s, TokenScope::OrgAdmin | TokenScope::Admin))
+    {
+        return Err(VecoError::Forbidden("token scope denies org editing".into()).into());
     }
     let org = state
         .store
         .get_org(&name)?
         .ok_or_else(|| VecoError::NotFound(format!("org not found: {name}")))?;
-    let is_owner = caller.username().is_some_and(|u| {
-        org.members
-            .iter()
-            .any(|m| m.username.eq_ignore_ascii_case(u) && m.role == OrgRole::Owner)
-    });
-    if !caller.is_admin() && !is_owner {
+    let is_owner = org
+        .members
+        .iter()
+        .any(|m| m.username.eq_ignore_ascii_case(username) && m.role == OrgRole::Owner);
+    if !is_admin && !is_owner {
         return Err(VecoError::Forbidden("organization owner or admin required".into()).into());
     }
     let updated = state.store.update_org(
@@ -2101,12 +2119,14 @@ async fn maint_backup(
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty()
-                || trimmed.contains('/')
-                || trimmed.contains('\\')
-                || trimmed.contains("..")
+                || trimmed == "."
+                || trimmed == ".."
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             {
                 return Err(VecoError::InvalidInput(
-                    "backup filename must be a simple name without path separators".into(),
+                    "backup filename must match [A-Za-z0-9._-]+ and not be '.' or '..'".into(),
                 )
                 .into());
             }
@@ -2142,7 +2162,7 @@ async fn probe_mirror_url(
 ) -> std::result::Result<Json<Value>, ApiError> {
     require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
     let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
-    Ok(Json(serde_json::to_value(eng.probe(&req.url)?)?))
+    Ok(Json(serde_json::to_value(eng.probe(&req.url).await?)?))
 }
 
 #[derive(Deserialize)]
@@ -3576,7 +3596,7 @@ async fn repo_ops_post(
             authorize(&state, &principal, "mirror:admin", &rp, None)?;
             let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
             Ok(Json(serde_json::to_value(
-                eng.probe(&str_field(&body, "url")?)?,
+                eng.probe(&str_field(&body, "url")?).await?,
             )?))
         }
         "mirrors/sync" => {
@@ -4073,6 +4093,7 @@ async fn repo_ops_delete(
     headers: HeaderMap,
     Path(rest): Path<String>,
     Query(q): Query<RepoOpQuery>,
+    body: Option<Json<Value>>,
 ) -> std::result::Result<Json<Value>, ApiError> {
     let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let (rp, op) = split_repo_op(&rest)?;
@@ -4090,6 +4111,13 @@ async fn repo_ops_delete(
                 .path
                 .as_deref()
                 .ok_or_else(|| VecoError::InvalidInput("missing ?path=".into()))?;
+            let message = body
+                .as_ref()
+                .and_then(|b| b.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("delete file");
             authorize(
                 &state,
                 &principal,
@@ -4097,7 +4125,7 @@ async fn repo_ops_delete(
                 &rp,
                 Some(&format!("refs/heads/{branch}")),
             )?;
-            let res = delete_file_in_bare_repo(&bare, branch, file, "delete file", &author, None)?;
+            let res = delete_file_in_bare_repo(&bare, branch, file, message, &author, None)?;
             Ok(Json(serde_json::to_value(res)?))
         }
         "branch" => {

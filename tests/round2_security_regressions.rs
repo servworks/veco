@@ -1121,6 +1121,7 @@ fn m2_m4_m5_m6_m7_l3_l4_unit_regressions() {
             scopes: Vec::new(),
             repos: std::collections::BTreeMap::new(),
             audiences: Vec::new(),
+            parent_jti: None,
         })
         .unwrap();
     jwt_eng
@@ -1137,6 +1138,7 @@ fn m2_m4_m5_m6_m7_l3_l4_unit_regressions() {
             scopes: Vec::new(),
             repos: std::collections::BTreeMap::new(),
             audiences: Vec::new(),
+            parent_jti: None,
         })
         .unwrap();
     let ledger_entries = jwt_eng.ledger().list().unwrap();

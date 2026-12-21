@@ -32,7 +32,12 @@ use crate::store::{OrgRole, OrgVisibility, SshKeyKind, StateStore, TeamPermissio
 
 /// Unified Git, Radicle & Forge Engine CLI.
 #[derive(Debug, Parser)]
-#[command(name = "veco", version, about = "Unified Git, Radicle & Forge Engine")]
+#[command(
+    name = "veco",
+    version,
+    propagate_version = true,
+    about = "Unified Git, Radicle & Forge Engine"
+)]
 pub struct Cli {
     /// Unified Servworks global CLI flags (`--json`, `--format`, `-f`, `--server`, `--url`, `--token`, `-q`, `--no-color`).
     #[command(flatten)]
@@ -2531,7 +2536,7 @@ async fn handle_repo(
             }
         },
         RepoAction::DeployKey(dcmd) => handle_deploy_key(dcmd, store, &auth, json),
-        RepoAction::Mirror(mcmd) => ops::handle_mirror(mcmd, cfg, store, json),
+        RepoAction::Mirror(mcmd) => ops::handle_mirror(mcmd, cfg, store, json).await,
         RepoAction::Webhook(wcmd) => ops::handle_webhook(wcmd, cfg, store, json).await,
         RepoAction::Ci(ccmd) => ops::handle_ci(ccmd, cfg, store, bus, actor, json).await,
         RepoAction::Rad(rcmd) => radicle::handle_rad(rcmd, cfg, store, json),
@@ -2949,5 +2954,108 @@ mod tests {
         assert!(parse_duration_secs("10µ").is_err());
         assert!(parse_duration_secs("€").is_err());
         assert!(parse_duration_secs("0s").is_err());
+    }
+
+    #[test]
+    fn cli_url_and_format_flags_do_not_collide_with_global_args() {
+        let cases: &[&[&str]] = &[
+            &[
+                "veco",
+                "repo",
+                "mirror",
+                "probe",
+                "https://github.com/org/repo.git",
+            ],
+            &[
+                "veco",
+                "repo",
+                "mirror",
+                "add",
+                "alice/app",
+                "https://github.com/org/repo.git",
+            ],
+            &[
+                "veco",
+                "repo",
+                "webhook",
+                "add",
+                "alice/app",
+                "https://hooks.example.com/veco",
+            ],
+            &[
+                "veco",
+                "repo",
+                "ci",
+                "set",
+                "alice/app",
+                "--commit",
+                "deadbeef",
+                "--state",
+                "success",
+                "--target-url",
+                "https://ci.example.com/run/1",
+            ],
+            &[
+                "veco",
+                "repo",
+                "release",
+                "link",
+                "add",
+                "alice/app",
+                "v1.0.0",
+                "--name",
+                "app.tar.gz",
+                "--asset-url",
+                "https://bank.example.com/app.tar.gz",
+            ],
+            &[
+                "veco",
+                "workspace",
+                "intel",
+                "deployment",
+                "record",
+                "alice/app",
+                "prod",
+                "deadbeef",
+                "--deploy-url",
+                "https://prod.example.com",
+            ],
+        ];
+        for argv in cases {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {:?}: {e}", argv));
+            assert!(
+                cli.global.url.is_none(),
+                "global.url must remain None for {:?}",
+                argv
+            );
+        }
+
+        let archive_cli = Cli::try_parse_from([
+            "veco",
+            "repo",
+            "git",
+            "archive",
+            "--archive-format",
+            "tar.gz",
+            "-o",
+            "/tmp/out.tar.gz",
+            "alice/myrepo",
+        ])
+        .unwrap();
+        assert!(archive_cli.global.url.is_none());
+        assert_eq!(archive_cli.global.format, OutputFormat::Table);
+        match archive_cli.command {
+            Command::Repo(RepoCmd {
+                action:
+                    RepoAction::Git(git::RepoGitCmd {
+                        action: git::RepoGitAction::Archive(args),
+                    }),
+            }) => {
+                assert_eq!(args.repo, "alice/myrepo");
+                assert_eq!(args.archive_format, "tar.gz");
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
     }
 }

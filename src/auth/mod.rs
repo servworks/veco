@@ -286,7 +286,11 @@ impl AuthService {
 
         if let Some(ref parent_jti) = key.parent_jti {
             let ledger = JwtTokenLedger::new(self.store.state_dir());
-            ledger.check_jti(Some(parent_jti.as_str()), false)?;
+            if ledger.is_jti_revoked_chain(parent_jti)? {
+                return Err(VecoError::Unauthorized(
+                    "parent token for SSH key has been revoked".into(),
+                ));
+            }
         }
 
         let _ = self.store.touch_ssh_key(fingerprint);

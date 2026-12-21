@@ -974,8 +974,8 @@ pub enum IntelDeploymentAction {
         #[arg(long, default_value = "success")]
         status: String,
         /// Optional deployment URL.
-        #[arg(long)]
-        url: Option<String>,
+        #[arg(long = "deploy-url", value_name = "URL")]
+        deploy_url: Option<String>,
     },
 }
 
@@ -2926,7 +2926,7 @@ pub async fn handle_intel(
                 env,
                 commit,
                 status,
-                url,
+                deploy_url,
             } => {
                 let rp = RepoPath::parse(&repo)?;
                 let rec = CastIntegration::record_deployment(
@@ -2938,7 +2938,7 @@ pub async fn handle_intel(
                         commit_oid: commit,
                         ref_name: None,
                         status,
-                        url,
+                        url: deploy_url,
                         actor: actor.to_string(),
                         cast_run_id: None,
                         deployed_at: Utc::now(),
@@ -3491,7 +3491,10 @@ pub async fn remote_social(client: &RemoteClient, action: &SocialAction) -> Resu
             }
             SocialEndorseAction::Rm { id } => {
                 client
-                    .delete_json(&format!("/api/v1/veco/endorsements/{id}"))
+                    .delete_json(&format!(
+                        "/api/v1/veco/endorsements/{}",
+                        url_encode(&id.to_string())
+                    ))
                     .await
             }
         },
@@ -3515,7 +3518,10 @@ pub async fn remote_snippet(client: &RemoteClient, action: &SnippetAction) -> Re
         }
         SnippetAction::Show { id } => {
             client
-                .get_json(&format!("/api/v1/veco/snippets/{id}"))
+                .get_json(&format!(
+                    "/api/v1/veco/snippets/{}",
+                    url_encode(&id.to_string())
+                ))
                 .await
         }
         SnippetAction::Create {
@@ -3557,12 +3563,18 @@ pub async fn remote_snippet(client: &RemoteClient, action: &SnippetAction) -> Re
                 body.insert("files".into(), json!([{ "filename": f, "content": c }]));
             }
             client
-                .patch_json(&format!("/api/v1/veco/snippets/{id}"), &Value::Object(body))
+                .patch_json(
+                    &format!("/api/v1/veco/snippets/{}", url_encode(&id.to_string())),
+                    &Value::Object(body),
+                )
                 .await
         }
         SnippetAction::Rm { id } => {
             client
-                .delete_json(&format!("/api/v1/veco/snippets/{id}"))
+                .delete_json(&format!(
+                    "/api/v1/veco/snippets/{}",
+                    url_encode(&id.to_string())
+                ))
                 .await
         }
     }
@@ -3876,7 +3888,7 @@ pub async fn remote_intel(client: &RemoteClient, action: &IntelAction) -> Result
                 env,
                 commit,
                 status,
-                url,
+                deploy_url,
             } => {
                 client
                     .post_json(
@@ -3885,7 +3897,7 @@ pub async fn remote_intel(client: &RemoteClient, action: &IntelAction) -> Result
                             "environment": env,
                             "commit_oid": commit,
                             "status": status,
-                            "url": url,
+                            "url": deploy_url,
                         }),
                     )
                     .await

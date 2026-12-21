@@ -304,8 +304,8 @@ pub struct ArchiveArgs {
     #[arg(long)]
     pub rev: Option<String>,
     /// Format (`tar.gz` or `zip`).
-    #[arg(long, default_value = "tar.gz")]
-    pub format: String,
+    #[arg(long = "archive-format", default_value = "tar.gz")]
+    pub archive_format: String,
     /// Output file path.
     #[arg(short, long)]
     pub output: PathBuf,
@@ -410,8 +410,8 @@ pub enum ReleaseLinkAction {
         #[arg(long)]
         name: String,
         /// External download URL (e.g. in `bank`).
-        #[arg(long)]
-        url: String,
+        #[arg(long = "asset-url", value_name = "URL")]
+        asset_url: String,
         /// Optional hex SHA-256 digest.
         #[arg(long)]
         sha256: Option<String>,
@@ -915,7 +915,7 @@ pub fn handle_archive(args: ArchiveArgs, cfg: &VecoConfig, json: bool) -> Result
     if !disk.exists() {
         return Err(VecoError::NotFound(format!("repository not found: {rp}")));
     }
-    let format = ArchiveFormat::parse(&args.format)?;
+    let format = ArchiveFormat::parse(&args.archive_format)?;
     let bytes = build_archive_bytes(&disk, args.rev.as_deref(), rp.name().as_str(), format)?;
     fs::write(&args.output, &bytes)?;
     if json {
@@ -1112,7 +1112,7 @@ pub fn handle_release(
                 repo,
                 tag,
                 name,
-                url,
+                asset_url,
                 sha256,
                 size,
                 content_type,
@@ -1120,7 +1120,7 @@ pub fn handle_release(
             } => {
                 let rp = RepoPath::parse(&repo)?;
                 let disk = bare_path(cfg, &repo)?;
-                crate::git::write::validate_release_link_url(&url)?;
+                crate::git::write::validate_release_link_url(&asset_url)?;
                 if !list_releases(&disk)?.iter().any(|r| r.tag == tag) {
                     return Err(VecoError::NotFound(format!("release not found: {tag}")));
                 }
@@ -1130,7 +1130,7 @@ pub fn handle_release(
                 let link = crate::store::ReleaseAssetLink {
                     tag: tag.clone(),
                     name: name.trim().to_string(),
-                    url: url.trim().to_string(),
+                    url: asset_url.trim().to_string(),
                     sha256: sha256.map(|s| s.trim().to_ascii_lowercase()),
                     size,
                     content_type,

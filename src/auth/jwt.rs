@@ -1,6 +1,6 @@
 //! Post-quantum Compact JWS (`HS512`, `ML-DSA-65`, legacy `HS256`) engine backed by `oath` and local token ledger.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -141,6 +141,9 @@ pub struct JwtTokenEntry {
     /// Optional audience entries recorded for rotation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audiences: Vec<String>,
+    /// Optional parent token `jti` for transitive revocation cascade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_jti: Option<String>,
 }
 
 /// Concurrent-safe token ledger and denylist persisted at `<state_dir>/jwt_tokens.json` (`0600`).
@@ -170,6 +173,9 @@ impl JwtTokenLedger {
         self.state_dir.join("revocation.cursor")
     }
 
+    /// Maximum parent-token chain depth walked before failing closed as revoked.
+    pub const MAX_PARENT_JTI_CHAIN_DEPTH: usize = 16;
+
     /// Records a newly minted token in the ledger and prunes expired non-tombstone entries.
     pub fn record(&self, entry: JwtTokenEntry) -> Result<JwtTokenEntry> {
         let _lock = FileLock::exclusive(&self.lock_path())?;
@@ -180,9 +186,97 @@ impl JwtTokenLedger {
             entries.push(entry.clone());
         }
         let now = Utc::now().timestamp();
-        entries.retain(|e| !(e.expires_at > 0 && e.expires_at < now));
+        Self::prune_expired_entries(&mut entries, now);
         write_json_atomic(&self.ledger_path(), &entries, true)?;
         Ok(entry)
+    }
+
+    /// Atomically verifies `old_jti` is active and unexpired, revokes it, and records `new_entry`.
+    pub fn rotate_atomic(
+        &self,
+        old_jti: &str,
+        now: i64,
+        new_entry: JwtTokenEntry,
+    ) -> Result<JwtTokenEntry> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        let mut entries: Vec<JwtTokenEntry> = read_json_or_default(&self.ledger_path())?;
+        let existing_idx = entries
+            .iter()
+            .position(|e| e.jti == old_jti)
+            .ok_or_else(|| VecoError::NotFound(format!("token not found: {old_jti}")))?;
+        if entries[existing_idx].revoked {
+            return Err(VecoError::Conflict(format!(
+                "token already revoked: {old_jti}"
+            )));
+        }
+        if entries[existing_idx].expires_at <= now {
+            return Err(VecoError::Conflict(format!(
+                "token already expired: {old_jti}"
+            )));
+        }
+        if Self::is_jti_revoked_chain_in_entries(&entries, old_jti) {
+            return Err(VecoError::Unauthorized(
+                "parent token has been revoked".into(),
+            ));
+        }
+        entries[existing_idx].revoked = true;
+        entries.push(new_entry.clone());
+        Self::prune_expired_entries(&mut entries, now);
+        write_json_atomic(&self.ledger_path(), &entries, true)?;
+        Ok(new_entry)
+    }
+
+    fn prune_expired_entries(entries: &mut Vec<JwtTokenEntry>, now: i64) {
+        let mut keep: HashSet<String> = entries
+            .iter()
+            .filter(|e| !(e.expires_at > 0 && e.expires_at < now))
+            .filter_map(|e| e.parent_jti.clone())
+            .collect();
+        loop {
+            let mut added = false;
+            for e in entries.iter() {
+                if keep.contains(&e.jti)
+                    && let Some(ref p) = e.parent_jti
+                    && keep.insert(p.clone())
+                {
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        entries.retain(|e| !(e.expires_at > 0 && e.expires_at < now) || keep.contains(&e.jti));
+    }
+
+    fn is_jti_revoked_chain_in_entries(entries: &[JwtTokenEntry], start_jti: &str) -> bool {
+        let by_jti: HashMap<&str, &JwtTokenEntry> =
+            entries.iter().map(|e| (e.jti.as_str(), e)).collect();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut current: Option<&str> = Some(start_jti);
+        let mut depth: usize = 0;
+
+        while let Some(jti) = current {
+            if depth > Self::MAX_PARENT_JTI_CHAIN_DEPTH || !visited.insert(jti) {
+                return true;
+            }
+            let Some(entry) = by_jti.get(jti) else {
+                return false;
+            };
+            if entry.revoked {
+                return true;
+            }
+            current = entry.parent_jti.as_deref().filter(|p| !p.is_empty());
+            depth += 1;
+        }
+        false
+    }
+
+    /// Walks `jti` and its `parent_jti` lineage; returns `true` if any ancestor is revoked, cyclic, or exceeds depth 16.
+    pub fn is_jti_revoked_chain(&self, jti: &str) -> Result<bool> {
+        let _lock = FileLock::shared(&self.lock_path())?;
+        let entries: Vec<JwtTokenEntry> = read_json_or_default(&self.ledger_path())?;
+        Ok(Self::is_jti_revoked_chain_in_entries(&entries, jti))
     }
 
     /// Lists all ledger entries sorted newest first.
@@ -246,34 +340,32 @@ impl JwtTokenLedger {
                 scopes: Vec::new(),
                 repos: BTreeMap::new(),
                 audiences: Vec::new(),
+                parent_jti: None,
             };
             entries.push(tombstone.clone());
             tombstone
         };
         let now = Utc::now().timestamp();
-        entries.retain(|e| !(e.expires_at > 0 && e.expires_at < now));
+        Self::prune_expired_entries(&mut entries, now);
         write_json_atomic(&self.ledger_path(), &entries, true)?;
         Ok(updated)
     }
 
-    /// Verifies revocation and optional registration policy for a token `jti`.
+    /// Verifies revocation (including transitive `parent_jti` chain) and optional registration policy for a token `jti`.
     pub fn check_jti(&self, jti: Option<&str>, require_registered_jti: bool) -> Result<()> {
         let _lock = FileLock::shared(&self.lock_path())?;
         let entries: Vec<JwtTokenEntry> = read_json_or_default(&self.ledger_path())?;
         match jti {
             Some(id) => {
-                if let Some(entry) = entries.iter().find(|e| e.jti == id) {
-                    if entry.revoked {
-                        return Err(VecoError::Unauthorized("token has been revoked".into()));
-                    }
-                    Ok(())
-                } else if require_registered_jti {
-                    Err(VecoError::Unauthorized(
-                        "token jti is not registered on this server".into(),
-                    ))
-                } else {
-                    Ok(())
+                if Self::is_jti_revoked_chain_in_entries(&entries, id) {
+                    return Err(VecoError::Unauthorized("token has been revoked".into()));
                 }
+                if require_registered_jti && !entries.iter().any(|e| e.jti == id) {
+                    return Err(VecoError::Unauthorized(
+                        "token jti is not registered on this server".into(),
+                    ));
+                }
+                Ok(())
             }
             None if require_registered_jti => Err(VecoError::Unauthorized(
                 "token missing required jti claim".into(),
@@ -500,6 +592,92 @@ impl JwtEngine {
         aud_override: Option<Audience>,
         iss_override: Option<String>,
     ) -> Result<(String, JwtTokenEntry)> {
+        self.mint_and_record_with_parent(
+            sub,
+            name,
+            alg,
+            ttl_secs,
+            admin,
+            veco_claims,
+            aud_override,
+            iss_override,
+            None,
+        )
+    }
+
+    /// Mints a new token for `sub` with an optional `parent_jti`, records it in the ledger, and returns `(token, entry)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_and_record_with_parent(
+        &self,
+        sub: &str,
+        name: &str,
+        alg: Option<JwtAlg>,
+        ttl_secs: i64,
+        admin: bool,
+        veco_claims: Option<VecoJwtClaims>,
+        aud_override: Option<Audience>,
+        iss_override: Option<String>,
+        parent_jti: Option<String>,
+    ) -> Result<(String, JwtTokenEntry)> {
+        let (token, entry) = self.build_signed_entry(
+            sub,
+            name,
+            alg,
+            ttl_secs,
+            admin,
+            veco_claims,
+            aud_override,
+            iss_override,
+            parent_jti,
+        )?;
+        let recorded = self.ledger.record(entry)?;
+        Ok((token, recorded))
+    }
+
+    /// Mints a replacement token and atomically revokes `old_jti` under one exclusive ledger lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate_and_record(
+        &self,
+        old_jti: &str,
+        sub: &str,
+        name: &str,
+        alg: Option<JwtAlg>,
+        ttl_secs: i64,
+        admin: bool,
+        veco_claims: Option<VecoJwtClaims>,
+        aud_override: Option<Audience>,
+        iss_override: Option<String>,
+        parent_jti: Option<String>,
+    ) -> Result<(String, JwtTokenEntry)> {
+        let now = Utc::now().timestamp();
+        let (token, entry) = self.build_signed_entry(
+            sub,
+            name,
+            alg,
+            ttl_secs,
+            admin,
+            veco_claims,
+            aud_override,
+            iss_override,
+            parent_jti,
+        )?;
+        let recorded = self.ledger.rotate_atomic(old_jti, now, entry)?;
+        Ok((token, recorded))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_signed_entry(
+        &self,
+        sub: &str,
+        name: &str,
+        alg: Option<JwtAlg>,
+        ttl_secs: i64,
+        admin: bool,
+        veco_claims: Option<VecoJwtClaims>,
+        aud_override: Option<Audience>,
+        iss_override: Option<String>,
+        parent_jti: Option<String>,
+    ) -> Result<(String, JwtTokenEntry)> {
         let chosen_alg = match alg {
             Some(a) => a,
             None => self.default_signing_alg()?,
@@ -545,7 +723,7 @@ impl JwtEngine {
         };
 
         let token = self.sign(&claims, chosen_alg)?;
-        let entry = self.ledger.record(JwtTokenEntry {
+        let entry = JwtTokenEntry {
             jti,
             name: name.to_string(),
             subject: sub.to_string(),
@@ -557,7 +735,8 @@ impl JwtEngine {
             scopes: recorded_scopes,
             repos: recorded_repos,
             audiences: recorded_audiences,
-        })?;
+            parent_jti,
+        };
         Ok((token, entry))
     }
 

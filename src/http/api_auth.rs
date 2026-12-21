@@ -120,6 +120,7 @@ async fn cli_login(
             token_scopes,
             repo_grants,
             max_exp: ctx.expires_at,
+            parent_jti: ctx.jti.clone(),
         },
         &q.state,
     )?;
@@ -153,6 +154,11 @@ async fn cli_exchange(
     Json(req): Json<CliExchangeReq>,
 ) -> std::result::Result<Json<TokenExchangeResponse>, ApiError> {
     let grant = state.cli_logins.consume(&req.code, &req.state)?;
+    if let Some(ref parent_jti) = grant.parent_jti
+        && state.jwt.ledger().is_jti_revoked_chain(parent_jti)?
+    {
+        return Err(VecoError::Unauthorized("parent token has been revoked".into()).into());
+    }
     let now = chrono::Utc::now().timestamp();
     let mut ttl_secs = DEFAULT_LOGIN_TOKEN_TTL_SECS;
     if let Some(caller_exp) = grant.max_exp {
@@ -163,7 +169,7 @@ async fn cli_exchange(
         ttl_secs = ttl_secs.min(remaining);
     }
     let veco_claims = build_veco_claims(grant.is_admin, grant.token_scopes, grant.repo_grants);
-    let (token, entry) = state.jwt.mint_and_record(
+    let (token, entry) = state.jwt.mint_and_record_with_parent(
         &grant.sub,
         "cli-web-login",
         None,
@@ -172,6 +178,7 @@ async fn cli_exchange(
         veco_claims,
         None,
         None,
+        grant.parent_jti,
     )?;
     Ok(Json(TokenExchangeResponse {
         token,
@@ -309,22 +316,6 @@ async fn add_ssh_key(
     }
 
     let (effective_admin, effective_scopes, effective_repos) = if has_explicit_cap {
-        let holder = caller_servworks_claims(&ctx.principal);
-        if !caller_admin && requested_claims.admin {
-            return Err(VecoError::Forbidden(
-                "non-admin callers cannot register admin-scoped SSH keys".into(),
-            )
-            .into());
-        }
-        if !caller_admin
-            && (holder.veco.is_some() || requested_claims.admin)
-            && !holder.is_subset_of(false, &requested_claims)
-        {
-            return Err(VecoError::Forbidden(
-                "requested SSH key claims exceed caller permissions".into(),
-            )
-            .into());
-        }
         let parsed_scopes: Option<Vec<TokenScope>> = match requested_claims.veco.as_ref() {
             Some(v) if !v.scopes.is_empty() => {
                 let list: Result<Vec<TokenScope>> =
@@ -338,11 +329,44 @@ async fn add_ssh_key(
             .as_ref()
             .filter(|v| !v.repos.is_empty())
             .map(|v| v.repos.clone());
+
+        if !caller_admin {
+            if requested_claims.admin
+                || parsed_scopes
+                    .as_ref()
+                    .is_some_and(|s| s.contains(&TokenScope::Admin))
+            {
+                return Err(VecoError::Forbidden(
+                    "non-admin callers cannot register admin-scoped SSH keys".into(),
+                )
+                .into());
+            }
+            let holder = caller_servworks_claims(&ctx.principal);
+            if holder.veco.is_none() {
+                if requested_repos.is_some() {
+                    return Err(VecoError::Forbidden(
+                        "non-admin callers without explicit repo grants cannot register repo-granted SSH keys"
+                            .into(),
+                    )
+                    .into());
+                }
+            } else if !holder.is_subset_of(false, &requested_claims) {
+                return Err(VecoError::Forbidden(
+                    "requested SSH key claims exceed caller permissions".into(),
+                )
+                .into());
+            }
+        }
+        let effective_repos = if caller_admin {
+            requested_repos
+        } else {
+            requested_repos.or_else(|| repo_grants.clone())
+        };
         let cap_admin = caller_admin
             && requested_claims.admin
             && parsed_scopes.is_none()
-            && requested_repos.is_none();
-        (cap_admin, parsed_scopes, requested_repos)
+            && effective_repos.is_none();
+        (cap_admin, parsed_scopes, effective_repos)
     } else {
         (
             caller_admin,
@@ -573,14 +597,12 @@ async fn ssh_verify(
         &req.signature,
         &state.store,
     )?;
-    if let Some(ref parent_jti) = verified.parent_jti {
-        state
-            .jwt
-            .ledger()
-            .check_jti(Some(parent_jti.as_str()), false)
-            .map_err(|_| {
-                VecoError::Unauthorized("parent token for SSH key has been revoked".into())
-            })?;
+    if let Some(ref parent_jti) = verified.parent_jti
+        && state.jwt.ledger().is_jti_revoked_chain(parent_jti)?
+    {
+        return Err(
+            VecoError::Unauthorized("parent token for SSH key has been revoked".into()).into(),
+        );
     }
     let now = chrono::Utc::now().timestamp();
     let mut ttl_secs = DEFAULT_LOGIN_TOKEN_TTL_SECS;
@@ -596,7 +618,7 @@ async fn ssh_verify(
         verified.token_scopes,
         verified.repo_grants,
     );
-    let (token, entry) = state.jwt.mint_and_record(
+    let (token, entry) = state.jwt.mint_and_record_with_parent(
         &verified.username,
         "cli-ssh-login",
         None,
@@ -605,6 +627,7 @@ async fn ssh_verify(
         veco_claims,
         None,
         None,
+        verified.parent_jti,
     )?;
     Ok(Json(TokenExchangeResponse {
         token,
@@ -619,6 +642,28 @@ async fn ssh_verify(
 // Admin & Self JWT Ledger CRUD (`/api/v1/tokens`)
 // -----------------------------------------------------------------------------
 
+fn require_unrestricted_user_key_access(caller: &Principal, op: &str) -> Result<()> {
+    let Principal::User {
+        token_scopes,
+        repo_grants,
+        ..
+    } = caller
+    else {
+        return Err(VecoError::Unauthorized("authentication required".into()));
+    };
+    if let Some(scopes) = token_scopes
+        && !scopes.contains(&TokenScope::Admin)
+    {
+        return Err(VecoError::Forbidden(format!("scoped tokens cannot {op}")));
+    }
+    if repo_grants.as_ref().is_some_and(|g| !g.is_empty()) {
+        return Err(VecoError::Forbidden(format!(
+            "repo-scoped tokens cannot {op}"
+        )));
+    }
+    Ok(())
+}
+
 async fn list_jwt_tokens(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
@@ -627,6 +672,9 @@ async fn list_jwt_tokens(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let ctx = extract_auth_context(&headers, via_unix.0, peer_ip.0, &state)?;
     let is_admin = ctx.principal.is_admin();
+    if !is_admin {
+        require_unrestricted_user_key_access(&ctx.principal, "list JWT tokens")?;
+    }
     let Principal::User { username, .. } = ctx.principal else {
         return Err(VecoError::Unauthorized("authentication required".into()).into());
     };
@@ -649,6 +697,9 @@ async fn get_jwt_token(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let ctx = extract_auth_context(&headers, via_unix.0, peer_ip.0, &state)?;
     let is_admin = ctx.principal.is_admin();
+    if !is_admin {
+        require_unrestricted_user_key_access(&ctx.principal, "view JWT tokens")?;
+    }
     let Principal::User { username, .. } = ctx.principal else {
         return Err(VecoError::Unauthorized("authentication required".into()).into());
     };
@@ -761,7 +812,7 @@ async fn create_jwt_token(
         Some(Audience::Many(req.audiences))
     };
 
-    let (token, entry) = state.jwt.mint_and_record(
+    let (token, entry) = state.jwt.mint_and_record_with_parent(
         &sub,
         &name,
         chosen_alg,
@@ -770,6 +821,7 @@ async fn create_jwt_token(
         veco_claims,
         aud_override,
         req.iss,
+        ctx.jti.clone(),
     )?;
     Ok((
         StatusCode::CREATED,
@@ -801,6 +853,9 @@ async fn rotate_jwt_token(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let ctx = extract_auth_context(&headers, via_unix.0, peer_ip.0, &state)?;
     let is_admin = ctx.principal.is_admin();
+    if !is_admin {
+        require_unrestricted_user_key_access(&ctx.principal, "rotate JWT tokens")?;
+    }
     let Principal::User { username, .. } = &ctx.principal else {
         return Err(VecoError::Unauthorized("authentication required".into()).into());
     };
@@ -815,17 +870,26 @@ async fn rotate_jwt_token(
     if existing.revoked {
         return Err(VecoError::Conflict(format!("token already revoked: {jti}")).into());
     }
+    let now = chrono::Utc::now().timestamp();
+    if existing.expires_at <= now {
+        return Err(VecoError::Conflict(format!("token already expired: {jti}")).into());
+    }
+    let existing_remaining = existing.expires_at - now;
+
     let req_ttl = body.and_then(|b| b.0.ttl_seconds);
     let mut ttl_secs = req_ttl.unwrap_or(DEFAULT_LOGIN_TOKEN_TTL_SECS);
     if ttl_secs <= 0 {
         return Err(VecoError::InvalidInput("ttl_seconds must be positive".into()).into());
     }
-    if !is_admin && let Some(caller_exp) = ctx.expires_at {
-        let remaining = caller_exp - chrono::Utc::now().timestamp();
-        if remaining <= 0 {
-            return Err(VecoError::Unauthorized("caller token expired".into()).into());
+    if !is_admin {
+        ttl_secs = ttl_secs.min(existing_remaining);
+        if let Some(caller_exp) = ctx.expires_at {
+            let caller_remaining = caller_exp - now;
+            if caller_remaining <= 0 {
+                return Err(VecoError::Unauthorized("caller token expired".into()).into());
+            }
+            ttl_secs = ttl_secs.min(caller_remaining);
         }
-        ttl_secs = ttl_secs.min(remaining);
     }
 
     let alg = (!existing.alg.is_empty())
@@ -847,7 +911,12 @@ async fn rotate_jwt_token(
         Some(Audience::Many(existing.audiences.clone()))
     };
     let rotated_admin = existing.admin && is_admin;
-    let (token, entry) = state.jwt.mint_and_record(
+    let rotated_parent_jti = existing
+        .parent_jti
+        .clone()
+        .or_else(|| ctx.jti.as_ref().filter(|c| *c != &existing.jti).cloned());
+    let (token, entry) = state.jwt.rotate_and_record(
+        &jti,
         &existing.subject,
         &existing.name,
         alg,
@@ -856,8 +925,8 @@ async fn rotate_jwt_token(
         veco_claims,
         aud_override,
         None,
+        rotated_parent_jti,
     )?;
-    let _ = state.jwt.ledger().revoke(&jti)?;
     Ok(Json(json!({
         "token": token,
         "jti": entry.jti,
@@ -879,6 +948,9 @@ async fn revoke_jwt_token(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let ctx = extract_auth_context(&headers, via_unix.0, peer_ip.0, &state)?;
     let is_admin = ctx.principal.is_admin();
+    if !is_admin {
+        require_unrestricted_user_key_access(&ctx.principal, "revoke JWT tokens")?;
+    }
     let Principal::User { username, .. } = &ctx.principal else {
         return Err(VecoError::Unauthorized("authentication required".into()).into());
     };
