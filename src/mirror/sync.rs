@@ -284,6 +284,10 @@ pub(crate) fn sync_mirror_link_inner(
         None,
     )?;
 
+    if !pulled.is_empty() {
+        let _ = crate::git::summary::refresh_repo_language_cache(cfg, store, repo);
+    }
+
     Ok(MirrorSyncReport {
         repo_path: repo.path.clone(),
         mirror_id: link.id,

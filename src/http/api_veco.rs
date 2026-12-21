@@ -2301,9 +2301,28 @@ async fn repo_ops_get(
                 .store
                 .get_repo_by_path(&rp)?
                 .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
-            let sanitized = sanitize_repo_record(&state, &principal, &rp, rec)?;
+            let sanitized = sanitize_repo_record(&state, &principal, &rp, rec.clone())?;
             let reg = LanguageRegistry::load(&state.config.state_dir)?;
-            Ok(Json(build_repo_summary_with_registry(&bare, sanitized, &reg)?).into_response())
+            let mut summary = build_repo_summary_with_registry(&bare, sanitized, &reg)?;
+            let tip_oid = summary
+                .latest_commit
+                .as_ref()
+                .map(|c| c.oid.clone())
+                .unwrap_or_else(|| "empty".to_string());
+            let top_lang = summary.languages.first().map(|l| l.language.clone());
+            let top_color = summary.languages.first().map(|l| l.color.clone());
+            if rec.primary_language_oid.as_deref() != Some(tip_oid.as_str()) {
+                let _ = state.store.set_repo_language_cache(
+                    rec.uuid,
+                    top_lang.clone(),
+                    top_color.clone(),
+                    Some(tip_oid.clone()),
+                );
+                summary.repo.primary_language = top_lang;
+                summary.repo.primary_language_color = top_color;
+                summary.repo.primary_language_oid = Some(tip_oid);
+            }
+            Ok(Json(summary).into_response())
         }
         "deploy-keys" => {
             authorize(&state, &principal, "repo:admin", &rp, None)?;
@@ -2975,6 +2994,13 @@ async fn repo_ops_post(
                 },
             )?;
             publish_api_push(&state, &rp, &actor, &res.full_ref, &res.commit_oid);
+            if let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) {
+                let _ = crate::git::summary::refresh_repo_language_cache(
+                    &state.config,
+                    &state.store,
+                    &rec,
+                );
+            }
             Ok(Json(serde_json::to_value(res)?))
         }
         "branch" => {
@@ -4126,6 +4152,13 @@ async fn repo_ops_delete(
                 Some(&format!("refs/heads/{branch}")),
             )?;
             let res = delete_file_in_bare_repo(&bare, branch, file, message, &author, None)?;
+            if let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) {
+                let _ = crate::git::summary::refresh_repo_language_cache(
+                    &state.config,
+                    &state.store,
+                    &rec,
+                );
+            }
             Ok(Json(serde_json::to_value(res)?))
         }
         "branch" => {

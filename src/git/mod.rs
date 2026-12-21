@@ -157,6 +157,9 @@ impl RepoManager {
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
             deployments: Vec::new(),
+            primary_language: None,
+            primary_language_color: None,
+            primary_language_oid: None,
             created_at: now,
             updated_at: now,
         };
@@ -321,6 +324,9 @@ impl RepoManager {
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
             deployments: Vec::new(),
+            primary_language: src_rec.primary_language,
+            primary_language_color: src_rec.primary_language_color,
+            primary_language_oid: src_rec.primary_language_oid,
             created_at: now,
             updated_at: now,
         };

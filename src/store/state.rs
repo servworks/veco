@@ -577,6 +577,15 @@ pub struct RepoRecord {
     /// Recorded deployments targeting this repository's commits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deployments: Vec<DeploymentRecord>,
+    /// Cached primary programming language detected at `primary_language_oid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_language: Option<String>,
+    /// Cached hex color for `primary_language`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_language_color: Option<String>,
+    /// Commit OID (or `"empty"`) for which `primary_language` was computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_language_oid: Option<String>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Last update timestamp.
@@ -1497,6 +1506,33 @@ impl StateStore {
         Ok(record)
     }
 
+    /// Updates cached primary language fields without bumping `updated_at`.
+    pub fn set_repo_language_cache(
+        &self,
+        uuid: Uuid,
+        language: Option<String>,
+        color: Option<String>,
+        oid: Option<String>,
+    ) -> Result<RepoRecord> {
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "repos"))?;
+        let path = self.repo_meta_path(uuid);
+        if !path.exists() {
+            return Err(VecoError::NotFound(format!("repository not found: {uuid}")));
+        }
+        let mut record: RepoRecord = serde_json::from_slice(&fs::read(&path)?)?;
+        if record.primary_language == language
+            && record.primary_language_color == color
+            && record.primary_language_oid == oid
+        {
+            return Ok(record);
+        }
+        record.primary_language = language;
+        record.primary_language_color = color;
+        record.primary_language_oid = oid;
+        write_json_atomic(&path, &record, false)?;
+        Ok(record)
+    }
+
     /// Deletes a repository metadata JSON file by UUID.
     pub fn delete_repo_meta(&self, uuid: Uuid) -> Result<()> {
         let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "repos"))?;
@@ -1691,6 +1727,9 @@ mod tests {
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
             deployments: Vec::new(),
+            primary_language: None,
+            primary_language_color: None,
+            primary_language_oid: None,
             created_at: now,
             updated_at: now,
         };

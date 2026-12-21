@@ -279,3 +279,193 @@ fn collect_language_bytes(
         }
     }
 }
+
+/// Detected primary language and head commit marker for repository list caching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryLanguageInfo {
+    pub language: Option<String>,
+    pub color: Option<String>,
+    pub oid: String,
+}
+
+/// Detects the primary programming language at the repository's default branch tip.
+pub fn detect_primary_language(
+    bare_dir: &Path,
+    default_branch: &str,
+    registry: &LanguageRegistry,
+) -> Result<PrimaryLanguageInfo> {
+    let gix_repo = open_gix(bare_dir)?;
+    let tip_oid = resolve_commit_oid(&gix_repo, Some(default_branch))
+        .ok()
+        .flatten()
+        .or_else(|| resolve_commit_oid(&gix_repo, None).ok().flatten());
+    let Some(oid) = tip_oid else {
+        return Ok(PrimaryLanguageInfo {
+            language: None,
+            color: None,
+            oid: "empty".to_string(),
+        });
+    };
+    let commit = gix_repo
+        .find_commit(oid)
+        .map_err(|e| crate::error::VecoError::Git(e.to_string()))?;
+    let root_tree = commit
+        .tree()
+        .map_err(|e| crate::error::VecoError::Git(e.to_string()))?;
+    let gitattrs = load_root_gitattributes(&gix_repo, &root_tree);
+    let mut lang_bytes: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    collect_language_bytes(
+        &gix_repo,
+        &root_tree,
+        "",
+        registry,
+        gitattrs.as_ref(),
+        &mut lang_bytes,
+    );
+    let top = lang_bytes
+        .into_iter()
+        .filter(|(_, (_, bytes))| *bytes > 0)
+        .min_by(|(a_name, (_, a_bytes)), (b_name, (_, b_bytes))| {
+            b_bytes.cmp(a_bytes).then_with(|| a_name.cmp(b_name))
+        });
+    let (language, color) = match top {
+        Some((name, (color, _))) => (Some(name), Some(color)),
+        None => (None, None),
+    };
+    Ok(PrimaryLanguageInfo {
+        language,
+        color,
+        oid: oid.to_string(),
+    })
+}
+
+/// Refreshes a repository's cached primary language only when its tip OID changed.
+pub fn refresh_repo_language_cache_with_registry(
+    cfg: &crate::config::VecoConfig,
+    store: &crate::store::StateStore,
+    repo: &RepoRecord,
+    registry: &LanguageRegistry,
+) -> Result<RepoRecord> {
+    let Ok(rp) = crate::path::RepoPath::parse(&repo.path) else {
+        return Ok(repo.clone());
+    };
+    let bare_dir = rp.bare_disk_path(&cfg.repos_dir);
+    if !bare_dir.exists() {
+        return Ok(repo.clone());
+    }
+    let gix_repo = open_gix(&bare_dir)?;
+    let tip_oid = resolve_commit_oid(&gix_repo, Some(&repo.default_branch))
+        .ok()
+        .flatten()
+        .or_else(|| resolve_commit_oid(&gix_repo, None).ok().flatten());
+    let current_oid = tip_oid
+        .map(|o| o.to_string())
+        .unwrap_or_else(|| "empty".to_string());
+    if repo.primary_language_oid.as_deref() == Some(current_oid.as_str()) {
+        return Ok(repo.clone());
+    }
+    let info = detect_primary_language(&bare_dir, &repo.default_branch, registry)?;
+    store.set_repo_language_cache(repo.uuid, info.language, info.color, Some(info.oid))
+}
+
+/// Refreshes a single repository's cached primary language using the configured registry.
+pub fn refresh_repo_language_cache(
+    cfg: &crate::config::VecoConfig,
+    store: &crate::store::StateStore,
+    repo: &RepoRecord,
+) -> Result<RepoRecord> {
+    let registry = LanguageRegistry::load(&cfg.state_dir)?;
+    refresh_repo_language_cache_with_registry(cfg, store, repo, &registry)
+}
+
+/// Backfills and refreshes cached primary languages across all repositories whose tip OID changed.
+pub fn refresh_all_repo_language_caches(
+    cfg: &crate::config::VecoConfig,
+    store: &crate::store::StateStore,
+) -> usize {
+    let Ok(registry) = LanguageRegistry::load(&cfg.state_dir) else {
+        return 0;
+    };
+    let Ok(repos) = store.list_repos() else {
+        return 0;
+    };
+    let mut updated = 0usize;
+    for repo in &repos {
+        if let Ok(next) = refresh_repo_language_cache_with_registry(cfg, store, repo, &registry)
+            && next.primary_language_oid != repo.primary_language_oid
+        {
+            updated += 1;
+        }
+    }
+    updated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::VecoConfig;
+    use crate::events::EventBus;
+    use crate::git::RepoManager;
+    use crate::git::write::{CommitAuthor, FileWriteRequest, write_file_in_bare_repo};
+    use crate::path::RepoPath;
+    use crate::store::StateStore;
+
+    #[test]
+    fn language_cache_populates_and_short_circuits_on_same_oid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = VecoConfig {
+            state_dir: tmp.path().join("state"),
+            repos_dir: tmp.path().join("repos"),
+            ..Default::default()
+        };
+        let store = StateStore::open(&cfg.state_dir).unwrap();
+        store
+            .create_user("alice", Some("Alice"), None, false, false)
+            .unwrap();
+        let mgr = RepoManager::new(cfg.clone(), store.clone(), EventBus::new(16));
+        let rp = RepoPath::parse("alice/demo").unwrap();
+        let rec = mgr
+            .create_repo(&rp, Some(false), None, Some("main"))
+            .unwrap();
+        let bare = rp.bare_disk_path(&cfg.repos_dir);
+
+        let empty_cached = refresh_repo_language_cache(&cfg, &store, &rec).unwrap();
+        assert_eq!(empty_cached.primary_language, None);
+        assert_eq!(empty_cached.primary_language_oid.as_deref(), Some("empty"));
+
+        let author = CommitAuthor {
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+        };
+        let write_res = write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "src/main.rs".into(),
+                content: b"fn main() { println!(\"hello\"); }\n".to_vec(),
+                message: "init rust".into(),
+                author,
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        let rust_cached = refresh_repo_language_cache(&cfg, &store, &empty_cached).unwrap();
+        assert_eq!(rust_cached.primary_language.as_deref(), Some("Rust"));
+        assert!(
+            rust_cached
+                .primary_language_color
+                .as_deref()
+                .is_some_and(|c| c.starts_with('#'))
+        );
+        assert_eq!(
+            rust_cached.primary_language_oid.as_deref(),
+            Some(write_res.commit_oid.as_str())
+        );
+        assert_eq!(rust_cached.updated_at, rec.updated_at);
+
+        let unchanged = refresh_all_repo_language_caches(&cfg, &store);
+        assert_eq!(unchanged, 0);
+    }
+}

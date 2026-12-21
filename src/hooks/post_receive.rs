@@ -142,6 +142,10 @@ pub async fn record_post_receive_with_options(
     };
     dispatch_event(cfg, bus, &push_event).await;
 
+    if let Some(ref rec) = repo_rec {
+        let _ = crate::git::summary::refresh_repo_language_cache(cfg, store, rec);
+    }
+
     if create_patch
         && let Some(ref rec) = repo_rec
         && let Some(upd) = updates
