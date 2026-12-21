@@ -15,7 +15,6 @@ use crate::maint::{
 };
 use crate::mirror::{MirrorEngine, trust_host_key};
 use crate::path::RepoPath;
-use crate::store::import::import_legacy;
 use crate::store::{MirrorDirection, StateStore};
 use crate::webhooks::WebhookEngine;
 
@@ -292,12 +291,6 @@ pub enum MaintAction {
         /// Optional path to Bearer token file for `--s3-credentials-url`.
         #[arg(long)]
         s3_token_file: Option<PathBuf>,
-    },
-    /// Idempotently import existing bare repos and optional legacy `.forge/` metadata.
-    ImportLegacy {
-        /// Optional path to a legacy `.forge/` metadata directory.
-        #[arg(long)]
-        forge_dir: Option<PathBuf>,
     },
 }
 
@@ -757,18 +750,6 @@ pub async fn handle_maint(
                     rep.bytes,
                     rep.entries_verified,
                     rep.sha256
-                );
-            }
-            Ok(())
-        }
-        MaintAction::ImportLegacy { forge_dir } => {
-            let rep = import_legacy(cfg, store, forge_dir.as_deref())?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
-            } else {
-                println!(
-                    "imported repos={} skipped={} users_created={} mirrors={}",
-                    rep.repos_imported, rep.repos_skipped, rep.users_created, rep.mirrors_imported
                 );
             }
             Ok(())

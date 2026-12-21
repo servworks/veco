@@ -552,41 +552,36 @@ fn dir_size_bytes(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::init_bare_git_dir;
-    use crate::store::import::import_legacy;
+    use crate::events::EventBus;
     use tempfile::tempdir;
 
     #[test]
-    fn doctor_gc_fsck_backup_and_legacy_import() {
+    fn doctor_gc_fsck_and_backup() {
         let tmp = tempdir().unwrap();
         let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
         let store = StateStore::open(&cfg.state_dir).unwrap();
+        store
+            .create_user("bresilla", None, None, false, false)
+            .unwrap();
+        let repos = RepoManager::new(cfg.clone(), store.clone(), EventBus::default());
+        repos
+            .create_repo(
+                &RepoPath::parse("bresilla/tools/demo").unwrap(),
+                Some(false),
+                None,
+                Some("main"),
+            )
+            .unwrap();
 
-        // Create an untracked bare repo in nested folders and import via import_legacy.
-        let legacy_bare = cfg.repos_dir.join("bresilla/tools/legacy.git");
-        init_bare_git_dir(&legacy_bare, "main").unwrap();
-
-        let imp1 = import_legacy(&cfg, &store, None).unwrap();
-        assert_eq!(imp1.users_created, 1);
-        assert_eq!(imp1.repos_imported, 1);
-
-        // Re-running import_legacy is idempotent.
-        let imp2 = import_legacy(&cfg, &store, None).unwrap();
-        assert_eq!(imp2.repos_imported, 0);
-        assert_eq!(imp2.repos_skipped, 1);
-
-        // Doctor passes cleanly.
         let doc = run_doctor(&cfg, &store).unwrap();
         assert!(doc.ok);
 
-        // GC and fsck pass.
         let gc = run_gc(&cfg, &store, None).unwrap();
         assert_eq!(gc.len(), 1);
         assert!(gc[0].ok);
         let fsck = run_fsck(&cfg, &store, None).unwrap();
         assert!(fsck[0].ok);
 
-        // Verified backup archive succeeds.
         let backup_file = tmp.path().join("backup.tar.gz");
         let rep = create_verified_backup(&cfg, &backup_file).unwrap();
         assert!(rep.bytes > 0);

@@ -26,9 +26,9 @@ in {
     doCheck = false;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd veco \
-        --bash <($out/bin/veco completions bash) \
-        --zsh <($out/bin/veco completions zsh) \
-        --fish <($out/bin/veco completions fish)
+        --bash <($out/bin/veco system completions bash) \
+        --zsh <($out/bin/veco system completions zsh) \
+        --fish <($out/bin/veco system completions fish)
     '';
     meta = {
       description = "Unified standalone Git, Radicle & Forge engine";
