@@ -49,6 +49,29 @@ fn default_lang_color() -> String {
     "#8b949e".to_string()
 }
 
+/// Returns whether a language is markup, data, config, or prose rather than a programming language.
+pub fn is_markup_or_data_language(name_or_id: &str) -> bool {
+    matches!(
+        name_or_id.to_ascii_lowercase().as_str(),
+        "yaml"
+            | "yml"
+            | "json"
+            | "toml"
+            | "markdown"
+            | "md"
+            | "xml"
+            | "ini"
+            | "html"
+            | "css"
+            | "diff"
+            | "tex"
+            | "latex"
+            | "typst"
+            | "csv"
+            | "text"
+    )
+}
+
 impl LanguageDef {
     /// Returns whether both a dynamic `.so` grammar and `highlights.scm` are present on disk.
     pub fn has_grammar(&self) -> bool {

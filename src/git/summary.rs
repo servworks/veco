@@ -280,6 +280,49 @@ fn collect_language_bytes(
     }
 }
 
+/// Cache format prefix for `RepoRecord::primary_language_oid`.
+const PRIMARY_LANG_CACHE_PREFIX: &str = "v2:";
+
+/// Formats a tip OID (or `"empty"`) as a versioned language cache key.
+pub fn language_cache_key(oid_or_empty: &str) -> String {
+    format!("{PRIMARY_LANG_CACHE_PREFIX}{oid_or_empty}")
+}
+
+/// Selects the primary language from byte counts, preferring programming languages unless markup/data is >= 90%.
+pub fn select_primary_language(
+    lang_bytes: &BTreeMap<String, (String, u64)>,
+) -> Option<(String, String)> {
+    let total_bytes: u64 = lang_bytes.values().map(|(_, b)| *b).sum();
+    if total_bytes == 0 {
+        return None;
+    }
+    let best_overall = lang_bytes
+        .iter()
+        .filter(|(_, (_, bytes))| *bytes > 0)
+        .min_by(|(a_name, (_, a_bytes)), (b_name, (_, b_bytes))| {
+            b_bytes.cmp(a_bytes).then_with(|| a_name.cmp(b_name))
+        })?;
+    let (top_name, (top_color, top_bytes)) = best_overall;
+    if !crate::git::lang::is_markup_or_data_language(top_name) {
+        return Some((top_name.clone(), top_color.clone()));
+    }
+    if (*top_bytes as u128) * 100 >= (total_bytes as u128) * 90 {
+        return Some((top_name.clone(), top_color.clone()));
+    }
+    let best_code = lang_bytes
+        .iter()
+        .filter(|(name, (_, bytes))| {
+            *bytes > 0 && !crate::git::lang::is_markup_or_data_language(name)
+        })
+        .min_by(|(a_name, (_, a_bytes)), (b_name, (_, b_bytes))| {
+            b_bytes.cmp(a_bytes).then_with(|| a_name.cmp(b_name))
+        });
+    match best_code {
+        Some((name, (color, _))) => Some((name.clone(), color.clone())),
+        None => Some((top_name.clone(), top_color.clone())),
+    }
+}
+
 /// Detected primary language and head commit marker for repository list caching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrimaryLanguageInfo {
@@ -303,7 +346,7 @@ pub fn detect_primary_language(
         return Ok(PrimaryLanguageInfo {
             language: None,
             color: None,
-            oid: "empty".to_string(),
+            oid: language_cache_key("empty"),
         });
     };
     let commit = gix_repo
@@ -322,20 +365,14 @@ pub fn detect_primary_language(
         gitattrs.as_ref(),
         &mut lang_bytes,
     );
-    let top = lang_bytes
-        .into_iter()
-        .filter(|(_, (_, bytes))| *bytes > 0)
-        .min_by(|(a_name, (_, a_bytes)), (b_name, (_, b_bytes))| {
-            b_bytes.cmp(a_bytes).then_with(|| a_name.cmp(b_name))
-        });
-    let (language, color) = match top {
-        Some((name, (color, _))) => (Some(name), Some(color)),
+    let (language, color) = match select_primary_language(&lang_bytes) {
+        Some((name, color)) => (Some(name), Some(color)),
         None => (None, None),
     };
     Ok(PrimaryLanguageInfo {
         language,
         color,
-        oid: oid.to_string(),
+        oid: language_cache_key(&oid.to_string()),
     })
 }
 
@@ -358,10 +395,12 @@ pub fn refresh_repo_language_cache_with_registry(
         .ok()
         .flatten()
         .or_else(|| resolve_commit_oid(&gix_repo, None).ok().flatten());
-    let current_oid = tip_oid
-        .map(|o| o.to_string())
-        .unwrap_or_else(|| "empty".to_string());
-    if repo.primary_language_oid.as_deref() == Some(current_oid.as_str()) {
+    let current_key = language_cache_key(
+        &tip_oid
+            .map(|o| o.to_string())
+            .unwrap_or_else(|| "empty".to_string()),
+    );
+    if repo.primary_language_oid.as_deref() == Some(current_key.as_str()) {
         return Ok(repo.clone());
     }
     let info = detect_primary_language(&bare_dir, &repo.default_branch, registry)?;
@@ -431,7 +470,10 @@ mod tests {
 
         let empty_cached = refresh_repo_language_cache(&cfg, &store, &rec).unwrap();
         assert_eq!(empty_cached.primary_language, None);
-        assert_eq!(empty_cached.primary_language_oid.as_deref(), Some("empty"));
+        assert_eq!(
+            empty_cached.primary_language_oid.as_deref(),
+            Some("v2:empty")
+        );
 
         let author = CommitAuthor {
             name: "Alice".into(),
@@ -461,11 +503,32 @@ mod tests {
         );
         assert_eq!(
             rust_cached.primary_language_oid.as_deref(),
-            Some(write_res.commit_oid.as_str())
+            Some(language_cache_key(&write_res.commit_oid).as_str())
         );
         assert_eq!(rust_cached.updated_at, rec.updated_at);
 
         let unchanged = refresh_all_repo_language_caches(&cfg, &store);
         assert_eq!(unchanged, 0);
+    }
+
+    #[test]
+    fn markup_language_requires_ninety_percent_when_code_exists() {
+        let mut mostly_yaml = BTreeMap::new();
+        mostly_yaml.insert("YAML".to_string(), ("#cb171e".to_string(), 800));
+        mostly_yaml.insert("Rust".to_string(), ("#dea584".to_string(), 200));
+        let picked = select_primary_language(&mostly_yaml).unwrap();
+        assert_eq!(picked.0, "Rust");
+
+        let mut overwhelming_yaml = BTreeMap::new();
+        overwhelming_yaml.insert("YAML".to_string(), ("#cb171e".to_string(), 900));
+        overwhelming_yaml.insert("Rust".to_string(), ("#dea584".to_string(), 100));
+        let picked_markup = select_primary_language(&overwhelming_yaml).unwrap();
+        assert_eq!(picked_markup.0, "YAML");
+
+        let mut docs_only = BTreeMap::new();
+        docs_only.insert("Markdown".to_string(), ("#083fa1".to_string(), 500));
+        docs_only.insert("YAML".to_string(), ("#cb171e".to_string(), 100));
+        let picked_docs = select_primary_language(&docs_only).unwrap();
+        assert_eq!(picked_docs.0, "Markdown");
     }
 }
