@@ -2304,23 +2304,33 @@ async fn repo_ops_get(
             let sanitized = sanitize_repo_record(&state, &principal, &rp, rec.clone())?;
             let reg = LanguageRegistry::load(&state.config.state_dir)?;
             let mut summary = build_repo_summary_with_registry(&bare, sanitized, &reg)?;
-            let tip_oid = summary
-                .latest_commit
-                .as_ref()
-                .map(|c| c.oid.clone())
-                .unwrap_or_else(|| "empty".to_string());
-            let top_lang = summary.languages.first().map(|l| l.language.clone());
-            let top_color = summary.languages.first().map(|l| l.color.clone());
-            if rec.primary_language_oid.as_deref() != Some(tip_oid.as_str()) {
+            let tip_key = crate::git::summary::language_cache_key(
+                summary
+                    .latest_commit
+                    .as_ref()
+                    .map(|c| c.oid.as_str())
+                    .unwrap_or("empty"),
+            );
+            let lang_bytes: std::collections::BTreeMap<String, (String, u64)> = summary
+                .languages
+                .iter()
+                .map(|l| (l.language.clone(), (l.color.clone(), l.bytes)))
+                .collect();
+            let (top_lang, top_color) =
+                match crate::git::summary::select_primary_language(&lang_bytes) {
+                    Some((lang, color)) => (Some(lang), Some(color)),
+                    None => (None, None),
+                };
+            if rec.primary_language_oid.as_deref() != Some(tip_key.as_str()) {
                 let _ = state.store.set_repo_language_cache(
                     rec.uuid,
                     top_lang.clone(),
                     top_color.clone(),
-                    Some(tip_oid.clone()),
+                    Some(tip_key.clone()),
                 );
                 summary.repo.primary_language = top_lang;
                 summary.repo.primary_language_color = top_color;
-                summary.repo.primary_language_oid = Some(tip_oid);
+                summary.repo.primary_language_oid = Some(tip_key);
             }
             Ok(Json(summary).into_response())
         }
