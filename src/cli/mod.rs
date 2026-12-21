@@ -1,4 +1,4 @@
-//! Command-line interface for veco (`--json` and human-readable output).
+//! Command-line interface for veco (`oath::cli` unified 9-slot hierarchy).
 
 pub mod acl;
 pub mod client;
@@ -10,12 +10,17 @@ pub mod workspace;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Duration, Utc};
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use chrono::{Duration, Utc};
+use clap::{Args, Parser, Subcommand};
+use oath::cli::{
+    AuthLoginArgs, AuthLogoutArgs, AuthProfileCommand, GlobalArgs, OutputFormat, Table,
+    print_completions, print_kv, print_whoami_human, run_standard_login, run_standard_logout,
+    run_standard_migrate_secrets, run_standard_profile, run_standard_status,
+};
 use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::auth::{AuthService, VecoRepoPermExt};
 use crate::config::VecoConfig;
@@ -29,39 +34,23 @@ use crate::store::{OrgRole, OrgVisibility, SshKeyKind, StateStore, TeamPermissio
 #[derive(Debug, Parser)]
 #[command(name = "veco", version, about = "Unified Git, Radicle & Forge Engine")]
 pub struct Cli {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
+    /// Unified Servworks global CLI flags (`--json`, `--format`, `-f`, `--server`, `--url`, `--token`, `-q`, `--no-color`).
+    #[command(flatten)]
+    pub global: GlobalArgs,
 
-    /// Path to `config.toml` (client config for client commands, or server config for `serve`/`admin`).
-    #[arg(short = 'f', long, global = true, env = "VECO_CONFIG")]
-    pub config: Option<PathBuf>,
-
-    /// Explicit path to server `config.toml` (overrides `--config` for server/admin commands).
+    /// Explicit path to server `config.toml` (overrides `--config` for `serve` and `admin`).
     #[arg(long, global = true, env = "VECO_SERVER_CONFIG")]
     pub server_config: Option<PathBuf>,
 
-    /// Named server profile from client `config.toml`.
-    #[arg(long, global = true)]
-    pub server: Option<String>,
-
-    /// Override bare repositories root directory.
+    /// Override bare repositories root directory (local mode).
     #[arg(long, global = true, env = "VECO_REPOS_DIR")]
     pub repos_dir: Option<PathBuf>,
 
-    /// Override isolated state directory.
+    /// Override isolated state directory (local mode).
     #[arg(long, global = true, env = "VECO_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
 
-    /// Remote veco server base URL for HTTP API mode.
-    #[arg(long, global = true, env = "VECO_URL")]
-    pub url: Option<String>,
-
-    /// Personal access token for remote HTTP API mode.
-    #[arg(long, global = true, env = "VECO_TOKEN")]
-    pub token: Option<String>,
-
-    /// Force local direct-storage mode even if `VECO_URL` is set.
+    /// Force local direct-storage mode instead of remote HTTP API mode.
     #[arg(long, global = true)]
     pub local: bool,
 
@@ -74,128 +63,79 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Top-level CLI subcommands.
+/// Top-level CLI subcommands (9 visible slots + hidden compatibility shortcuts).
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Authenticate against a remote veco server (`token|-`, `--web`, or `--ssh`).
-    Login(LoginArgs),
-    /// Select the active default server profile in client `config.toml`.
+    /// Run the unified veco daemon (SSH, Smart HTTP, JSON API, Unix socket, Radicle, Mirror, Webhooks, Maint).
+    Serve,
+    /// Server-side local administrative operations (`token`, `maint`, `doctor`).
+    Admin(AdminCmd),
+    /// Authentication, server profiles, SSH keys, JWTs, and credential migration.
+    Auth(AuthCmd),
+    /// Manage repositories, Git objects, files, branches, tags, releases, wiki, folders, trash, mirrors, webhooks, CI, and Radicle.
+    Repo(RepoCmd),
+    /// Manage native Radicle issues (`xyz.radicle.issue`).
+    Issue(radicle::IssueCmd),
+    /// Manage native Radicle patches, code reviews, stacks, and merge queue.
+    Patch(radicle::PatchCmd),
+    /// Manage users, SSH/GPG keys, and Gitolite-grade ACL policies.
+    User(UserCmd),
+    /// Personal workspace, organizations, feed, inbox, search, snippets, social coding, and repository intelligence.
+    Workspace(workspace::WorkspaceCmd),
+    /// System health, remote maintenance, live events, languages, OpenAPI schema, and completions.
+    System(SystemCmd),
+
+    // Hidden compatibility aliases for scripts, NixOS modules, and Git/SSH hooks.
+    /// Hidden root compatibility alias for `veco workspace org`.
+    #[command(hide = true)]
+    Org(OrgCmd),
+    /// Hidden root compatibility shortcut for `veco auth login`.
+    #[command(hide = true)]
+    Login(AuthLoginArgs),
+    /// Hidden root compatibility shortcut for `veco auth logout`.
+    #[command(hide = true)]
+    Logout(AuthLogoutArgs),
+    /// Hidden root compatibility shortcut for `veco auth whoami`.
+    #[command(hide = true)]
+    Whoami,
+    /// Hidden root compatibility shortcut for `veco auth profile use`.
+    #[command(hide = true)]
     Use {
         /// Server profile name.
         name: String,
     },
-    /// Show the authenticated identity on the active remote server (`GET /api/v1/auth/whoami`).
-    Whoami,
-    /// Manage personal SSH keys on the active remote server (`/api/v1/auth/ssh-keys`).
-    SshKey(SshKeyCmd),
-    /// Server-side administrative commands (`veco admin token ...`).
-    Admin(AdminCmd),
-    /// Manage users, SSH keys, and GPG keys.
-    User(UserCmd),
-    /// Manage personal access tokens (PATs).
-    Token(TokenCmd),
-    /// Manage repository-scoped deploy keys.
-    DeployKey(DeployKeyCmd),
-    /// Manage organizations, members, and teams.
-    Org(OrgCmd),
-    /// Manage repositories and trash lifecycle.
-    Repo(RepoCmd),
-    /// Manage nested namespace folders.
-    Folder(FolderCmd),
-    /// Inspect and manage Gitolite-grade ACL policies and audit logs.
-    Acl(acl::AclCmd),
-    /// List directory entries in a repository tree.
-    Tree(git::TreeArgs),
-    /// Read a file blob from a repository.
-    Blob(git::BlobArgs),
-    /// Show commit history.
-    Log(git::LogArgs),
-    /// Show commit details and diff.
-    Commit(git::CommitArgs),
-    /// Show file diffs between two revisions.
-    Diff(git::RevPairArgs),
-    /// Compare two revisions (ahead/behind commits and diff).
-    Compare(git::RevPairArgs),
-    /// Show line-by-line blame for a file.
-    Blame(git::BlameArgs),
-    /// Manage repository branches.
-    Branch(git::BranchCmd),
-    /// Manage repository tags.
-    Tag(git::TagCmd),
-    /// Export a repository snapshot as `.tar.gz` or `.zip`.
-    Archive(git::ArchiveArgs),
-    /// Search code or commit messages in parallel across repositories.
-    Search(git::SearchArgs),
-    /// Manage releases backed by annotated Git tags.
-    Release(git::ReleaseCmd),
-    /// Manage repository wiki pages.
-    Wiki(git::WikiCmd),
-    /// Manage native Radicle issues (`xyz.radicle.issue`).
-    Issue(radicle::IssueCmd),
-    /// Manage native Radicle patches (`xyz.radicle.patch`).
-    Patch(radicle::PatchCmd),
-    /// Manage Radicle P2P publication, sync, seeds, and delegates.
-    Rad(radicle::RadCmd),
-    /// Run the unified veco daemon (SSH, Smart HTTP, JSON API, Unix socket, Radicle, Mirror, Webhooks, Maint).
-    Serve,
-    /// Emit OpenSSH `AuthorizedKeysCommand` entries for all registered user and deploy keys.
+    /// Hidden root compatibility shortcut for `veco auth ssh-key`.
+    #[command(hide = true)]
+    SshKey(AuthSshKeyCmd),
+    /// Hidden root compatibility shortcut for `veco system completions`.
+    #[command(hide = true, alias = "gen-completions")]
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
+    },
+    /// Hidden OpenSSH `AuthorizedKeysCommand` entrypoint.
+    #[command(hide = true)]
     SshKeys {
         /// Path to the `veco` binary embedded in forced commands.
         #[arg(long)]
         veco_bin: Option<String>,
     },
-    /// Serve a single OpenSSH forced-command session over stdio (`SSH_ORIGINAL_COMMAND`).
+    /// Hidden OpenSSH forced-command session handler (`SSH_ORIGINAL_COMMAND`).
+    #[command(hide = true)]
     SshServe {
         /// Authenticated SSH key UUID or fingerprint.
         #[arg(long)]
         key_id: String,
     },
-    /// Internal native `russh` SSH client transport invoked via `GIT_SSH_COMMAND` for mirroring.
+    /// Hidden internal native `russh` SSH client transport invoked via `GIT_SSH_COMMAND`.
     #[command(name = "__ssh-transport", hide = true)]
     SshTransport(SshTransportArgs),
-    /// Execute a Git server-side hook (`pre-receive` or `post-receive`).
+    /// Hidden Git server-side hook entrypoint (`pre-receive` or `post-receive`).
+    #[command(hide = true)]
     Hook {
         /// Hook phase (`pre-receive` or `post-receive`).
         phase: String,
     },
-    /// Manage built-in 3-way Git mirrors and SSH probe/hostkeys.
-    Mirror(ops::MirrorCmd),
-    /// Manage repository webhooks, HMAC delivery logs, and replay.
-    Webhook(ops::WebhookCmd),
-    /// Manage `cast` CI triggers and commit check statuses.
-    Ci(ops::CiCmd),
-    /// Run system health and consistency diagnostics.
-    Doctor,
-    /// Run maintenance tasks (`gc`, `fsck`, `commit-graph`, `stats`, `trash-prune`, `backup`, `import-legacy`).
-    Maint(ops::MaintCmd),
-    /// Stream real-time ACL-filtered server events (`veco events tail`).
-    Events(ops::EventsCmd),
-    /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `elvish`, `powershell`).
-    #[command(alias = "gen-completions")]
-    Completions {
-        /// Target shell.
-        shell: clap_complete::Shell,
-    },
-    /// Inspect API metadata and OpenAPI 3.1 schema (`veco api schema`).
-    Api(ApiCmd),
-    /// Inspect language registry and dynamic Tree-sitter syntax highlighting (`veco lang`).
-    Lang(git::LangCmd),
-    /// Show the aggregated personal workspace dashboard (`veco dashboard`).
-    Dashboard,
-    /// Show the chronological activity feed across watched repositories (`veco feed`).
-    Feed(workspace::FeedArgs),
-    /// Manage the unified notification inbox and activity reconciliation (`veco inbox`).
-    Inbox(workspace::InboxCmd),
-    /// Manage personal workspace preferences, pins, notes, bookmarks, palette, and bulk ops (`veco workspace`).
-    Workspace(workspace::WorkspaceCmd),
-    /// Manage developer profiles, follows, curated collections, discovery, and endorsements (`veco social`).
-    Social(workspace::SocialCmd),
-    /// Manage standalone code snippets (`veco snippet`).
-    Snippet(workspace::SnippetCmd),
-    /// Advanced patch review workflows, stacks, suggestions, conflicts, and merge queue (`veco review`).
-    Review(workspace::ReviewCmd),
-    /// Repository intelligence, symbol search, release changelog, health, and ecosystem traceability (`veco intel`).
-    Intel(workspace::IntelCmd),
 }
 
 /// Arguments for the hidden native `russh` SSH mirror transport (`veco __ssh-transport`).
@@ -218,65 +158,177 @@ pub struct SshTransportArgs {
     pub args: Vec<String>,
 }
 
-/// Arguments for `veco login`.
+// -----------------------------------------------------------------------------
+// Auth CLI (`veco auth`)
+// -----------------------------------------------------------------------------
+
+/// Authentication and credential management command (`veco auth`).
 #[derive(Debug, Args)]
-pub struct LoginArgs {
-    /// Server profile name to store in client `config.toml`.
-    pub name: String,
-    /// Server base URL (`https://...` or loopback `http://...`).
-    pub url: String,
-    /// Optional token string, or `-` to read a single trimmed line from stdin.
-    pub token: Option<String>,
-    /// Authenticate via browser redirect flow (`/api/v1/auth/cli-login`).
-    #[arg(long, conflicts_with = "ssh")]
-    pub web: bool,
-    /// Authenticate via OpenSSH `SSHSIG` challenge flow (`/api/v1/auth/ssh/*`).
-    #[arg(long, conflicts_with = "web")]
-    pub ssh: bool,
-    /// Path to SSH private key identity for `--ssh` login.
-    #[arg(long)]
-    pub identity: Option<PathBuf>,
-    /// Optional identity issuer URL for shared `oath` CLI session caching (`$XDG_CONFIG_HOME/oath/sessions.toml`).
-    #[arg(long)]
-    pub issuer: Option<String>,
-    /// Allow plain `http://` for non-loopback hosts.
-    #[arg(long)]
-    pub insecure_http: bool,
-    /// Set this server profile as `default_server`.
-    #[arg(long)]
-    pub set_default: bool,
+pub struct AuthCmd {
+    /// Auth subcommand.
+    #[command(subcommand)]
+    pub action: AuthAction,
 }
 
-/// Remote personal SSH key management command (`veco ssh-key`).
+/// Auth subcommands.
+#[derive(Debug, Subcommand)]
+pub enum AuthAction {
+    /// Authenticate against a remote veco server (`--web`, `--ssh`, `--device`, or token).
+    Login(AuthLoginArgs),
+    /// Remove stored credentials for a profile (and optionally revoke on server / clear SSO).
+    Logout(AuthLogoutArgs),
+    /// Show the authenticated identity on the active remote server (`GET /api/v1/auth/whoami`).
+    Whoami,
+    /// Show local credential, profile, and server connectivity status.
+    Status,
+    /// Manage configured server profiles (`ls`, `show`, `use`, `rm`).
+    Profile {
+        /// Profile subcommand.
+        #[command(subcommand)]
+        action: AuthProfileCommand,
+    },
+    /// Manage personal SSH keys on the remote server (`/api/v1/auth/ssh-keys`).
+    SshKey(AuthSshKeyCmd),
+    /// Manage JWT tokens (`/api/v1/tokens`) or personal access tokens (`--pat`).
+    Token(AuthTokenCmd),
+    /// Migrate legacy plaintext tokens out of `~/.config/` into `$XDG_STATE_HOME/oath/tokens.toml`.
+    MigrateSecrets,
+}
+
+/// Remote personal SSH key management command (`veco auth ssh-key`).
 #[derive(Debug, Args)]
-pub struct SshKeyCmd {
+pub struct AuthSshKeyCmd {
     /// SSH key action.
     #[command(subcommand)]
-    pub action: SshKeyAction,
+    pub action: AuthSshKeyAction,
 }
 
 /// Remote personal SSH key actions.
 #[derive(Debug, Subcommand)]
-pub enum SshKeyAction {
-    /// Register an OpenSSH public key (`<pubkey-path|->`).
+pub enum AuthSshKeyAction {
+    /// List registered SSH keys on the remote server.
+    #[command(alias = "list")]
+    Ls {
+        /// Optional subject filter (admin only).
+        #[arg(long)]
+        subject: Option<String>,
+    },
+    /// Register an OpenSSH public key (`<pubkey-path|->`) with optional scope caps.
+    #[command(alias = "create")]
     Add {
         /// Human-readable key name.
         name: String,
         /// Path to public key file, `-` for stdin, or literal OpenSSH public key.
         pubkey: String,
+        /// Optional JSON `ServworksClaims` cap restricting tokens minted via this key.
+        #[arg(long)]
+        claims_json: Option<String>,
+        /// Optional veco scope cap (repeatable, e.g. `--scope repo:read`).
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        /// Optional repository glob grant cap (repeatable, e.g. `--repo servworks/*:rw`).
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        /// Optional SSH key expiration in days from now.
+        #[arg(long)]
+        expires_days: Option<i64>,
     },
-    /// List registered SSH keys on the remote server.
-    #[command(alias = "ls")]
-    List,
     /// Revoke a registered SSH key by UUID or fingerprint.
-    #[command(alias = "rm")]
-    Revoke {
+    #[command(alias = "revoke", alias = "delete")]
+    Rm {
         /// Key UUID or SHA-256 fingerprint.
         id: String,
     },
 }
 
-/// Server-side administrative commands (`veco admin`).
+/// Remote token CRUD command (`veco auth token`).
+#[derive(Debug, Args)]
+pub struct AuthTokenCmd {
+    /// Token subcommand.
+    #[command(subcommand)]
+    pub action: AuthTokenAction,
+}
+
+/// Remote token actions (`/api/v1/tokens*` by default, or `/api/v1/veco/tokens*` with `--pat`).
+#[derive(Debug, Subcommand)]
+pub enum AuthTokenAction {
+    /// List tokens (JWT ledger entries by default, or PATs with `--pat`).
+    #[command(alias = "list")]
+    Ls {
+        /// Operate on stateful `veco_*` PATs instead of JWT ledger entries.
+        #[arg(long)]
+        pat: bool,
+        /// Optional username filter (local PAT mode).
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Show metadata for a single JWT ledger entry by `jti`.
+    #[command(alias = "get", alias = "info")]
+    Show {
+        /// Token `jti`.
+        jti: String,
+    },
+    /// Mint a new JWT (admin) or create a stateful PAT (`--pat`).
+    #[command(alias = "add", alias = "new")]
+    Create {
+        /// Subject username (`sub`; defaults to authenticated caller or `--user`).
+        #[arg(long, alias = "user")]
+        sub: Option<String>,
+        /// Human-readable token name.
+        #[arg(long, default_value = "api-token")]
+        name: String,
+        /// Signing algorithm (`hs512` or `mldsa65`, JWT only).
+        #[arg(long)]
+        alg: Option<String>,
+        /// Token lifetime (e.g. `30d`, `24h`, `3600s`).
+        #[arg(long, alias = "ttl", default_value = "30d")]
+        validity: String,
+        /// Grant global administrator privileges (JWT only).
+        #[arg(long)]
+        admin: bool,
+        /// Token scope restriction (repeatable or comma-separated).
+        #[arg(long = "scope", alias = "scopes")]
+        scopes: Vec<String>,
+        /// Repository glob grant (repeatable, e.g. `--repo servworks/*:rw`).
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        /// Audience claim entry (repeatable, JWT only).
+        #[arg(long = "aud", alias = "audience")]
+        aud: Vec<String>,
+        /// Optional issuer override (JWT only).
+        #[arg(long)]
+        iss: Option<String>,
+        /// Create a stateful `veco_*` personal access token instead of a JWT.
+        #[arg(long)]
+        pat: bool,
+        /// Optional expiration in days from now.
+        #[arg(long)]
+        expires_days: Option<i64>,
+    },
+    /// Rotate a JWT by `jti`, minting a replacement and revoking the old token.
+    Rotate {
+        /// Token `jti` to rotate.
+        jti: String,
+        /// Optional replacement lifetime (e.g. `30d`, `24h`).
+        #[arg(long, alias = "ttl")]
+        validity: Option<String>,
+    },
+    /// Revoke a JWT by `jti` (or a PAT by UUID/prefix with `--pat`).
+    #[command(alias = "rm", alias = "delete")]
+    Revoke {
+        /// Token `jti` (or PAT UUID/prefix with `--pat`).
+        id: String,
+        /// Revoke a stateful `veco_*` PAT instead of a JWT.
+        #[arg(long)]
+        pat: bool,
+    },
+}
+
+// -----------------------------------------------------------------------------
+// Admin CLI (`veco admin`)
+// -----------------------------------------------------------------------------
+
+/// Server-side local administrative commands (`veco admin`).
 #[derive(Debug, Args)]
 pub struct AdminCmd {
     /// Admin subcommand.
@@ -284,11 +336,15 @@ pub struct AdminCmd {
     pub action: AdminAction,
 }
 
-/// Top-level admin actions.
+/// Top-level local admin actions.
 #[derive(Debug, Subcommand)]
 pub enum AdminAction {
-    /// Manage post-quantum JWS signing keys, tokens, and revocations.
+    /// Manage post-quantum JWS signing keys, tokens, and revocations directly on disk.
     Token(AdminTokenCmd),
+    /// Run local maintenance tasks (`gc`, `fsck`, `commit-graph`, `stats`, `trash-prune`, `backup`, `import-legacy`).
+    Maint(ops::MaintCmd),
+    /// Run local system health and consistency diagnostics.
+    Doctor,
 }
 
 /// Post-quantum JWT/JWS administration command (`veco admin token`).
@@ -342,8 +398,8 @@ pub enum AdminTokenAction {
         iss: Option<String>,
     },
     /// List minted and revoked JWT ledger entries.
-    #[command(alias = "ls")]
-    List,
+    #[command(alias = "list")]
+    Ls,
     /// Revoke a JWT by `jti` (upserts tombstone even for externally minted tokens).
     Revoke {
         /// Token `jti` identifier.
@@ -351,26 +407,46 @@ pub enum AdminTokenAction {
     },
 }
 
-/// API inspection command (`veco api`).
+// -----------------------------------------------------------------------------
+// System CLI (`veco system`)
+// -----------------------------------------------------------------------------
+
+/// System diagnostics, maintenance, events, languages, schema, and completions (`veco system`).
 #[derive(Debug, Args)]
-pub struct ApiCmd {
-    /// API subcommand.
+pub struct SystemCmd {
+    /// System subcommand.
     #[command(subcommand)]
-    pub action: ApiAction,
+    pub action: SystemAction,
 }
 
-/// API subcommands.
+/// System subcommands.
 #[derive(Debug, Subcommand)]
-pub enum ApiAction {
-    /// Emit the OpenAPI 3.1 JSON schema for `/api/v1/veco/*`.
+pub enum SystemAction {
+    /// Check server health and Radicle node reachability.
+    Health,
+    /// Run server diagnostics (`GET /api/v1/veco/doctor`).
+    Doctor,
+    /// Run remote maintenance tasks (`/api/v1/veco/maint/*`).
+    Maint(ops::MaintCmd),
+    /// Stream real-time ACL-filtered server events (`veco system events tail`).
+    Events(ops::EventsCmd),
+    /// Inspect language registry and dynamic Tree-sitter syntax highlighting.
+    Lang(git::LangCmd),
+    /// Emit the OpenAPI 3.1 JSON schema (`GET /api/v1/schema`).
     Schema,
+    /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `elvish`, `powershell`).
+    #[command(alias = "gen-completions")]
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
+    },
 }
 
 // -----------------------------------------------------------------------------
-// User CLI
+// User CLI (`veco user`)
 // -----------------------------------------------------------------------------
 
-/// User management commands.
+/// User, key, and ACL policy management commands (`veco user`).
 #[derive(Debug, Args)]
 pub struct UserCmd {
     /// User subcommand.
@@ -382,9 +458,17 @@ pub struct UserCmd {
 #[derive(Debug, Subcommand)]
 pub enum UserAction {
     /// List all users.
+    #[command(alias = "list")]
     Ls,
+    /// Show detailed information for a user.
+    #[command(alias = "info", alias = "get")]
+    Show {
+        /// Username to inspect.
+        username: String,
+    },
     /// Create a local user.
-    Add {
+    #[command(alias = "add", alias = "new")]
+    Create {
         /// Username (validated root namespace segment).
         username: String,
         /// Optional display name.
@@ -398,13 +482,9 @@ pub enum UserAction {
         admin: bool,
     },
     /// Delete a user and their keys/tokens.
+    #[command(alias = "delete")]
     Rm {
         /// Username to remove.
-        username: String,
-    },
-    /// Show detailed information for a user.
-    Info {
-        /// Username to inspect.
         username: String,
     },
     /// Manage user SSH public keys.
@@ -419,17 +499,21 @@ pub enum UserAction {
         #[command(subcommand)]
         action: UserGpgAction,
     },
+    /// Inspect and manage Gitolite-grade ACL policies and audit logs.
+    Acl(acl::AclCmd),
 }
 
 /// User SSH key actions.
 #[derive(Debug, Subcommand)]
 pub enum UserKeyAction {
     /// List SSH keys (optionally filtered by user).
+    #[command(alias = "list")]
     Ls {
         /// Optional username filter.
         username: Option<String>,
     },
     /// Add an OpenSSH public key to a user.
+    #[command(alias = "create")]
     Add {
         /// Owning username.
         username: String,
@@ -440,6 +524,7 @@ pub enum UserKeyAction {
         key: String,
     },
     /// Remove an SSH key by UUID or SHA-256 fingerprint.
+    #[command(alias = "delete")]
     Rm {
         /// Key UUID or fingerprint.
         id_or_fingerprint: String,
@@ -450,11 +535,13 @@ pub enum UserKeyAction {
 #[derive(Debug, Subcommand)]
 pub enum UserGpgAction {
     /// List GPG keys for a user.
+    #[command(alias = "list")]
     Ls {
         /// Username.
         username: String,
     },
     /// Add a GPG public key to a user.
+    #[command(alias = "create")]
     Add {
         /// Username.
         username: String,
@@ -462,9 +549,11 @@ pub enum UserGpgAction {
         #[arg(long)]
         key_id: String,
         /// Armored public key string or file path.
+        #[arg(allow_hyphen_values = true)]
         key: String,
     },
     /// Remove a GPG key from a user.
+    #[command(alias = "delete")]
     Rm {
         /// Username.
         username: String,
@@ -474,50 +563,7 @@ pub enum UserGpgAction {
 }
 
 // -----------------------------------------------------------------------------
-// Token CLI
-// -----------------------------------------------------------------------------
-
-/// Personal access token management commands.
-#[derive(Debug, Args)]
-pub struct TokenCmd {
-    /// Token subcommand.
-    #[command(subcommand)]
-    pub action: TokenAction,
-}
-
-/// Token actions.
-#[derive(Debug, Subcommand)]
-pub enum TokenAction {
-    /// List personal access tokens (hashes/metadata only).
-    Ls {
-        /// Optional username filter.
-        #[arg(long)]
-        user: Option<String>,
-    },
-    /// Create a scoped personal access token (prints plaintext once).
-    Create {
-        /// Owning username.
-        #[arg(long)]
-        user: String,
-        /// Token name.
-        #[arg(long)]
-        name: String,
-        /// Comma-separated scopes (e.g. `repo:read,repo:write`).
-        #[arg(long, default_value = "read")]
-        scopes: String,
-        /// Optional expiration in days from now.
-        #[arg(long)]
-        expires_days: Option<i64>,
-    },
-    /// Revoke a token by UUID or prefix.
-    Revoke {
-        /// Token UUID or prefix.
-        id_or_prefix: String,
-    },
-}
-
-// -----------------------------------------------------------------------------
-// Deploy Key CLI
+// Deploy Key CLI (`veco repo deploy-key`)
 // -----------------------------------------------------------------------------
 
 /// Deploy key management commands.
@@ -532,11 +578,13 @@ pub struct DeployKeyCmd {
 #[derive(Debug, Subcommand)]
 pub enum DeployKeyAction {
     /// List deploy keys for a repository.
+    #[command(alias = "list")]
     Ls {
         /// Repository path (`owner/[folder/]repo`).
         repo: String,
     },
     /// Add a deploy key bound to a repository.
+    #[command(alias = "create")]
     Add {
         /// Repository path.
         repo: String,
@@ -550,6 +598,7 @@ pub enum DeployKeyAction {
         key: String,
     },
     /// Remove a deploy key by UUID or fingerprint.
+    #[command(alias = "delete")]
     Rm {
         /// Key UUID or fingerprint.
         id_or_fingerprint: String,
@@ -557,7 +606,7 @@ pub enum DeployKeyAction {
 }
 
 // -----------------------------------------------------------------------------
-// Organization CLI
+// Organization CLI (`veco workspace org` & hidden `veco org`)
 // -----------------------------------------------------------------------------
 
 /// Organization and team management commands.
@@ -572,8 +621,16 @@ pub struct OrgCmd {
 #[derive(Debug, Subcommand)]
 pub enum OrgAction {
     /// List organizations.
+    #[command(alias = "list")]
     Ls,
+    /// Show organization details, members, and teams.
+    #[command(alias = "info", alias = "get")]
+    Show {
+        /// Organization name.
+        name: String,
+    },
     /// Create a new organization.
+    #[command(alias = "new")]
     Create {
         /// Organization namespace name.
         name: String,
@@ -590,12 +647,23 @@ pub enum OrgAction {
         #[arg(long)]
         owner: Option<String>,
     },
-    /// Show organization details, members, and teams.
-    Info {
+    /// Update organization metadata (`display_name`, `description`, `visibility`).
+    #[command(alias = "set")]
+    Edit {
         /// Organization name.
         name: String,
+        /// Updated display name.
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Updated description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Updated visibility (`public`, `limited`, `private`).
+        #[arg(long)]
+        visibility: Option<String>,
     },
     /// Delete an organization.
+    #[command(alias = "delete")]
     Rm {
         /// Organization name.
         name: String,
@@ -628,6 +696,7 @@ pub enum OrgMemberAction {
         role: String,
     },
     /// Remove an organization member (also removes from all org teams).
+    #[command(alias = "delete", alias = "remove")]
     Rm {
         /// Organization name.
         org: String,
@@ -653,13 +722,21 @@ pub enum OrgTeamAction {
         permission: String,
     },
     /// Delete a team from an organization.
+    #[command(alias = "delete")]
     Rm {
         /// Organization name.
         org: String,
         /// Team name.
         team: String,
     },
-    /// Add a user to a team.
+    /// Manage team members.
+    Member {
+        /// Team member action.
+        #[command(subcommand)]
+        action: OrgTeamMemberAction,
+    },
+    /// Hidden compatibility alias for `team member add`.
+    #[command(hide = true)]
     Add {
         /// Organization name.
         org: String,
@@ -668,7 +745,8 @@ pub enum OrgTeamAction {
         /// Username.
         username: String,
     },
-    /// Remove a user from a team.
+    /// Hidden compatibility alias for `team member rm`.
+    #[command(hide = true)]
     Remove {
         /// Organization name.
         org: String,
@@ -679,11 +757,35 @@ pub enum OrgTeamAction {
     },
 }
 
+/// Organization team member actions (`org team member`).
+#[derive(Debug, Subcommand)]
+pub enum OrgTeamMemberAction {
+    /// Add a user to a team.
+    Add {
+        /// Organization name.
+        org: String,
+        /// Team name.
+        team: String,
+        /// Username.
+        username: String,
+    },
+    /// Remove a user from a team.
+    #[command(alias = "remove", alias = "delete")]
+    Rm {
+        /// Organization name.
+        org: String,
+        /// Team name.
+        team: String,
+        /// Username.
+        username: String,
+    },
+}
+
 // -----------------------------------------------------------------------------
-// Repository CLI
+// Repository CLI (`veco repo`)
 // -----------------------------------------------------------------------------
 
-/// Repository lifecycle commands.
+/// Repository lifecycle and subsystem commands (`veco repo`).
 #[derive(Debug, Args)]
 pub struct RepoCmd {
     /// Repository subcommand.
@@ -695,11 +797,24 @@ pub struct RepoCmd {
 #[derive(Debug, Subcommand)]
 pub enum RepoAction {
     /// List repositories (optionally scoped to a namespace prefix).
+    #[command(alias = "list")]
     Ls {
         /// Optional namespace prefix (`owner` or `owner/folder`).
         namespace: Option<String>,
     },
+    /// Show repository metadata.
+    #[command(alias = "info", alias = "get")]
+    Show {
+        /// Repository path.
+        path: String,
+    },
+    /// Show aggregated repository summary (branches, tags, languages, README, issues/patches, CI).
+    Summary {
+        /// Repository path.
+        path: String,
+    },
     /// Create an empty bare repository (or seed from a `--template` repository).
+    #[command(alias = "new")]
     Create {
         /// Repository path (`owner/[folder/]repo`).
         path: String,
@@ -719,18 +834,9 @@ pub enum RepoAction {
         #[arg(long)]
         template: Option<String>,
     },
-    /// Show repository metadata.
-    Info {
-        /// Repository path.
-        path: String,
-    },
-    /// Show aggregated repository summary (branches, tags, languages, README, issues/patches, CI).
-    Summary {
-        /// Repository path.
-        path: String,
-    },
     /// Update repository settings (`description`, visibility, `default_branch`, `topics`).
-    Settings {
+    #[command(alias = "settings", alias = "set")]
+    Edit {
         /// Repository path.
         path: String,
         /// New description.
@@ -757,27 +863,10 @@ pub enum RepoAction {
         dst: String,
     },
     /// Soft-delete a repository into the trash can.
-    Trash {
+    #[command(alias = "delete")]
+    Rm {
         /// Repository path.
         path: String,
-    },
-    /// List repositories currently in trash.
-    TrashLs,
-    /// Restore a repository from trash.
-    Restore {
-        /// Trash ID, repo UUID, or unique ID prefix.
-        id: String,
-        /// Optional alternate destination path.
-        #[arg(long)]
-        to: Option<String>,
-    },
-    /// Permanently purge a trashed repository (requires `--confirm`).
-    Purge {
-        /// Trash ID, repo UUID, or unique ID prefix.
-        id: String,
-        /// Confirm permanent irreversible deletion.
-        #[arg(long)]
-        confirm: bool,
     },
     /// Archive or unarchive a repository.
     Archive {
@@ -795,13 +884,16 @@ pub enum RepoAction {
         #[arg(long)]
         unstar: bool,
     },
-    /// Watch or unwatch a repository.
+    /// Watch or unwatch a repository (or set watch notification preset).
     Watch {
         /// Repository path.
         path: String,
         /// Stop watching instead of watching.
         #[arg(long)]
         unwatch: bool,
+        /// Optional watch preset (`all`, `releases`, `discussions`, `ignore`).
+        #[arg(long)]
+        preset: Option<String>,
     },
     /// Fork a repository to a new path.
     Fork {
@@ -825,13 +917,99 @@ pub enum RepoAction {
         /// Optional destination directory.
         dest: Option<PathBuf>,
     },
+    /// Compare metadata, refs, COBs, and CI across multiple repositories.
+    Compare {
+        /// Repository paths to compare.
+        #[arg(required = true)]
+        repos: Vec<String>,
+    },
+    /// Preview (dry-run by default) or apply a bulk action across multiple repositories.
+    Bulk {
+        /// Bulk action (`archive`, `unarchive`, `add-topic`, `remove-topic`, `set-watch`, `set-template`).
+        #[arg(long)]
+        action: String,
+        /// Optional action value.
+        #[arg(long)]
+        value: Option<String>,
+        /// Apply changes instead of running a dry-run preview.
+        #[arg(long)]
+        apply: bool,
+        /// Target repository paths.
+        #[arg(required = true)]
+        repos: Vec<String>,
+    },
+    /// Print copy-ready Git and Jujutsu commands for a repository.
+    Commands {
+        /// Repository path.
+        repo: String,
+        /// Optional branch or ref name.
+        #[arg(long)]
+        rev: Option<String>,
+        /// Optional patch number.
+        #[arg(long)]
+        patch: Option<u64>,
+    },
+    /// Git tree, blob, log, commit, diff, compare, blame, archive, verify, graph, treemap, and pulse.
+    Git(git::RepoGitCmd),
+    /// Bare-repository file write and delete operations.
+    File(git::RepoFileCmd),
+    /// Manage repository branches.
+    Branch(git::BranchCmd),
+    /// Manage repository tags.
+    Tag(git::TagCmd),
+    /// Manage releases backed by annotated Git tags.
+    Release(git::ReleaseCmd),
+    /// Manage repository wiki pages.
+    Wiki(git::WikiCmd),
+    /// Manage nested namespace folders.
+    Folder(FolderCmd),
+    /// Manage trashed repositories (`ls`, `restore`, `purge`).
+    Trash(RepoTrashCmd),
+    /// Manage repository-scoped deploy keys.
+    DeployKey(DeployKeyCmd),
+    /// Manage built-in 3-way Git mirrors and SSH probe/hostkeys.
+    Mirror(ops::MirrorCmd),
+    /// Manage repository webhooks, HMAC delivery logs, and replay.
+    Webhook(ops::WebhookCmd),
+    /// Manage `cast` CI triggers, statuses, job logs, and rebuilds.
+    Ci(ops::CiCmd),
+    /// Manage Radicle P2P publication, sync, seeds, and delegates.
+    Rad(radicle::RadCmd),
 }
 
-// -----------------------------------------------------------------------------
-// Folder CLI
-// -----------------------------------------------------------------------------
+/// Repository trash management command (`veco repo trash`).
+#[derive(Debug, Args)]
+pub struct RepoTrashCmd {
+    /// Trash subcommand.
+    #[command(subcommand)]
+    pub action: RepoTrashAction,
+}
 
-/// Nested folder commands.
+/// Repository trash actions.
+#[derive(Debug, Subcommand)]
+pub enum RepoTrashAction {
+    /// List repositories currently in trash.
+    #[command(alias = "list")]
+    Ls,
+    /// Restore a repository from trash.
+    Restore {
+        /// Trash ID, repo UUID, or unique ID prefix.
+        id: String,
+        /// Optional alternate destination path.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Permanently purge a trashed repository (requires `--confirm`).
+    Purge {
+        /// Trash ID, repo UUID, or unique ID prefix.
+        id: String,
+        /// Confirm permanent irreversible deletion.
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+/// Nested folder commands (`veco repo folder`).
 #[derive(Debug, Args)]
 pub struct FolderCmd {
     /// Folder subcommand.
@@ -843,11 +1021,13 @@ pub struct FolderCmd {
 #[derive(Debug, Subcommand)]
 pub enum FolderAction {
     /// List immediate child folders and repositories.
+    #[command(alias = "list")]
     Ls {
         /// Namespace path (`owner` or `owner/folder`).
         path: Option<String>,
     },
     /// Create a nested folder.
+    #[command(alias = "create")]
     Mkdir {
         /// Namespace folder path (`owner/folder/...`).
         path: String,
@@ -860,46 +1040,29 @@ pub enum FolderAction {
         dst: String,
     },
     /// Remove an empty nested folder.
+    #[command(alias = "delete")]
     Rm {
         /// Folder path.
         path: String,
     },
 }
 
-/// Executes a parsed CLI command against local storage (or remote server when configured).
-pub async fn run(cli: Cli) -> Result<()> {
-    if let Command::Completions { shell } = cli.command {
-        let mut cmd = Cli::command();
-        let name = cmd.get_name().to_string();
-        clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
-        return Ok(());
-    }
+// -----------------------------------------------------------------------------
+// Top-level Dispatch
+// -----------------------------------------------------------------------------
 
-    // Handle client-config, keygen, and remote-first authentication subcommands before opening StateStore.
+/// Executes a parsed CLI command in remote HTTP mode or explicit local/admin mode.
+pub async fn run(cli: Cli) -> Result<()> {
+    let global = cli.global.clone();
+
+    // 1. Commands that never require StateStore or remote HTTP calls.
     match &cli.command {
-        Command::Admin(AdminCmd {
-            action:
-                AdminAction::Token(AdminTokenCmd {
-                    action: AdminTokenAction::Keygen { .. },
-                }),
+        Command::Completions { shell }
+        | Command::System(SystemCmd {
+            action: SystemAction::Completions { shell },
         }) => {
-            let Command::Admin(cmd) = cli.command else {
-                unreachable!()
-            };
-            return handle_admin(cmd, &VecoConfig::default(), cli.json);
-        }
-        Command::Login(_) => {
-            let Command::Login(args) = cli.command else {
-                unreachable!()
-            };
-            return handle_login(args, cli.config.as_deref(), cli.token.as_deref(), cli.json).await;
-        }
-        Command::Use { name } => {
-            return handle_use(name, cli.config.as_deref(), cli.json);
-        }
-        Command::Whoami => {
-            let (base_url, token, insecure) = resolve_remote_target(&cli, true)?;
-            return handle_whoami(&base_url, token, insecure, cli.json).await;
+            print_completions::<Cli>("veco", *shell);
+            return Ok(());
         }
         Command::SshTransport(_) => {
             let Command::SshTransport(args) = cli.command else {
@@ -920,34 +1083,126 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             return Ok(());
         }
-        Command::SshKey(_) => {
-            let (base_url, token, insecure) = resolve_remote_target(&cli, true)?;
-            let Command::SshKey(cmd) = cli.command else {
+        Command::Admin(AdminCmd {
+            action:
+                AdminAction::Token(AdminTokenCmd {
+                    action: AdminTokenAction::Keygen { .. },
+                }),
+        }) => {
+            let Command::Admin(cmd) = cli.command else {
                 unreachable!()
             };
-            return handle_remote_ssh_key(cmd, &base_url, token, insecure, cli.json).await;
+            return handle_admin_keygen(cmd, &global);
+        }
+        Command::Login(_)
+        | Command::Auth(AuthCmd {
+            action: AuthAction::Login(_),
+        }) => {
+            let args = match cli.command {
+                Command::Login(a)
+                | Command::Auth(AuthCmd {
+                    action: AuthAction::Login(a),
+                }) => a,
+                _ => unreachable!(),
+            };
+            return run_standard_login(
+                config::VECO_APP,
+                &global,
+                &args,
+                crate::auth::ssh_login::SSH_LOGIN_NAMESPACE,
+                false,
+            )
+            .await
+            .map_err(config::from_oath_error);
+        }
+        Command::Logout(_)
+        | Command::Auth(AuthCmd {
+            action: AuthAction::Logout(_),
+        }) => {
+            let args = match cli.command {
+                Command::Logout(a)
+                | Command::Auth(AuthCmd {
+                    action: AuthAction::Logout(a),
+                }) => a,
+                _ => unreachable!(),
+            };
+            return run_standard_logout(config::VECO_APP, &global, &args)
+                .await
+                .map_err(config::from_oath_error);
+        }
+        Command::Use { name } => {
+            return run_standard_profile(
+                config::VECO_APP,
+                &global,
+                &AuthProfileCommand::Use { name: name.clone() },
+            )
+            .map_err(config::from_oath_error);
+        }
+        Command::Auth(AuthCmd {
+            action: AuthAction::Profile { action },
+        }) => {
+            return run_standard_profile(config::VECO_APP, &global, action)
+                .map_err(config::from_oath_error);
+        }
+        Command::Auth(AuthCmd {
+            action: AuthAction::Status,
+        }) => {
+            return run_standard_status(config::VECO_APP, &global, "veco")
+                .await
+                .map_err(config::from_oath_error);
+        }
+        Command::Auth(AuthCmd {
+            action: AuthAction::MigrateSecrets,
+        }) => {
+            return run_standard_migrate_secrets(config::VECO_APP, &global)
+                .map_err(config::from_oath_error);
         }
         _ => {}
     }
 
-    // Route read/write CLI commands over HTTP(S) when remote target is selected and `--local` is unset.
-    if !cli.local
-        && !is_local_only_command(&cli.command)
-        && let Ok((base_url, token, insecure)) = resolve_remote_target(&cli, false)
-    {
-        if let Command::Events(ref cmd) = cli.command {
-            let validated = config::validate_server_url(&base_url, insecure)?;
-            return ops::handle_events_remote(&validated, token.as_deref(), cmd, cli.json).await;
-        }
-        if try_run_remote(&base_url, token, insecure, &cli.command, cli.json)
-            .await?
-            .is_some()
+    // 2. Determine whether this command runs against local DB/filesystem or remote HTTP server.
+    let explicit_remote = global.url.is_some()
+        || global.server.is_some()
+        || std::env::var("VECO_URL")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+        || std::env::var("VECO_SERVER")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+    let local_storage_override =
+        cli.local || (!explicit_remote && (cli.repos_dir.is_some() || cli.state_dir.is_some()));
+
+    if !is_local_only_command(&cli.command) && !local_storage_override {
+        let api = global
+            .api_client(config::VECO_APP, "veco")
+            .await
+            .map_err(config::from_oath_error)?;
+        let rc = client::RemoteClient::new(api.base_url.as_str(), api.token);
+
+        if let Command::System(SystemCmd {
+            action: SystemAction::Events(ref cmd),
+        }) = cli.command
         {
-            return Ok(());
+            return ops::handle_events_remote(rc.base_url(), rc.token(), cmd, global.is_json())
+                .await;
         }
+
+        let val = rc.execute_remote(&cli.command).await?;
+        if matches!(
+            &cli.command,
+            Command::Whoami
+                | Command::Auth(AuthCmd {
+                    action: AuthAction::Whoami
+                })
+        ) {
+            return oath::cli::emit_output(&global, &val, |fmt| print_whoami_human(&val, fmt))
+                .map_err(config::from_oath_error);
+        }
+        return emit_remote_value(&val, &global);
     }
 
-    let server_cfg_path = cli.server_config.as_deref().or(cli.config.as_deref());
+    // 3. Explicit local / server / admin mode.
+    let server_cfg_path = cli.server_config.as_deref().or(global.config.as_deref());
     let mut cfg = VecoConfig::load(server_cfg_path)?;
     if let Some(ref dir) = cli.repos_dir {
         cfg.repos_dir = dir.clone();
@@ -965,40 +1220,49 @@ pub async fn run(cli: Cli) -> Result<()> {
         .clone()
         .or_else(|| std::env::var("USER").ok())
         .unwrap_or_else(|| "root".to_string());
+    let json = global.is_json();
 
     match cli.command {
-        Command::Login(_)
-        | Command::Use { .. }
-        | Command::Whoami
-        | Command::SshKey(_)
-        | Command::SshTransport(_) => {
-            unreachable!("handled before local store init")
-        }
-        Command::Admin(cmd) => handle_admin(cmd, &cfg, cli.json),
-        Command::User(cmd) => handle_user(cmd, &store, &auth, cli.json),
-        Command::Token(cmd) => handle_token(cmd, &store, &auth, cli.json),
-        Command::DeployKey(cmd) => handle_deploy_key(cmd, &store, &auth, cli.json),
-        Command::Org(cmd) => handle_org(cmd, &store, cli.json),
-        Command::Repo(cmd) => handle_repo(cmd, &cfg, &store, &repos, &actor, cli.json),
-        Command::Folder(cmd) => handle_folder(cmd, &repos, cli.json),
-        Command::Acl(cmd) => acl::handle_acl(cmd, &cfg, &store, cli.json),
-        Command::Tree(args) => git::handle_tree(args, &cfg, cli.json),
-        Command::Blob(args) => git::handle_blob(args, &cfg, cli.json),
-        Command::Log(args) => git::handle_log(args, &cfg, cli.json),
-        Command::Commit(args) => git::handle_commit(args, &cfg, &store, cli.json),
-        Command::Diff(args) => git::handle_diff(args, &cfg, cli.json),
-        Command::Compare(args) => git::handle_compare(args, &cfg, cli.json),
-        Command::Blame(args) => git::handle_blame(args, &cfg, cli.json),
-        Command::Branch(cmd) => git::handle_branch(cmd, &cfg, cli.json),
-        Command::Tag(cmd) => git::handle_tag(cmd, &cfg, &actor, cli.json),
-        Command::Archive(args) => git::handle_archive(args, &cfg, cli.json),
-        Command::Search(args) => git::handle_search(args, &cfg, &store, cli.json),
-        Command::Release(cmd) => git::handle_release(cmd, &cfg, &store, &actor, cli.json),
-        Command::Wiki(cmd) => git::handle_wiki(cmd, &cfg, &repos, &actor, cli.json),
-        Command::Issue(cmd) => radicle::handle_issue(cmd, &cfg, &store, &bus, &actor, cli.json),
-        Command::Patch(cmd) => radicle::handle_patch(cmd, &cfg, &store, &bus, &actor, cli.json),
-        Command::Rad(cmd) => radicle::handle_rad(cmd, &cfg, &store, cli.json),
         Command::Serve => run_server(cfg, store, bus).await,
+        Command::Admin(cmd) => handle_admin(cmd, &cfg, &store, &global).await,
+        Command::Auth(cmd) => match cmd.action {
+            AuthAction::Token(tok_cmd) => handle_local_auth_token(tok_cmd, &store, &auth, &global),
+            _ => Err(VecoError::InvalidInput(
+                "auth command requires a remote server; remove `--local`".into(),
+            )),
+        },
+        Command::Repo(cmd) => handle_repo(cmd, &cfg, &store, &repos, &bus, &actor, json).await,
+        Command::Issue(cmd) => radicle::handle_issue(cmd, &cfg, &store, &bus, &actor, json),
+        Command::Patch(cmd) => radicle::handle_patch(cmd, &cfg, &store, &bus, &actor, json),
+        Command::User(cmd) => handle_user(cmd, &cfg, &store, &auth, json),
+        Command::Workspace(cmd) => {
+            workspace::handle_workspace(cmd, &cfg, &store, &bus, &actor, json).await
+        }
+        Command::Org(cmd) => handle_org(cmd, &store, json),
+        Command::System(cmd) => match cmd.action {
+            SystemAction::Health => {
+                let rad = crate::radicle::RadicleEngine::new(cfg.clone(), store.clone());
+                let val = json!({
+                    "ok": true,
+                    "name": "veco",
+                    "domain": cfg.domain,
+                    "radicle_online": rad.node_online(),
+                });
+                emit_remote_value(&val, &global)
+            }
+            SystemAction::Doctor => ops::handle_doctor(&cfg, &store, json),
+            SystemAction::Maint(mcmd) => ops::handle_maint(mcmd, &cfg, &store, json).await,
+            SystemAction::Events(ecmd) => ops::handle_events_local(&ecmd, &cfg, json),
+            SystemAction::Lang(lcmd) => git::handle_lang(lcmd, &cfg, json),
+            SystemAction::Schema => {
+                let schema = crate::http::schema::build_openapi_schema(&cfg.domain);
+                emit_json(&schema)
+            }
+            SystemAction::Completions { shell } => {
+                print_completions::<Cli>("veco", shell);
+                Ok(())
+            }
+        },
         Command::SshKeys { veco_bin } => {
             let bin = veco_bin.unwrap_or_else(|| {
                 std::env::current_exe()
@@ -1023,37 +1287,201 @@ pub async fn run(cli: Cli) -> Result<()> {
                 "unknown hook phase: {other}"
             ))),
         },
-        Command::Mirror(cmd) => ops::handle_mirror(cmd, &cfg, &store, cli.json),
-        Command::Webhook(cmd) => ops::handle_webhook(cmd, &cfg, &store, cli.json).await,
-        Command::Ci(cmd) => ops::handle_ci(cmd, &cfg, &store, &bus, &actor, cli.json).await,
-        Command::Doctor => ops::handle_doctor(&cfg, &store, cli.json),
-        Command::Maint(cmd) => ops::handle_maint(cmd, &cfg, &store, cli.json).await,
-        Command::Events(cmd) => ops::handle_events_local(&cmd, &cfg, cli.json),
-        Command::Completions { shell } => {
-            let mut cmd = Cli::command();
-            let name = cmd.get_name().to_string();
-            clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
-            Ok(())
-        }
-        Command::Api(cmd) => match cmd.action {
-            ApiAction::Schema => {
-                let schema = crate::http::schema::build_openapi_schema(&cfg.domain);
-                emit_json(&schema)
-            }
-        },
-        Command::Lang(cmd) => git::handle_lang(cmd, &cfg, cli.json),
-        Command::Dashboard => workspace::handle_dashboard(&cfg, &store, &actor, cli.json),
-        Command::Feed(args) => workspace::handle_feed(args, &cfg, &store, &actor, cli.json),
-        Command::Inbox(cmd) => workspace::handle_inbox(cmd, &cfg, &store, &actor, cli.json),
-        Command::Workspace(cmd) => {
-            workspace::handle_workspace(cmd, &cfg, &store, &bus, &actor, cli.json)
-        }
-        Command::Social(cmd) => workspace::handle_social(cmd, &cfg, &store, &actor, cli.json),
-        Command::Snippet(cmd) => workspace::handle_snippet(cmd, &store, &actor, cli.json),
-        Command::Review(cmd) => workspace::handle_review(cmd, &cfg, &store, &bus, &actor, cli.json),
-        Command::Intel(cmd) => workspace::handle_intel(cmd, &cfg, &store, &actor, cli.json).await,
+        Command::Login(_)
+        | Command::Logout(_)
+        | Command::Whoami
+        | Command::Use { .. }
+        | Command::SshKey(_)
+        | Command::Completions { .. }
+        | Command::SshTransport(_) => Err(VecoError::InvalidInput(
+            "command requires remote server configuration".into(),
+        )),
     }
 }
+
+fn is_local_only_command(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Serve
+            | Command::Admin(_)
+            | Command::SshKeys { .. }
+            | Command::SshServe { .. }
+            | Command::Hook { .. }
+            | Command::Completions { .. }
+            | Command::SshTransport(_)
+            | Command::System(SystemCmd {
+                action: SystemAction::Lang(git::LangCmd {
+                    action: git::LangAction::Detect { .. } | git::LangAction::Highlight { .. }
+                })
+            })
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Output Formatting (`oath::cli::Table` / `print_kv` / deterministic JSON)
+// -----------------------------------------------------------------------------
+
+/// Renders a JSON response as deterministic pretty JSON when `--json` is set, or aligned human tables / KV otherwise.
+pub fn emit_remote_value(val: &Value, global: &GlobalArgs) -> Result<()> {
+    if global.is_json() {
+        println!("{}", serde_json::to_string_pretty(val)?);
+        return Ok(());
+    }
+    if global.quiet {
+        return Ok(());
+    }
+    let fmt = global.effective_format();
+    render_value_human(val, fmt);
+    Ok(())
+}
+
+fn render_value_human(val: &Value, fmt: OutputFormat) {
+    match val {
+        Value::Null => {}
+        Value::Bool(b) => println!("{b}"),
+        Value::Number(n) => println!("{n}"),
+        Value::String(s) => println!("{s}"),
+        Value::Array(items) => render_array_human(items, fmt),
+        Value::Object(map) => {
+            if map.len() == 1
+                && let Some((_, Value::Array(items))) = map.iter().next()
+            {
+                render_array_human(items, fmt);
+                return;
+            }
+            if let Some(log) = map.get("log").and_then(Value::as_str)
+                && map.len() <= 2
+            {
+                print!("{log}");
+                return;
+            }
+            let pairs: Vec<(&str, String)> = map
+                .iter()
+                .map(|(k, v)| (k.as_str(), summarize_cell(v)))
+                .collect();
+            print_kv(&pairs, fmt);
+        }
+    }
+}
+
+fn render_array_human(items: &[Value], fmt: OutputFormat) {
+    if items.is_empty() {
+        if fmt == OutputFormat::Table {
+            println!("(empty)");
+        }
+        return;
+    }
+    if !items.iter().all(Value::is_object) {
+        for item in items {
+            println!("{}", summarize_cell(item));
+        }
+        return;
+    }
+
+    const PREFERRED_COLS: &[&str] = &[
+        "number",
+        "id",
+        "jti",
+        "path",
+        "repo_path",
+        "name",
+        "username",
+        "subject",
+        "title",
+        "slug",
+        "tag",
+        "kind",
+        "state",
+        "status",
+        "alg",
+        "admin",
+        "is_admin",
+        "private",
+        "archived",
+        "revoked",
+        "ok",
+        "fingerprint",
+        "url",
+        "expires_at",
+        "description",
+    ];
+
+    let mut cols: Vec<String> = Vec::new();
+    for key in PREFERRED_COLS {
+        if items.iter().any(|v| v.get(*key).is_some()) {
+            cols.push((*key).to_string());
+        }
+        if cols.len() >= 6 {
+            break;
+        }
+    }
+    if cols.is_empty()
+        && let Some(first) = items.first().and_then(Value::as_object)
+    {
+        for k in first.keys().take(6) {
+            cols.push(k.clone());
+        }
+    }
+
+    let headers_upper: Vec<String> = cols.iter().map(|c| c.to_ascii_uppercase()).collect();
+    let header_refs: Vec<&str> = headers_upper.iter().map(String::as_str).collect();
+    let mut table = Table::new(&header_refs);
+    for item in items {
+        let row: Vec<String> = cols
+            .iter()
+            .map(|c| {
+                item.get(c)
+                    .map(summarize_cell)
+                    .unwrap_or_else(|| "-".into())
+            })
+            .collect();
+        table.row(row);
+    }
+    table.print(fmt);
+}
+
+fn summarize_cell(v: &Value) -> String {
+    match v {
+        Value::Null => "-".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                "-".to_string()
+            } else if arr.iter().all(|x| x.is_string() || x.is_number()) {
+                arr.iter()
+                    .map(|x| match x {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                format!("{} item(s)", arr.len())
+            }
+        }
+        Value::Object(map) => format!("{{{} fields}}", map.len()),
+    }
+}
+
+fn emit_json<T: Serialize>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+pub(crate) fn read_key_material(raw_or_path: &str) -> Result<String> {
+    let p = PathBuf::from(raw_or_path);
+    if p.exists() && p.is_file() {
+        Ok(fs::read_to_string(p)?)
+    } else {
+        Ok(raw_or_path.to_string())
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Server Runtime
+// -----------------------------------------------------------------------------
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -1205,58 +1633,36 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     serve_res
 }
 
-async fn try_run_remote(
-    base_url: &str,
-    token: Option<String>,
-    insecure_http: bool,
-    command: &Command,
+// -----------------------------------------------------------------------------
+// Local Handlers (explicit `--local` or `veco admin`)
+// -----------------------------------------------------------------------------
+
+fn handle_user(
+    cmd: UserCmd,
+    cfg: &VecoConfig,
+    store: &StateStore,
+    auth: &AuthService,
     json: bool,
-) -> Result<Option<()>> {
-    let rc = client::RemoteClient::try_new(base_url, token, insecure_http)?;
-    match rc.execute_remote(command).await? {
-        Some(val) => {
-            emit_remote_value(&val, json)?;
-            Ok(Some(()))
-        }
-        None => Ok(None),
-    }
-}
-
-fn emit_remote_value(val: &serde_json::Value, _json: bool) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(val)?);
-    Ok(())
-}
-
-fn emit_json<T: Serialize>(value: &T) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
-}
-
-pub(crate) fn read_key_material(raw_or_path: &str) -> Result<String> {
-    let p = PathBuf::from(raw_or_path);
-    if p.exists() && p.is_file() {
-        Ok(fs::read_to_string(p)?)
-    } else {
-        Ok(raw_or_path.to_string())
-    }
-}
-
-fn handle_user(cmd: UserCmd, store: &StateStore, auth: &AuthService, json: bool) -> Result<()> {
+) -> Result<()> {
     match cmd.action {
         UserAction::Ls => {
             let users = store.list_users()?;
             if json {
                 return emit_json(&users);
             }
+            let mut t = Table::new(&["USERNAME", "ADMIN", "EXTERNAL", "EMAIL"]);
             for u in users {
-                println!(
-                    "{:<20} admin={:<5} ext={:<5} {}",
-                    u.username, u.is_admin, u.external, u.email
-                );
+                t.row([
+                    u.username,
+                    u.is_admin.to_string(),
+                    u.external.to_string(),
+                    u.email,
+                ]);
             }
+            t.print(OutputFormat::Table);
             Ok(())
         }
-        UserAction::Add {
+        UserAction::Create {
             username,
             name,
             email,
@@ -1278,19 +1684,24 @@ fn handle_user(cmd: UserCmd, store: &StateStore, auth: &AuthService, json: bool)
             println!("deleted user {}", u.username);
             Ok(())
         }
-        UserAction::Info { username } => {
+        UserAction::Show { username } => {
             let u = store
                 .get_user(&username)?
                 .ok_or_else(|| VecoError::NotFound(format!("user not found: {username}")))?;
             if json {
                 return emit_json(&u);
             }
-            println!("username: {}", u.username);
-            println!("display:  {}", u.display_name);
-            println!("email:    {}", u.email);
-            println!("admin:    {}", u.is_admin);
-            println!("external: {}", u.external);
-            println!("gpg_keys: {}", u.gpg_keys.len());
+            print_kv(
+                &[
+                    ("Username", u.username),
+                    ("Display", u.display_name),
+                    ("Email", u.email),
+                    ("Admin", u.is_admin.to_string()),
+                    ("External", u.external.to_string()),
+                    ("GPG keys", u.gpg_keys.len().to_string()),
+                ],
+                OutputFormat::Table,
+            );
             Ok(())
         }
         UserAction::Key { action } => match action {
@@ -1309,11 +1720,13 @@ fn handle_user(cmd: UserCmd, store: &StateStore, auth: &AuthService, json: bool)
                 if json {
                     return emit_json(&keys);
                 }
+                let mut t = Table::new(&["ID", "USER", "TITLE", "FINGERPRINT"]);
                 for k in keys {
                     if let SshKeyKind::User { username: u } = k.kind {
-                        println!("{}  {:<16}  {:<16}  {}", k.id, u, k.title, k.fingerprint);
+                        t.row([k.id.to_string(), u, k.title, k.fingerprint]);
                     }
                 }
+                t.print(OutputFormat::Table);
                 Ok(())
             }
             UserKeyAction::Add {
@@ -1346,9 +1759,11 @@ fn handle_user(cmd: UserCmd, store: &StateStore, auth: &AuthService, json: bool)
                 if json {
                     return emit_json(&u.gpg_keys);
                 }
+                let mut t = Table::new(&["ID", "KEY_ID"]);
                 for k in u.gpg_keys {
-                    println!("{}  {}", k.id, k.key_id);
+                    t.row([k.id.to_string(), k.key_id]);
                 }
+                t.print(OutputFormat::Table);
                 Ok(())
             }
             UserGpgAction::Add {
@@ -1376,6 +1791,7 @@ fn handle_user(cmd: UserCmd, store: &StateStore, auth: &AuthService, json: bool)
                 Ok(())
             }
         },
+        UserAction::Acl(cmd) => acl::handle_acl(cmd, cfg, store, json),
     }
 }
 
@@ -1385,9 +1801,15 @@ struct CreatedTokenOutput {
     record: crate::store::TokenRecord,
 }
 
-fn handle_token(cmd: TokenCmd, store: &StateStore, auth: &AuthService, json: bool) -> Result<()> {
+fn handle_local_auth_token(
+    cmd: AuthTokenCmd,
+    store: &StateStore,
+    auth: &AuthService,
+    global: &GlobalArgs,
+) -> Result<()> {
+    let json = global.is_json();
     match cmd.action {
-        TokenAction::Ls { user } => {
+        AuthTokenAction::Ls { user, .. } => {
             let tokens: Vec<_> = store
                 .list_tokens()?
                 .into_iter()
@@ -1399,39 +1821,57 @@ fn handle_token(cmd: TokenCmd, store: &StateStore, auth: &AuthService, json: boo
             if json {
                 return emit_json(&tokens);
             }
-            for t in tokens {
-                println!(
-                    "{}  {:<14}  {:<16}  {:<14}  scopes={:?}",
-                    t.id, t.prefix, t.username, t.name, t.scopes
-                );
+            let mut t = Table::new(&["ID", "PREFIX", "USER", "NAME"]);
+            for tok in tokens {
+                t.row([tok.id.to_string(), tok.prefix, tok.username, tok.name]);
             }
+            t.print(global.effective_format());
             Ok(())
         }
-        TokenAction::Create {
-            user,
+        AuthTokenAction::Create {
+            sub,
             name,
             scopes,
             expires_days,
+            ..
         } => {
-            let parsed_scopes: Result<Vec<TokenScope>> =
-                scopes.split(',').map(TokenScope::parse).collect();
-            let expires_at: Option<DateTime<Utc>> =
-                expires_days.map(|d| Utc::now() + Duration::days(d));
-            let (raw, record) = auth.create_token(&user, &name, parsed_scopes?, expires_at)?;
+            let user = sub.ok_or_else(|| {
+                VecoError::InvalidInput(
+                    "local token create requires --sub/--user <username>".into(),
+                )
+            })?;
+            let mut parsed_scopes = Vec::new();
+            for s in scopes {
+                for item in s.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                    parsed_scopes.push(TokenScope::parse(item)?);
+                }
+            }
+            if parsed_scopes.is_empty() {
+                parsed_scopes.push(TokenScope::Read);
+            }
+            let expires_at = expires_days.map(|d| Utc::now() + Duration::days(d));
+            let (raw, record) = auth.create_token(&user, &name, parsed_scopes, expires_at)?;
             if json {
                 return emit_json(&CreatedTokenOutput { token: raw, record });
             }
-            println!("token: {raw}");
-            println!("id:    {}", record.id);
+            print_kv(
+                &[("Token", raw), ("ID", record.id.to_string())],
+                global.effective_format(),
+            );
             Ok(())
         }
-        TokenAction::Revoke { id_or_prefix } => {
-            let rec = store.revoke_token(&id_or_prefix)?;
+        AuthTokenAction::Revoke { id, .. } => {
+            let rec = store.revoke_token(&id)?;
             if json {
                 return emit_json(&rec);
             }
             println!("revoked token {} ({})", rec.id, rec.name);
             Ok(())
+        }
+        AuthTokenAction::Show { .. } | AuthTokenAction::Rotate { .. } => {
+            Err(VecoError::InvalidInput(
+                "JWT show/rotate requires remote server or `veco admin token`".into(),
+            ))
         }
     }
 }
@@ -1458,14 +1898,18 @@ fn handle_deploy_key(
             if json {
                 return emit_json(&keys);
             }
+            let mut t = Table::new(&["ID", "WRITABLE", "TITLE", "FINGERPRINT"]);
             for k in keys {
                 if let SshKeyKind::Deploy { writable, .. } = k.kind {
-                    println!(
-                        "{}  rw={:<5}  {:<16}  {}",
-                        k.id, writable, k.title, k.fingerprint
-                    );
+                    t.row([
+                        k.id.to_string(),
+                        writable.to_string(),
+                        k.title,
+                        k.fingerprint,
+                    ]);
                 }
             }
+            t.print(OutputFormat::Table);
             Ok(())
         }
         DeployKeyAction::Add {
@@ -1497,22 +1941,23 @@ fn handle_deploy_key(
     }
 }
 
-fn handle_org(cmd: OrgCmd, store: &StateStore, json: bool) -> Result<()> {
+pub(crate) fn handle_org(cmd: OrgCmd, store: &StateStore, json: bool) -> Result<()> {
     match cmd.action {
         OrgAction::Ls => {
             let orgs = store.list_orgs()?;
             if json {
                 return emit_json(&orgs);
             }
+            let mut t = Table::new(&["NAME", "MEMBERS", "TEAMS", "DESCRIPTION"]);
             for o in orgs {
-                println!(
-                    "{:<20} members={:<3} teams={:<3} {}",
+                t.row([
                     o.name,
-                    o.members.len(),
-                    o.teams.len(),
-                    o.description
-                );
+                    o.members.len().to_string(),
+                    o.teams.len().to_string(),
+                    o.description,
+                ]);
             }
+            t.print(OutputFormat::Table);
             Ok(())
         }
         OrgAction::Create {
@@ -1522,16 +1967,7 @@ fn handle_org(cmd: OrgCmd, store: &StateStore, json: bool) -> Result<()> {
             visibility,
             owner,
         } => {
-            let vis = match visibility.to_ascii_lowercase().as_str() {
-                "public" => OrgVisibility::Public,
-                "limited" => OrgVisibility::Limited,
-                "private" => OrgVisibility::Private,
-                other => {
-                    return Err(VecoError::InvalidInput(format!(
-                        "invalid visibility: {other}"
-                    )));
-                }
-            };
+            let vis = parse_org_visibility(&visibility)?;
             let org = store.create_org(
                 &name,
                 display_name.as_deref(),
@@ -1545,17 +1981,40 @@ fn handle_org(cmd: OrgCmd, store: &StateStore, json: bool) -> Result<()> {
             println!("created organization {}", org.name);
             Ok(())
         }
-        OrgAction::Info { name } => {
+        OrgAction::Edit {
+            name,
+            display_name,
+            description,
+            visibility,
+        } => {
+            let vis = visibility
+                .as_deref()
+                .map(parse_org_visibility)
+                .transpose()?;
+            let updated =
+                store.update_org(&name, display_name.as_deref(), description.as_deref(), vis)?;
+            if json {
+                return emit_json(&updated);
+            }
+            println!("updated organization {}", updated.name);
+            Ok(())
+        }
+        OrgAction::Show { name } => {
             let org = store
                 .get_org(&name)?
                 .ok_or_else(|| VecoError::NotFound(format!("organization not found: {name}")))?;
             if json {
                 return emit_json(&org);
             }
-            println!("org:     {}", org.name);
-            println!("display: {}", org.display_name);
-            println!("members: {}", org.members.len());
-            println!("teams:   {}", org.teams.len());
+            print_kv(
+                &[
+                    ("Org", org.name),
+                    ("Display", org.display_name),
+                    ("Members", org.members.len().to_string()),
+                    ("Teams", org.teams.len().to_string()),
+                ],
+                OutputFormat::Table,
+            );
             Ok(())
         }
         OrgAction::Rm { name } => {
@@ -1625,7 +2084,15 @@ fn handle_org(cmd: OrgCmd, store: &StateStore, json: bool) -> Result<()> {
                 println!("deleted team {org}/{}", removed.name);
                 Ok(())
             }
-            OrgTeamAction::Add {
+            OrgTeamAction::Member {
+                action:
+                    OrgTeamMemberAction::Add {
+                        org,
+                        team,
+                        username,
+                    },
+            }
+            | OrgTeamAction::Add {
                 org,
                 team,
                 username,
@@ -1637,7 +2104,15 @@ fn handle_org(cmd: OrgCmd, store: &StateStore, json: bool) -> Result<()> {
                 println!("added {username} to team {org}/{}", updated.name);
                 Ok(())
             }
-            OrgTeamAction::Remove {
+            OrgTeamAction::Member {
+                action:
+                    OrgTeamMemberAction::Rm {
+                        org,
+                        team,
+                        username,
+                    },
+            }
+            | OrgTeamAction::Remove {
                 org,
                 team,
                 username,
@@ -1653,14 +2128,27 @@ fn handle_org(cmd: OrgCmd, store: &StateStore, json: bool) -> Result<()> {
     }
 }
 
-fn handle_repo(
+fn parse_org_visibility(raw: &str) -> Result<OrgVisibility> {
+    match raw.to_ascii_lowercase().as_str() {
+        "public" => Ok(OrgVisibility::Public),
+        "limited" => Ok(OrgVisibility::Limited),
+        "private" => Ok(OrgVisibility::Private),
+        other => Err(VecoError::InvalidInput(format!(
+            "invalid visibility: {other}"
+        ))),
+    }
+}
+
+async fn handle_repo(
     cmd: RepoCmd,
     cfg: &VecoConfig,
     store: &StateStore,
     repos: &RepoManager,
+    bus: &EventBus,
     actor: &str,
     json: bool,
 ) -> Result<()> {
+    let auth = AuthService::new(store.clone());
     match cmd.action {
         RepoAction::Ls { namespace } => {
             let list = match namespace {
@@ -1670,12 +2158,16 @@ fn handle_repo(
             if json {
                 return emit_json(&list);
             }
+            let mut t = Table::new(&["PATH", "PRIVATE", "ARCHIVED", "DESCRIPTION"]);
             for r in list {
-                println!(
-                    "{:<36} private={:<5} archived={:<5} {}",
-                    r.path, r.private, r.archived, r.description
-                );
+                t.row([
+                    r.path,
+                    r.private.to_string(),
+                    r.archived.to_string(),
+                    r.description,
+                ]);
             }
+            t.print(OutputFormat::Table);
             Ok(())
         }
         RepoAction::Create {
@@ -1721,7 +2213,7 @@ fn handle_repo(
             println!("created repo {} ({})", rec.path, rec.uuid);
             Ok(())
         }
-        RepoAction::Info { path } => {
+        RepoAction::Show { path } => {
             let rp = RepoPath::parse(&path)?;
             let rec = store
                 .get_repo_by_path(&rp)?
@@ -1729,12 +2221,17 @@ fn handle_repo(
             if json {
                 return emit_json(&rec);
             }
-            println!("path:     {}", rec.path);
-            println!("uuid:     {}", rec.uuid);
-            println!("private:  {}", rec.private);
-            println!("archived: {}", rec.archived);
-            println!("branch:   {}", rec.default_branch);
-            println!("stars:    {}", rec.stars.len());
+            print_kv(
+                &[
+                    ("Path", rec.path),
+                    ("UUID", rec.uuid.to_string()),
+                    ("Private", rec.private.to_string()),
+                    ("Archived", rec.archived.to_string()),
+                    ("Branch", rec.default_branch),
+                    ("Stars", rec.stars.len().to_string()),
+                ],
+                OutputFormat::Table,
+            );
             Ok(())
         }
         RepoAction::Summary { path } => {
@@ -1748,36 +2245,32 @@ fn handle_repo(
             if json {
                 return emit_json(&summary);
             }
-            println!("repo:      {}", summary.repo.path);
-            println!(
-                "refs:      {} branches, {} tags ({} commits on {})",
-                summary.branch_count,
-                summary.tag_count,
-                summary.commit_count,
-                summary.repo.default_branch
+            print_kv(
+                &[
+                    ("Repo", summary.repo.path),
+                    (
+                        "Refs",
+                        format!(
+                            "{} branches, {} tags ({} commits on {})",
+                            summary.branch_count,
+                            summary.tag_count,
+                            summary.commit_count,
+                            summary.repo.default_branch
+                        ),
+                    ),
+                    (
+                        "COBs",
+                        format!(
+                            "{} open issues, {} open patches",
+                            summary.open_issues, summary.open_patches
+                        ),
+                    ),
+                ],
+                OutputFormat::Table,
             );
-            println!(
-                "cobs:      {} open issues, {} open patches",
-                summary.open_issues, summary.open_patches
-            );
-            if !summary.languages.is_empty() {
-                let langs: Vec<String> = summary
-                    .languages
-                    .iter()
-                    .take(5)
-                    .map(|l| format!("{} ({:.1}%)", l.language, l.percentage))
-                    .collect();
-                println!("languages: {}", langs.join(", "));
-            }
-            if let Some(ref rel) = summary.latest_release {
-                println!("release:   {} ({})", rel.tag, rel.title);
-            }
-            if let Some(ref name) = summary.readme_path {
-                println!("readme:    {name}");
-            }
             Ok(())
         }
-        RepoAction::Settings {
+        RepoAction::Edit {
             path,
             description,
             private,
@@ -1845,44 +2338,12 @@ fn handle_repo(
             println!("moved repo to {}", rec.path);
             Ok(())
         }
-        RepoAction::Trash { path } => {
+        RepoAction::Rm { path } => {
             let entry = repos.trash_repo(&RepoPath::parse(&path)?, actor)?;
             if json {
                 return emit_json(&entry);
             }
             println!("trashed {} -> {}", entry.original_path, entry.id);
-            Ok(())
-        }
-        RepoAction::TrashLs => {
-            let entries = store.list_trash()?;
-            if json {
-                return emit_json(&entries);
-            }
-            for e in entries {
-                println!("{}  {:<32}  by={}", e.id, e.original_path, e.deleted_by);
-            }
-            Ok(())
-        }
-        RepoAction::Restore { id, to } => {
-            let target = to.as_deref().map(RepoPath::parse).transpose()?;
-            let rec = repos.restore_repo(&id, target.as_ref())?;
-            if json {
-                return emit_json(&rec);
-            }
-            println!("restored repo {}", rec.path);
-            Ok(())
-        }
-        RepoAction::Purge { id, confirm } => {
-            if !confirm {
-                return Err(VecoError::InvalidInput(
-                    "permanent purge requires --confirm".to_string(),
-                ));
-            }
-            let entry = repos.purge_trash(&id)?;
-            if json {
-                return emit_json(&entry);
-            }
-            println!("purged trash entry {}", entry.id);
             Ok(())
         }
         RepoAction::Archive { path, unarchive } => {
@@ -1901,7 +2362,27 @@ fn handle_repo(
             println!("repo {} stars={}", rec.path, rec.stars.len());
             Ok(())
         }
-        RepoAction::Watch { path, unwatch } => {
+        RepoAction::Watch {
+            path,
+            unwatch,
+            preset,
+        } => {
+            if let Some(p) = preset {
+                return workspace::handle_workspace(
+                    workspace::WorkspaceCmd {
+                        action: workspace::WorkspaceAction::Watch {
+                            repo: path,
+                            preset: p,
+                        },
+                    },
+                    cfg,
+                    store,
+                    bus,
+                    actor,
+                    json,
+                )
+                .await;
+            }
             let rec = repos.set_watch(&RepoPath::parse(&path)?, actor, !unwatch)?;
             if json {
                 return emit_json(&rec);
@@ -1949,7 +2430,7 @@ fn handle_repo(
                 )));
             }
             if json {
-                return emit_json(&serde_json::json!({
+                return emit_json(&json!({
                     "repo": rp.canonical(),
                     "dest": target_dir,
                 }));
@@ -1957,6 +2438,103 @@ fn handle_repo(
             println!("cloned {} -> {}", rp.canonical(), target_dir.display());
             Ok(())
         }
+        RepoAction::Compare { repos: repo_list } => {
+            workspace::handle_workspace(
+                workspace::WorkspaceCmd {
+                    action: workspace::WorkspaceAction::Compare { repos: repo_list },
+                },
+                cfg,
+                store,
+                bus,
+                actor,
+                json,
+            )
+            .await
+        }
+        RepoAction::Bulk {
+            action,
+            value,
+            apply,
+            repos: repo_list,
+        } => {
+            workspace::handle_workspace(
+                workspace::WorkspaceCmd {
+                    action: workspace::WorkspaceAction::Bulk {
+                        action,
+                        value,
+                        apply,
+                        repos: repo_list,
+                    },
+                },
+                cfg,
+                store,
+                bus,
+                actor,
+                json,
+            )
+            .await
+        }
+        RepoAction::Commands { repo, rev, patch } => {
+            workspace::handle_workspace(
+                workspace::WorkspaceCmd {
+                    action: workspace::WorkspaceAction::Commands { repo, rev, patch },
+                },
+                cfg,
+                store,
+                bus,
+                actor,
+                json,
+            )
+            .await
+        }
+        RepoAction::Git(gcmd) => git::handle_repo_git(gcmd, cfg, store, json),
+        RepoAction::File(fcmd) => git::handle_repo_file(fcmd, cfg, actor, json),
+        RepoAction::Branch(bcmd) => git::handle_branch(bcmd, cfg, json),
+        RepoAction::Tag(tcmd) => git::handle_tag(tcmd, cfg, actor, json),
+        RepoAction::Release(rcmd) => git::handle_release(rcmd, cfg, store, actor, json),
+        RepoAction::Wiki(wcmd) => git::handle_wiki(wcmd, cfg, repos, actor, json),
+        RepoAction::Folder(fcmd) => handle_folder(fcmd, repos, json),
+        RepoAction::Trash(tcmd) => match tcmd.action {
+            RepoTrashAction::Ls => {
+                let entries = store.list_trash()?;
+                if json {
+                    return emit_json(&entries);
+                }
+                let mut t = Table::new(&["ID", "ORIGINAL_PATH", "DELETED_BY"]);
+                for e in entries {
+                    t.row([e.id, e.original_path, e.deleted_by]);
+                }
+                t.print(OutputFormat::Table);
+                Ok(())
+            }
+            RepoTrashAction::Restore { id, to } => {
+                let target = to.as_deref().map(RepoPath::parse).transpose()?;
+                let rec = repos.restore_repo(&id, target.as_ref())?;
+                if json {
+                    return emit_json(&rec);
+                }
+                println!("restored repo {}", rec.path);
+                Ok(())
+            }
+            RepoTrashAction::Purge { id, confirm } => {
+                if !confirm {
+                    return Err(VecoError::InvalidInput(
+                        "permanent purge requires --confirm".to_string(),
+                    ));
+                }
+                let entry = repos.purge_trash(&id)?;
+                if json {
+                    return emit_json(&entry);
+                }
+                println!("purged trash entry {}", entry.id);
+                Ok(())
+            }
+        },
+        RepoAction::DeployKey(dcmd) => handle_deploy_key(dcmd, store, &auth, json),
+        RepoAction::Mirror(mcmd) => ops::handle_mirror(mcmd, cfg, store, json),
+        RepoAction::Webhook(wcmd) => ops::handle_webhook(wcmd, cfg, store, json).await,
+        RepoAction::Ci(ccmd) => ops::handle_ci(ccmd, cfg, store, bus, actor, json).await,
+        RepoAction::Rad(rcmd) => radicle::handle_rad(rcmd, cfg, store, json),
     }
 }
 
@@ -1968,16 +2546,18 @@ fn handle_folder(cmd: FolderCmd, repos: &RepoManager, json: bool) -> Result<()> 
             if json {
                 return emit_json(&entries);
             }
+            let mut t = Table::new(&["KIND", "PATH"]);
             for e in entries {
-                println!("{:<8} {}", e.kind, e.path);
+                t.row([e.kind, e.path]);
             }
+            t.print(OutputFormat::Table);
             Ok(())
         }
         FolderAction::Mkdir { path } => {
             let ns = NamespacePath::parse(&path)?;
             let dir = repos.folder_mkdir(&ns)?;
             if json {
-                return emit_json(&serde_json::json!({
+                return emit_json(&json!({
                     "path": ns.canonical(),
                     "disk_path": dir,
                 }));
@@ -1990,7 +2570,7 @@ fn handle_folder(cmd: FolderCmd, repos: &RepoManager, json: bool) -> Result<()> 
             let to = NamespacePath::parse(&dst)?;
             let moved_repos = repos.folder_mv(&from, &to)?;
             if json {
-                return emit_json(&serde_json::json!({
+                return emit_json(&json!({
                     "from": from.canonical(),
                     "to": to.canonical(),
                     "moved_repos": moved_repos,
@@ -2007,7 +2587,7 @@ fn handle_folder(cmd: FolderCmd, repos: &RepoManager, json: bool) -> Result<()> 
             let ns = NamespacePath::parse(&path)?;
             repos.folder_rm(&ns)?;
             if json {
-                return emit_json(&serde_json::json!({ "removed": ns.canonical() }));
+                return emit_json(&json!({ "removed": ns.canonical() }));
             }
             println!("removed folder {}", ns.canonical());
             Ok(())
@@ -2015,247 +2595,33 @@ fn handle_folder(cmd: FolderCmd, repos: &RepoManager, json: bool) -> Result<()> 
     }
 }
 
-fn is_local_only_command(cmd: &Command) -> bool {
-    matches!(
-        cmd,
-        Command::Serve
-            | Command::Admin(_)
-            | Command::SshKeys { .. }
-            | Command::SshServe { .. }
-            | Command::Hook { .. }
-            | Command::Completions { .. }
-    )
-}
+// -----------------------------------------------------------------------------
+// Admin Handlers
+// -----------------------------------------------------------------------------
 
-fn resolve_remote_target(cli: &Cli, required: bool) -> Result<(String, Option<String>, bool)> {
-    if let Some(ref url) = cli.url {
-        let token = cli.token.clone();
-        return Ok((url.clone(), token, false));
-    }
-
-    if !required && cli.server.is_none() && (cli.repos_dir.is_some() || cli.state_dir.is_some()) {
-        return Err(VecoError::InvalidInput(
-            "local storage overrides active".into(),
-        ));
-    }
-
-    let cfg_path = config::resolve_config_path(cli.config.as_deref())?;
-    let client_cfg = config::load_client_config(&cfg_path)?;
-    let (_name, entry) = config::select_server_profile(&client_cfg, cli.server.as_deref())?;
-    let token = match cli.token {
-        Some(ref t) if !t.trim().is_empty() => Some(t.trim().to_string()),
-        _ => entry
-            .resolved_token()
-            .map_err(|e| VecoError::InvalidInput(e.to_string()))?,
+fn handle_admin_keygen(cmd: AdminCmd, global: &GlobalArgs) -> Result<()> {
+    let AdminAction::Token(token_cmd) = cmd.action else {
+        unreachable!()
     };
-    Ok((
-        entry.url.as_str().trim_end_matches('/').to_string(),
-        token,
-        entry.insecure_http,
-    ))
+    handle_admin_token(token_cmd, &VecoConfig::default(), global)
 }
 
-async fn handle_login(
-    args: LoginArgs,
-    config_override: Option<&std::path::Path>,
-    env_token: Option<&str>,
-    json: bool,
+async fn handle_admin(
+    cmd: AdminCmd,
+    cfg: &VecoConfig,
+    store: &StateStore,
+    global: &GlobalArgs,
 ) -> Result<()> {
-    let name = args.name.trim();
-    if name.is_empty() {
-        return Err(VecoError::InvalidInput(
-            "server profile name must be non-empty".into(),
-        ));
-    }
-    let normalized_url = config::validate_server_url(&args.url, args.insecure_http)?;
-
-    let token = if args.web {
-        Some(config::run_web_login(&normalized_url, args.insecure_http).await?)
-    } else if args.ssh {
-        Some(
-            config::run_ssh_login(
-                &normalized_url,
-                args.identity.as_deref(),
-                args.insecure_http,
-            )
-            .await?,
-        )
-    } else {
-        config::resolve_direct_login_token(args.token.as_deref(), env_token)?
-    };
-
-    let cfg_path = config::resolve_config_path(config_override)?;
-    let mut client_cfg = config::load_client_config(&cfg_path)?;
-    let parsed_url = url::Url::parse(&normalized_url)
-        .map_err(|e| VecoError::InvalidInput(format!("invalid server URL: {e}")))?;
-    let mut profile = config::ServerProfile::new(parsed_url, token.clone(), args.insecure_http)
-        .map_err(|e| VecoError::InvalidInput(e.to_string()))?;
-    let issuer = args
-        .issuer
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    if let Some(ref iss) = issuer {
-        profile.issuer = Some(iss.clone());
-        if let Some(ref tok) = token
-            && tok.split('.').count() == 3
-        {
-            let _ = config::OathSessionStore::save_default_jwt(iss, tok);
-        }
-    }
-    client_cfg.servers.insert(name.to_string(), profile);
-    if args.set_default || client_cfg.default_server.is_none() {
-        client_cfg
-            .set_default(name)
-            .map_err(|e| VecoError::Internal(e.to_string()))?;
-    }
-    config::save_client_config(&client_cfg, &cfg_path)?;
-
-    if json {
-        return emit_json(&serde_json::json!({
-            "server": name,
-            "url": normalized_url,
-            "default_server": client_cfg.default_server,
-            "issuer": issuer,
-            "authenticated": token.is_some(),
-            "config_path": cfg_path,
-        }));
-    }
-    println!(
-        "logged in to '{}' ({}) [config: {}]",
-        name,
-        normalized_url,
-        cfg_path.display()
-    );
-    Ok(())
-}
-
-fn handle_use(name: &str, config_override: Option<&std::path::Path>, json: bool) -> Result<()> {
-    let cfg_path = config::resolve_config_path(config_override)?;
-    let mut client_cfg = config::load_client_config(&cfg_path)?;
-    if !client_cfg.servers.contains_key(name) {
-        return Err(VecoError::NotFound(format!(
-            "server profile not found in config: {name}"
-        )));
-    }
-    client_cfg
-        .set_default(name)
-        .map_err(|e| VecoError::Internal(e.to_string()))?;
-    config::save_client_config(&client_cfg, &cfg_path)?;
-    if json {
-        return emit_json(&serde_json::json!({
-            "default_server": name,
-            "url": client_cfg.servers[name].url.as_str().trim_end_matches('/'),
-        }));
-    }
-    println!("active server set to '{name}'");
-    Ok(())
-}
-
-async fn handle_whoami(
-    base_url: &str,
-    token: Option<String>,
-    insecure_http: bool,
-    json: bool,
-) -> Result<()> {
-    let rc = client::RemoteClient::try_new(base_url, token, insecure_http)?;
-    let resp = rc.get_json("/api/v1/auth/whoami").await?;
-    if json {
-        return emit_json(&resp);
-    }
-    println!("sub:         {}", resp["sub"].as_str().unwrap_or("-"));
-    println!("admin:       {}", resp["admin"].as_bool().unwrap_or(false));
-    println!(
-        "auth_method: {}",
-        resp["auth_method"].as_str().unwrap_or("-")
-    );
-    println!(
-        "service:     {}",
-        resp["service"].as_str().unwrap_or("veco")
-    );
-    Ok(())
-}
-
-async fn handle_remote_ssh_key(
-    cmd: SshKeyCmd,
-    base_url: &str,
-    token: Option<String>,
-    insecure_http: bool,
-    json: bool,
-) -> Result<()> {
-    let rc = client::RemoteClient::try_new(base_url, token, insecure_http)?;
     match cmd.action {
-        SshKeyAction::Add { name, pubkey } => {
-            let material = if pubkey == "-" {
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                buf.trim().to_string()
-            } else {
-                read_key_material(&pubkey)?
-            };
-            let resp = rc
-                .post_json(
-                    "/api/v1/auth/ssh-keys",
-                    &serde_json::json!({ "name": name, "public_key": material }),
-                )
-                .await?;
-            if json {
-                return emit_json(&resp);
-            }
-            println!(
-                "added ssh key {} ({}) for {}",
-                resp["id"].as_str().unwrap_or("-"),
-                resp["fingerprint"].as_str().unwrap_or("-"),
-                resp["subject"].as_str().unwrap_or("-"),
-            );
-            Ok(())
-        }
-        SshKeyAction::List => {
-            let resp = rc.get_json("/api/v1/auth/ssh-keys").await?;
-            if json {
-                return emit_json(&resp);
-            }
-            if let Some(arr) = resp
-                .get("ssh_keys")
-                .and_then(serde_json::Value::as_array)
-                .or_else(|| resp.as_array())
-            {
-                for k in arr {
-                    println!(
-                        "{}  {:<16}  {:<16}  {}",
-                        k["id"].as_str().unwrap_or("-"),
-                        k["subject"].as_str().unwrap_or("-"),
-                        k["name"].as_str().unwrap_or("-"),
-                        k["fingerprint"].as_str().unwrap_or("-"),
-                    );
-                }
-            }
-            Ok(())
-        }
-        SshKeyAction::Revoke { id } => {
-            let _ = rc
-                .delete_json(&format!(
-                    "/api/v1/auth/ssh-keys/{}",
-                    client::url_encode(&id)
-                ))
-                .await?;
-            if json {
-                return emit_json(&serde_json::json!({ "revoked": id }));
-            }
-            println!("revoked ssh key {id}");
-            Ok(())
-        }
+        AdminAction::Token(token_cmd) => handle_admin_token(token_cmd, cfg, global),
+        AdminAction::Maint(mcmd) => ops::handle_maint(mcmd, cfg, store, global.is_json()).await,
+        AdminAction::Doctor => ops::handle_doctor(cfg, store, global.is_json()),
     }
 }
 
-fn handle_admin(cmd: AdminCmd, cfg: &VecoConfig, json: bool) -> Result<()> {
-    match cmd.action {
-        AdminAction::Token(token_cmd) => handle_admin_token(token_cmd, cfg, json),
-    }
-}
-
-fn handle_admin_token(cmd: AdminTokenCmd, cfg: &VecoConfig, json: bool) -> Result<()> {
+fn handle_admin_token(cmd: AdminTokenCmd, cfg: &VecoConfig, global: &GlobalArgs) -> Result<()> {
+    let json = global.is_json();
+    let fmt = global.effective_format();
     match cmd.action {
         AdminTokenAction::Keygen { alg, out } => {
             let parsed = crate::auth::jwt::parse_jwt_alg(&alg)?;
@@ -2264,15 +2630,22 @@ fn handle_admin_token(cmd: AdminTokenCmd, cfg: &VecoConfig, json: bool) -> Resul
                     let (_raw, encoded) = crate::auth::jwt::keygen_hs512();
                     if let Some(path) = out {
                         crate::store::write_atomic(&path, format!("{encoded}\n").as_bytes(), true)?;
+                        let val = json!({
+                            "alg": "HS512",
+                            "secret_file": path,
+                        });
                         if json {
-                            return emit_json(&serde_json::json!({
-                                "alg": "HS512",
-                                "secret_file": path,
-                            }));
+                            return emit_json(&val);
                         }
-                        println!("wrote HS512 secret key to {}", path.display());
+                        print_kv(
+                            &[
+                                ("Algorithm", "HS512".into()),
+                                ("Secret file", path.display().to_string()),
+                            ],
+                            fmt,
+                        );
                     } else if json {
-                        return emit_json(&serde_json::json!({
+                        return emit_json(&json!({
                             "alg": "HS512",
                             "secret": encoded,
                         }));
@@ -2296,24 +2669,29 @@ fn handle_admin_token(cmd: AdminTokenCmd, cfg: &VecoConfig, json: bool) -> Resul
                             false,
                         )?;
                         if json {
-                            return emit_json(&serde_json::json!({
+                            return emit_json(&json!({
                                 "alg": "ML-DSA-65",
                                 "secret_file": path,
                                 "pubkey_file": pub_path,
                                 "pubkey": pk_b64,
                             }));
                         }
-                        println!("wrote ML-DSA-65 secret key to {}", path.display());
-                        println!("wrote ML-DSA-65 public key to {}", pub_path.display());
+                        print_kv(
+                            &[
+                                ("Algorithm", "ML-DSA-65".into()),
+                                ("Secret file", path.display().to_string()),
+                                ("Pubkey file", pub_path.display().to_string()),
+                            ],
+                            fmt,
+                        );
                     } else if json {
-                        return emit_json(&serde_json::json!({
+                        return emit_json(&json!({
                             "alg": "ML-DSA-65",
                             "secret": seed_b64,
                             "pubkey": pk_b64,
                         }));
                     } else {
-                        println!("secret: {seed_b64}");
-                        println!("pubkey: {pk_b64}");
+                        print_kv(&[("Secret", seed_b64), ("Pubkey", pk_b64)], fmt);
                     }
                     Ok(())
                 }
@@ -2341,7 +2719,6 @@ fn handle_admin_token(cmd: AdminTokenCmd, cfg: &VecoConfig, json: bool) -> Resul
                 .transpose()?;
             let ttl_secs = parse_duration_secs(&validity)?;
 
-            // Validate scopes eagerly.
             let mut normalized_scopes = Vec::new();
             for s in scopes {
                 for item in s.split(',').map(str::trim).filter(|x| !x.is_empty()) {
@@ -2388,7 +2765,7 @@ fn handle_admin_token(cmd: AdminTokenCmd, cfg: &VecoConfig, json: bool) -> Resul
             )?;
 
             if json {
-                return emit_json(&serde_json::json!({
+                return emit_json(&json!({
                     "token": token,
                     "jti": entry.jti,
                     "sub": entry.subject,
@@ -2400,18 +2777,24 @@ fn handle_admin_token(cmd: AdminTokenCmd, cfg: &VecoConfig, json: bool) -> Resul
             println!("{token}");
             Ok(())
         }
-        AdminTokenAction::List => {
+        AdminTokenAction::Ls => {
             let ledger = crate::auth::JwtTokenLedger::new(&cfg.state_dir);
             let entries = ledger.list()?;
             if json {
                 return emit_json(&entries);
             }
+            let mut t = Table::new(&["JTI", "ALG", "SUBJECT", "NAME", "REVOKED", "EXPIRES_AT"]);
             for e in entries {
-                println!(
-                    "{}  {:<12}  {:<16}  {:<16}  revoked={:<5}  exp={}",
-                    e.jti, e.alg, e.subject, e.name, e.revoked, e.expires_at
-                );
+                t.row([
+                    e.jti,
+                    e.alg,
+                    e.subject,
+                    e.name,
+                    e.revoked.to_string(),
+                    e.expires_at.to_string(),
+                ]);
             }
+            t.print(fmt);
             Ok(())
         }
         AdminTokenAction::Revoke { jti } => {
@@ -2420,13 +2803,16 @@ fn handle_admin_token(cmd: AdminTokenCmd, cfg: &VecoConfig, json: bool) -> Resul
             if json {
                 return emit_json(&entry);
             }
-            println!("revoked jti {} (revoked={})", entry.jti, entry.revoked);
+            print_kv(
+                &[("JTI", entry.jti), ("Revoked", entry.revoked.to_string())],
+                fmt,
+            );
             Ok(())
         }
     }
 }
 
-fn parse_duration_secs(raw: &str) -> Result<i64> {
+pub(crate) fn parse_duration_secs(raw: &str) -> Result<i64> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(VecoError::InvalidInput("validity must be non-empty".into()));
@@ -2461,7 +2847,7 @@ fn parse_duration_secs(raw: &str) -> Result<i64> {
     Ok(n.saturating_mul(mult))
 }
 
-fn parse_repo_grant_spec(spec: &str) -> Result<(String, crate::auth::VecoRepoPerm)> {
+pub(crate) fn parse_repo_grant_spec(spec: &str) -> Result<(String, crate::auth::VecoRepoPerm)> {
     let (pattern, perms_raw) = spec.rsplit_once(':').ok_or_else(|| {
         VecoError::InvalidInput(format!(
             "invalid --repo spec '{spec}' (expected <glob>:<r|w|a|read,write,admin>)"
@@ -2475,11 +2861,7 @@ fn parse_repo_grant_spec(spec: &str) -> Result<(String, crate::auth::VecoRepoPer
     {
         match tok.to_ascii_lowercase().as_str() {
             "r" | "read" => perm.read = true,
-            "w" | "write" => {
-                perm.read = true;
-                perm.write = true;
-            }
-            "rw" => {
+            "w" | "write" | "rw" => {
                 perm.read = true;
                 perm.write = true;
             }
@@ -2506,6 +2888,57 @@ fn parse_repo_grant_spec(spec: &str) -> Result<(String, crate::auth::VecoRepoPer
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_debug_assert_and_nine_visible_top_level_slots() {
+        let cmd = Cli::command();
+        cmd.clone().debug_assert();
+
+        let visible: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|sc| !sc.is_hide_set())
+            .map(|sc| sc.get_name())
+            .collect();
+        assert!(
+            visible.len() <= 9,
+            "expected <= 9 visible top-level slots, got {}: {:?}",
+            visible.len(),
+            visible
+        );
+        assert_eq!(
+            visible,
+            vec![
+                "serve",
+                "admin",
+                "auth",
+                "repo",
+                "issue",
+                "patch",
+                "user",
+                "workspace",
+                "system",
+            ]
+        );
+
+        let all_names: Vec<&str> = cmd.get_subcommands().map(|sc| sc.get_name()).collect();
+        for compat in [
+            "org",
+            "login",
+            "logout",
+            "whoami",
+            "completions",
+            "hook",
+            "ssh-keys",
+            "ssh-serve",
+            "__ssh-transport",
+        ] {
+            assert!(
+                all_names.contains(&compat),
+                "missing hidden compat command: {compat}"
+            );
+        }
+    }
 
     #[test]
     fn parse_duration_secs_handles_multibyte_utf8_without_panic() {

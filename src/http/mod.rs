@@ -55,8 +55,12 @@ pub struct AuthContext {
     pub principal: Principal,
     /// Mechanism used to authenticate this request.
     pub method: AuthMethod,
-    /// Expiration timestamp (Unix seconds) when authenticated via an expiring JWT.
+    /// Expiration timestamp (Unix seconds) when authenticated via an expiring JWT or PAT.
     pub expires_at: Option<i64>,
+    /// Token JTI when authenticated via JWT.
+    pub jti: Option<String>,
+    /// External/forwarded group memberships when available.
+    pub groups: Vec<String>,
 }
 
 /// Shared application state injected into all Axum handlers.
@@ -239,15 +243,17 @@ pub fn extract_auth_context(
         return authenticate_bearer_or_pat(token, state);
     }
 
-    if let Some(principal) =
+    if let Some((principal, groups)) =
         state
             .external_auth
-            .extract_from_headers(headers, via_unix_socket, peer_ip)?
+            .extract_from_headers_with_groups(headers, via_unix_socket, peer_ip)?
     {
         return Ok(AuthContext {
             principal,
             method: AuthMethod::Proxy,
             expires_at: None,
+            jti: None,
+            groups,
         });
     }
 
@@ -255,6 +261,8 @@ pub fn extract_auth_context(
         principal: Principal::Anonymous,
         method: AuthMethod::Anonymous,
         expires_at: None,
+        jti: None,
+        groups: Vec::new(),
     })
 }
 
@@ -265,12 +273,27 @@ fn authenticate_bearer_or_pat(token: String, state: &AppState) -> Result<AuthCon
             principal,
             method: AuthMethod::Pat,
             expires_at,
+            jti: None,
+            groups: Vec::new(),
         });
     }
 
     if token.split('.').count() == 3 {
         let verified = state.jwt.verify(&token)?;
         let exp = verified.claims.exp as i64;
+        let jti = (!verified.claims.jti.is_empty()).then_some(verified.claims.jti.clone());
+        let groups: Vec<String> = verified
+            .claims
+            .servworks
+            .extra
+            .get("groups")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         if verified.claims.sub.len() > 256
             || verified
                 .claims
@@ -344,6 +367,8 @@ fn authenticate_bearer_or_pat(token: String, state: &AppState) -> Result<AuthCon
             },
             method: AuthMethod::Jwt,
             expires_at: Some(exp),
+            jti,
+            groups,
         });
     }
 
@@ -352,6 +377,8 @@ fn authenticate_bearer_or_pat(token: String, state: &AppState) -> Result<AuthCon
         principal,
         method: AuthMethod::Pat,
         expires_at,
+        jti: None,
+        groups: Vec::new(),
     })
 }
 
@@ -366,6 +393,7 @@ pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
         .route("/metrics", get(metrics::metrics_handler))
+        .route("/api/v1/schema", get(schema_handler))
         .merge(api_auth::router())
         .merge(api_veco::router())
         .layer(middleware::from_fn(api_timeout_middleware))
@@ -382,6 +410,10 @@ pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
         ))
         .layer(Extension(ViaUnixSocket(via_unix_socket)))
         .with_state(state)
+}
+
+async fn schema_handler(State(state): State<AppState>) -> axum::Json<serde_json::Value> {
+    axum::Json(schema::build_openapi_schema(&state.config.domain))
 }
 
 async fn healthz_handler() -> Response {

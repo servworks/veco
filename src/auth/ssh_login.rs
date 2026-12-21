@@ -126,8 +126,12 @@ pub struct VerifiedSshLogin {
     pub is_admin: bool,
     /// Optional repo-grant cap bound to this SSH key.
     pub repo_grants: Option<BTreeMap<String, VecoRepoPerm>>,
+    /// Optional token scope cap bound to this SSH key.
+    pub token_scopes: Option<Vec<TokenScope>>,
     /// Optional expiration timestamp bound to this SSH key.
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Optional parent JTI bound to this SSH key for revocation cascade.
+    pub parent_jti: Option<String>,
 }
 
 /// In-memory 60-second single-use store for OpenSSH `SSHSIG` login challenges.
@@ -236,6 +240,15 @@ impl SshChallengeStore {
             return Err(VecoError::Unauthorized("SSH public key expired".into()));
         }
 
+        if let Some(ref parent_jti) = key_record.parent_jti {
+            let ledger = crate::auth::JwtTokenLedger::new(store.state_dir());
+            ledger
+                .check_jti(Some(parent_jti.as_str()), false)
+                .map_err(|_| {
+                    VecoError::Unauthorized("parent token for SSH key has been revoked".into())
+                })?;
+        }
+
         let username = match key_record.kind {
             SshKeyKind::User { username } => username,
             SshKeyKind::Deploy { .. } => {
@@ -262,7 +275,9 @@ impl SshChallengeStore {
             username: user.username,
             is_admin: user.is_admin && key_record.admin_cap.unwrap_or(true),
             repo_grants: key_record.repo_grants,
+            token_scopes: key_record.token_scopes,
             expires_at: key_record.expires_at,
+            parent_jti: key_record.parent_jti,
         })
     }
 }

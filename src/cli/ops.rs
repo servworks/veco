@@ -48,6 +48,9 @@ pub enum MirrorAction {
     Probe {
         /// Remote Git URL.
         url: String,
+        /// Optional repository path for repo-scoped mirror permission evaluation.
+        #[arg(long)]
+        repo: Option<String>,
     },
     /// Add a mirror link to a repository.
     Add {
@@ -148,6 +151,9 @@ pub enum WebhookAction {
     Replay {
         /// Delivery UUID.
         delivery_id: Uuid,
+        /// Optional repository path for repo-scoped replay endpoint.
+        #[arg(long)]
+        repo: Option<String>,
     },
 }
 
@@ -204,6 +210,16 @@ pub enum CiAction {
         /// Optional description.
         #[arg(long, default_value = "")]
         description: String,
+    },
+    /// Fetch plain-text build log for a Cast CI job.
+    JobLog {
+        /// Cast job ID.
+        id: String,
+    },
+    /// Trigger a Cast CI run rebuild.
+    Rebuild {
+        /// Cast run ID.
+        id: String,
     },
 }
 
@@ -306,7 +322,7 @@ pub fn handle_mirror(
             }
             Ok(())
         }
-        MirrorAction::Probe { url } => {
+        MirrorAction::Probe { url, .. } => {
             let rep = eng.probe(&url)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -487,7 +503,7 @@ pub async fn handle_webhook(
             }
             Ok(())
         }
-        WebhookAction::Replay { delivery_id } => {
+        WebhookAction::Replay { delivery_id, .. } => {
             let orig = eng
                 .list_deliveries(None, 0)?
                 .into_iter()
@@ -573,6 +589,24 @@ pub async fn handle_ci(
                 println!("{}", serde_json::to_string_pretty(&rec)?);
             } else {
                 println!("recorded {} {}={}", rec.commit, rec.context, rec.state);
+            }
+            Ok(())
+        }
+        CiAction::JobLog { id } => {
+            let log = crate::integrations::CastIntegration::fetch_job_log(cfg, &id).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&log)?);
+            } else {
+                print!("{}", log.log.as_deref().unwrap_or(""));
+            }
+            Ok(())
+        }
+        CiAction::Rebuild { id } => {
+            let rep = crate::integrations::CastIntegration::trigger_rebuild(cfg, &id).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("triggered rebuild for run {id}");
             }
             Ok(())
         }

@@ -96,6 +96,18 @@ impl ExternalAuthAdapter {
         via_unix_socket: bool,
         peer_ip: Option<IpAddr>,
     ) -> Result<Option<Principal>> {
+        Ok(self
+            .extract_from_headers_with_groups(headers, via_unix_socket, peer_ip)?
+            .map(|(p, _)| p))
+    }
+
+    /// Extracts a reverse-proxy principal and forwarded group list from HTTP request headers.
+    pub fn extract_from_headers_with_groups(
+        &self,
+        headers: &HeaderMap,
+        via_unix_socket: bool,
+        peer_ip: Option<IpAddr>,
+    ) -> Result<Option<(Principal, Vec<String>)>> {
         if !self.config.proxy_enabled() {
             return Ok(None);
         }
@@ -196,7 +208,7 @@ impl ExternalAuthAdapter {
             display_name.as_deref(),
             is_admin,
         )?;
-        Ok(Some(principal))
+        Ok(Some((principal, groups)))
     }
 
     /// Authenticates and auto-provisions or syncs a user from structured reverse-proxy headers.

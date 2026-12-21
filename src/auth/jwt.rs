@@ -129,6 +129,18 @@ pub struct JwtTokenEntry {
     pub revoked: bool,
     /// Creation or revocation timestamp.
     pub created_at: DateTime<Utc>,
+    /// Whether this token carries global administrator privileges.
+    #[serde(default)]
+    pub admin: bool,
+    /// Optional veco scope restrictions recorded for rotation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Optional veco repository grants recorded for rotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repos: BTreeMap<String, VecoRepoPerm>,
+    /// Optional audience entries recorded for rotation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audiences: Vec<String>,
 }
 
 /// Concurrent-safe token ledger and denylist persisted at `<state_dir>/jwt_tokens.json` (`0600`).
@@ -181,6 +193,13 @@ impl JwtTokenLedger {
         Ok(entries)
     }
 
+    /// Returns a single ledger entry by `jti`, if present.
+    pub fn get(&self, jti: &str) -> Result<Option<JwtTokenEntry>> {
+        let _lock = FileLock::shared(&self.lock_path())?;
+        let entries: Vec<JwtTokenEntry> = read_json_or_default(&self.ledger_path())?;
+        Ok(entries.into_iter().find(|e| e.jti == jti))
+    }
+
     /// Revokes `jti`, upserting a tombstone entry even if `jti` was minted externally.
     pub fn revoke(&self, jti: &str) -> Result<JwtTokenEntry> {
         self.revoke_tombstone(jti, None, None)
@@ -223,6 +242,10 @@ impl JwtTokenLedger {
                 expires_at: expires_at.unwrap_or(0).max(0),
                 revoked: true,
                 created_at: Utc::now(),
+                admin: false,
+                scopes: Vec::new(),
+                repos: BTreeMap::new(),
+                audiences: Vec::new(),
             };
             entries.push(tombstone.clone());
             tombstone
@@ -496,6 +519,16 @@ impl JwtEngine {
         });
         let iss = iss_override.or_else(|| self.verifier.issuer.clone());
 
+        let recorded_scopes = veco_claims
+            .as_ref()
+            .map(|v| v.scopes.clone())
+            .unwrap_or_default();
+        let recorded_repos = veco_claims
+            .as_ref()
+            .map(|v| v.repos.clone())
+            .unwrap_or_default();
+        let recorded_audiences = aud.as_ref().map(Audience::to_vec).unwrap_or_default();
+
         let claims = JwtClaims {
             sub: sub.to_string(),
             iss,
@@ -520,6 +553,10 @@ impl JwtEngine {
             expires_at: exp_i64,
             revoked: false,
             created_at: Utc::now(),
+            admin,
+            scopes: recorded_scopes,
+            repos: recorded_repos,
+            audiences: recorded_audiences,
         })?;
         Ok((token, entry))
     }

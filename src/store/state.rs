@@ -210,6 +210,12 @@ pub struct SshKeyRecord {
     /// Optional expiration timestamp inherited from an expiring caller token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
+    /// Optional JTI of the token that registered this SSH key for revocation cascade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_jti: Option<String>,
+    /// Optional token scopes cap bound to this SSH key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_scopes: Option<Vec<TokenScope>>,
 }
 
 /// Fine-grained personal access token capability scopes.
@@ -934,6 +940,35 @@ impl StateStore {
         orgs.push(record.clone());
         write_json_atomic(&self.orgs_path(), &orgs, false)?;
         Ok(record)
+    }
+
+    /// Updates an organization's display name, description, or visibility.
+    pub fn update_org(
+        &self,
+        name: &str,
+        display_name: Option<&str>,
+        description: Option<&str>,
+        visibility: Option<OrgVisibility>,
+    ) -> Result<OrgRecord> {
+        let needle = name.to_ascii_lowercase();
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "namespaces"))?;
+        let mut orgs: Vec<OrgRecord> = read_json_or_default(&self.orgs_path())?;
+        let org = orgs
+            .iter_mut()
+            .find(|o| o.name == needle)
+            .ok_or_else(|| VecoError::NotFound(format!("organization not found: {needle}")))?;
+        if let Some(dn) = display_name {
+            org.display_name = dn.trim().to_string();
+        }
+        if let Some(desc) = description {
+            org.description = desc.trim().to_string();
+        }
+        if let Some(vis) = visibility {
+            org.visibility = vis;
+        }
+        let updated = org.clone();
+        write_json_atomic(&self.orgs_path(), &orgs, false)?;
+        Ok(updated)
     }
 
     /// Deletes an organization by name.

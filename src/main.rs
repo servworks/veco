@@ -25,7 +25,7 @@ async fn main() {
     }
 
     let cli = veco::cli::Cli::parse();
-    let json = cli.json;
+    let json = cli.global.is_json();
     if let Err(err) = veco::cli::run(cli).await {
         if json {
             let payload = serde_json::json!({

@@ -75,6 +75,16 @@ pub fn router() -> Router<AppState> {
             "/api/v1/veco/users/{username}/keys/{id}",
             delete(delete_user_key),
         )
+        .route(
+            "/api/v1/veco/users/{username}/gpg",
+            get(list_user_gpg_keys)
+                .post(add_user_gpg_key)
+                .delete(delete_user_gpg_key_query),
+        )
+        .route(
+            "/api/v1/veco/users/{username}/gpg/{id}",
+            delete(delete_user_gpg_key),
+        )
         .route("/api/v1/veco/ssh-keys/{id}", delete(delete_ssh_key_by_id))
         .route(
             "/api/v1/veco/deploy-keys/{id}",
@@ -83,7 +93,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/veco/tokens", get(list_tokens).post(create_token))
         .route("/api/v1/veco/tokens/{id}", delete(revoke_token))
         .route("/api/v1/veco/orgs", get(list_orgs).post(create_org))
-        .route("/api/v1/veco/orgs/{name}", get(get_org).delete(delete_org))
+        .route(
+            "/api/v1/veco/orgs/{name}",
+            get(get_org).patch(edit_org).delete(delete_org),
+        )
         .route("/api/v1/veco/orgs/{name}/members", post(add_org_member))
         .route(
             "/api/v1/veco/orgs/{name}/members/{username}",
@@ -112,10 +125,19 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/veco/folders/mv", post(mv_folder))
         .route("/api/v1/veco/acl/check", post(acl_check))
+        .route("/api/v1/veco/acl/effective", post(acl_effective))
+        .route("/api/v1/veco/acl/grant", post(acl_grant))
+        .route("/api/v1/veco/acl/revoke", post(acl_revoke))
+        .route("/api/v1/veco/acl/rules/{id}", delete(acl_revoke_path))
         .route(
             "/api/v1/veco/acl/policy",
             get(acl_policy_get).put(acl_policy_put),
         )
+        .route(
+            "/api/v1/veco/acl/policy/validate",
+            post(acl_policy_validate),
+        )
+        .route("/api/v1/veco/acl/policy/diff", post(acl_policy_diff))
         .route("/api/v1/veco/acl/audit", get(acl_audit))
         .route("/api/v1/veco/search", get(code_search))
         .route("/api/v1/veco/activity/heatmap", get(activity_heatmap))
@@ -123,8 +145,16 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/veco/rad/seeds", get(rad_seeds))
         .route("/api/v1/veco/rad/nid", get(rad_nid))
         .route("/api/v1/veco/mirrors", get(list_all_mirrors))
+        .route("/api/v1/veco/mirrors/probe", post(probe_mirror_url))
+        .route("/api/v1/veco/webhooks/replay", post(replay_webhook_global))
         .route("/api/v1/veco/doctor", get(doctor_check))
         .route("/api/v1/veco/stats", get(storage_stats))
+        .route("/api/v1/veco/maint/gc", post(maint_gc))
+        .route("/api/v1/veco/maint/fsck", post(maint_fsck))
+        .route("/api/v1/veco/maint/commit-graph", post(maint_commit_graph))
+        .route("/api/v1/veco/maint/stats", get(storage_stats))
+        .route("/api/v1/veco/maint/trash-prune", post(maint_trash_prune))
+        .route("/api/v1/veco/maint/backup", post(maint_backup))
         .merge(crate::http::api_workspace::router())
         .route(
             "/api/v1/veco/repo/{*rest}",
@@ -518,7 +548,7 @@ async fn add_user_key(
     } else {
         None
     };
-    let rec = state.auth.add_user_ssh_key_with_cap(
+    let rec = state.auth.add_user_ssh_key_full(
         &username,
         &req.title,
         &req.key,
@@ -527,10 +557,92 @@ async fn add_user_key(
         } else {
             repo_grants.clone()
         },
+        None,
         Some(effective_admin),
         key_expires_at,
+        ctx.jti.clone(),
     )?;
     Ok((StatusCode::CREATED, Json(serde_json::to_value(rec)?)))
+}
+
+#[derive(Deserialize)]
+struct AddGpgKeyReq {
+    key_id: String,
+    #[serde(alias = "public_key")]
+    key: String,
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteGpgKeyQuery {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+async fn list_user_gpg_keys(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    require_self_or_admin(&caller, &username)?;
+    let user = state
+        .store
+        .get_user(&username)?
+        .ok_or_else(|| VecoError::NotFound(format!("user not found: {username}")))?;
+    Ok(Json(serde_json::to_value(user.gpg_keys)?))
+}
+
+async fn add_user_gpg_key(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<AddGpgKeyReq>,
+) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    require_self_or_admin(&caller, &username)?;
+    require_unrestricted_user_key_access(&caller, "add GPG")?;
+    let rec = state
+        .store
+        .add_user_gpg_key(&username, &req.key_id, &req.key)?;
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(rec)?)))
+}
+
+async fn delete_user_gpg_key(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path((username, id)): Path<(String, String)>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    require_self_or_admin(&caller, &username)?;
+    require_unrestricted_user_key_access(&caller, "delete GPG")?;
+    let removed = state.store.remove_user_gpg_key(&username, &id)?;
+    Ok(Json(serde_json::to_value(removed)?))
+}
+
+async fn delete_user_gpg_key_query(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Query(q): Query<DeleteGpgKeyQuery>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let id =
+        q.id.ok_or_else(|| VecoError::InvalidInput("missing ?id=<key_id>".into()))?;
+    delete_user_gpg_key(
+        State(state),
+        Extension(via_unix),
+        Extension(peer_ip),
+        headers,
+        Path((username, id)),
+    )
+    .await
 }
 
 async fn delete_user_key(
@@ -843,6 +955,49 @@ async fn create_org(
         Some(&username),
     )?;
     Ok((StatusCode::CREATED, Json(serde_json::to_value(org)?)))
+}
+
+#[derive(Deserialize)]
+struct EditOrgReq {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    visibility: Option<OrgVisibility>,
+}
+
+async fn edit_org(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<EditOrgReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    if matches!(caller, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    }
+    let org = state
+        .store
+        .get_org(&name)?
+        .ok_or_else(|| VecoError::NotFound(format!("org not found: {name}")))?;
+    let is_owner = caller.username().is_some_and(|u| {
+        org.members
+            .iter()
+            .any(|m| m.username.eq_ignore_ascii_case(u) && m.role == OrgRole::Owner)
+    });
+    if !caller.is_admin() && !is_owner {
+        return Err(VecoError::Forbidden("organization owner or admin required".into()).into());
+    }
+    let updated = state.store.update_org(
+        &name,
+        req.display_name.as_deref(),
+        req.description.as_deref(),
+        req.visibility,
+    )?;
+    Ok(Json(serde_json::to_value(updated)?))
 }
 
 async fn delete_org(
@@ -1357,6 +1512,172 @@ async fn acl_check(
     Ok(Json(serde_json::to_value(dec)?))
 }
 
+#[derive(Deserialize)]
+struct AclEffectiveReq {
+    principal: String,
+    path: String,
+    #[serde(default)]
+    ref_name: Option<String>,
+}
+
+async fn acl_effective(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<AclEffectiveReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    let eval_principal = if caller.is_admin() {
+        crate::cli::acl::resolve_principal(&req.principal, &state.store)?
+    } else {
+        if matches!(caller, Principal::Anonymous) {
+            return Err(VecoError::Unauthorized("authentication required".into()).into());
+        }
+        let requested = crate::cli::acl::resolve_principal(&req.principal, &state.store)?;
+        let same_user = caller
+            .username()
+            .zip(requested.username())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !same_user {
+            return Err(VecoError::Forbidden(
+                "checking permissions for another principal requires admin privileges".into(),
+            )
+            .into());
+        }
+        caller
+    };
+    let rp = RepoPath::parse(&req.path)?;
+    let policy = Policy::load_or_default(&state.config.policy_path())?;
+    let acl = AclEngine::new(policy, state.store.clone());
+    let map = acl.effective_permissions(&eval_principal, &rp, req.ref_name)?;
+    Ok(Json(serde_json::to_value(map)?))
+}
+
+#[derive(Deserialize)]
+struct AclGrantReq {
+    id: String,
+    principals: Vec<String>,
+    paths: Vec<String>,
+    actions: Vec<String>,
+    #[serde(default)]
+    refs: Vec<String>,
+    #[serde(default)]
+    deny: bool,
+    #[serde(default)]
+    bypass: Vec<String>,
+}
+
+async fn acl_grant(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<AclGrantReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let policy_path = state.config.policy_path();
+    let mut policy = Policy::load_or_default(&policy_path)?;
+    let rule = crate::acl::PolicyRule {
+        id: req.id,
+        principals: req.principals,
+        paths: req.paths,
+        refs: req.refs,
+        actions: req.actions,
+        effect: if req.deny {
+            crate::acl::Effect::Deny
+        } else {
+            crate::acl::Effect::Allow
+        },
+        bypass: req.bypass,
+        require_approvals: None,
+        require_ci: None,
+        require_signed_commits: None,
+    };
+    policy.upsert_rule(rule.clone())?;
+    policy.save(&policy_path)?;
+    Ok(Json(serde_json::to_value(rule)?))
+}
+
+#[derive(Deserialize)]
+struct AclRevokeReq {
+    id: String,
+}
+
+async fn acl_revoke(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<AclRevokeReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let policy_path = state.config.policy_path();
+    let mut policy = Policy::load_or_default(&policy_path)?;
+    let removed = policy.remove_rule(&req.id)?;
+    policy.save(&policy_path)?;
+    Ok(Json(serde_json::to_value(removed)?))
+}
+
+async fn acl_revoke_path(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    acl_revoke(
+        State(state),
+        Extension(via_unix),
+        Extension(peer_ip),
+        headers,
+        Json(AclRevokeReq { id }),
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct PolicyValidateReq {
+    #[serde(default)]
+    toml: Option<String>,
+}
+
+async fn acl_policy_validate(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    body: Option<Json<PolicyValidateReq>>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let policy = match body.and_then(|b| b.0.toml) {
+        Some(raw) => Policy::from_toml(&raw)?,
+        None => Policy::load_or_default(&state.config.policy_path())?,
+    };
+    Ok(Json(json!({
+        "valid": true,
+        "rules": policy.rules.len(),
+        "groups": policy.groups.len(),
+    })))
+}
+
+async fn acl_policy_diff(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<PolicyPutReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let current = Policy::load_or_default(&state.config.policy_path())?.to_toml()?;
+    let candidate = Policy::from_toml(&req.toml)?.to_toml()?;
+    let diff = crate::cli::acl::simple_line_diff(&current, &candidate);
+    Ok(Json(json!({
+        "changed": current != candidate,
+        "diff": diff,
+    })))
+}
+
 async fn acl_policy_get(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
@@ -1675,6 +1996,186 @@ async fn storage_stats(
         &state.config,
         &state.store,
     )?)?))
+}
+
+#[derive(Deserialize, Default)]
+struct MaintRepoReq {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+fn authorize_maint_repo(
+    state: &AppState,
+    headers: &HeaderMap,
+    via_unix: bool,
+    peer_ip: Option<IpAddr>,
+    repo: Option<&str>,
+) -> Result<Option<RepoPath>> {
+    if let Some(r) = repo {
+        let caller = extract_principal_with_peer(headers, via_unix, peer_ip, state)?;
+        let rp = RepoPath::parse(r)?;
+        authorize(state, &caller, "repo:admin", &rp, None)?;
+        Ok(Some(rp))
+    } else {
+        require_admin(state, headers, via_unix, peer_ip)?;
+        Ok(None)
+    }
+}
+
+async fn maint_gc(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    body: Option<Json<MaintRepoReq>>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let repo_str = body.and_then(|b| b.0.repo);
+    let rp = authorize_maint_repo(&state, &headers, via_unix.0, peer_ip.0, repo_str.as_deref())?;
+    let res = crate::maint::run_gc(&state.config, &state.store, rp.as_ref())?;
+    Ok(Json(serde_json::to_value(res)?))
+}
+
+async fn maint_fsck(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    body: Option<Json<MaintRepoReq>>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let repo_str = body.and_then(|b| b.0.repo);
+    let rp = authorize_maint_repo(&state, &headers, via_unix.0, peer_ip.0, repo_str.as_deref())?;
+    let res = crate::maint::run_fsck(&state.config, &state.store, rp.as_ref())?;
+    Ok(Json(serde_json::to_value(res)?))
+}
+
+async fn maint_commit_graph(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    body: Option<Json<MaintRepoReq>>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let repo_str = body.and_then(|b| b.0.repo);
+    let rp = authorize_maint_repo(&state, &headers, via_unix.0, peer_ip.0, repo_str.as_deref())?;
+    let res = crate::maint::run_commit_graph(&state.config, &state.store, rp.as_ref())?;
+    Ok(Json(serde_json::to_value(res)?))
+}
+
+#[derive(Deserialize, Default)]
+struct MaintTrashPruneReq {
+    #[serde(default)]
+    days: Option<u64>,
+}
+
+async fn maint_trash_prune(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    body: Option<Json<MaintTrashPruneReq>>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let days = body.and_then(|b| b.0.days);
+    let purged = crate::maint::prune_trash(&state.config, &state.store, days)?;
+    Ok(Json(json!({ "purged": purged, "count": purged.len() })))
+}
+
+#[derive(Deserialize, Default)]
+struct MaintBackupReq {
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    upload_s3: bool,
+}
+
+async fn maint_backup(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    body: Option<Json<MaintBackupReq>>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let filename = match req.filename {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.contains("..")
+            {
+                return Err(VecoError::InvalidInput(
+                    "backup filename must be a simple name without path separators".into(),
+                )
+                .into());
+            }
+            trimmed.to_string()
+        }
+        None => {
+            let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+            format!("veco-{stamp}.tar.gz")
+        }
+    };
+    let output = state.config.state_dir.join("backups").join(filename);
+    let mut rep = crate::maint::create_verified_backup(&state.config, &output)?;
+    if req.upload_s3
+        && let Some(ref s3_cfg) = state.config.backup.s3
+    {
+        let uri = crate::maint::upload_backup_to_s3(s3_cfg, &output, &rep.sha256).await?;
+        rep.s3_uri = Some(uri);
+    }
+    Ok(Json(serde_json::to_value(rep)?))
+}
+
+#[derive(Deserialize)]
+struct ProbeMirrorReq {
+    url: String,
+}
+
+async fn probe_mirror_url(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<ProbeMirrorReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
+    Ok(Json(serde_json::to_value(eng.probe(&req.url)?)?))
+}
+
+#[derive(Deserialize)]
+struct ReplayWebhookGlobalReq {
+    delivery_id: String,
+}
+
+async fn replay_webhook_global(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<ReplayWebhookGlobalReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    let del_id = Uuid::parse_str(req.delivery_id.trim()).map_err(|_| {
+        VecoError::InvalidInput(format!("invalid delivery UUID: {}", req.delivery_id))
+    })?;
+    let eng = crate::webhooks::WebhookEngine::new(state.config.clone(), state.store.clone());
+    let orig = eng
+        .list_deliveries(None, 0)?
+        .into_iter()
+        .find(|d| d.id == del_id)
+        .ok_or_else(|| VecoError::NotFound(format!("delivery not found: {del_id}")))?;
+    let rec = state
+        .store
+        .get_repo_by_uuid(orig.repo_uuid)?
+        .ok_or_else(|| VecoError::NotFound("owning repository not found".into()))?;
+    let rp = RepoPath::parse(&rec.path)?;
+    authorize(&state, &caller, "webhook:admin", &rp, None)?;
+    Ok(Json(serde_json::to_value(
+        eng.replay_delivery(orig.repo_uuid, del_id).await?,
+    )?))
 }
 
 // -----------------------------------------------------------------------------
@@ -2491,6 +2992,17 @@ async fn repo_ops_post(
                 &bare,
                 &str_field(&body, "tag")?,
                 body.get("target").and_then(Value::as_str).unwrap_or("HEAD"),
+                &str_field(&body, "title")?,
+                body.get("body").and_then(Value::as_str).unwrap_or(""),
+                &author,
+            )?;
+            Ok(Json(serde_json::to_value(rel)?))
+        }
+        "release/edit" => {
+            authorize(&state, &principal, "release:write", &rp, None)?;
+            let rel = crate::git::write::edit_release(
+                &bare,
+                &str_field(&body, "tag")?,
                 &str_field(&body, "title")?,
                 body.get("body").and_then(Value::as_str).unwrap_or(""),
                 &author,

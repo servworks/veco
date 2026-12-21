@@ -178,7 +178,11 @@ async fn http_api_parity_summary_remote_cli_completions_and_schema() {
         &["org", "member", "rm", "acme", "bob"],
     );
 
-    run_remote_veco(&base_url, &admin_tok, &["folder", "mkdir", "alice/libs"]);
+    run_remote_veco(
+        &base_url,
+        &admin_tok,
+        &["repo", "folder", "mkdir", "alice/libs"],
+    );
     run_remote_veco(
         &base_url,
         &admin_tok,
@@ -320,6 +324,7 @@ async fn http_api_parity_summary_remote_cli_completions_and_schema() {
         &base_url,
         &admin_tok,
         &[
+            "repo",
             "deploy-key",
             "add",
             "alice/libs/core",
@@ -332,13 +337,17 @@ async fn http_api_parity_summary_remote_cli_completions_and_schema() {
     let dkeys = run_remote_veco(
         &base_url,
         &admin_tok,
-        &["deploy-key", "ls", "alice/libs/core"],
+        &["repo", "deploy-key", "ls", "alice/libs/core"],
     );
     assert_eq!(dkeys.as_array().unwrap().len(), 1);
-    run_remote_veco(&base_url, &admin_tok, &["deploy-key", "rm", &dkey_id]);
+    run_remote_veco(
+        &base_url,
+        &admin_tok,
+        &["repo", "deploy-key", "rm", &dkey_id],
+    );
 
     // OpenAPI 3.1 schema via HTTP and remote CLI + shell completions.
-    let schema = run_remote_veco(&base_url, &admin_tok, &["api", "schema"]);
+    let schema = run_remote_veco(&base_url, &admin_tok, &["system", "schema"]);
     assert_eq!(schema["openapi"], "3.1.0");
     assert!(schema["paths"]["/api/v1/veco/events"].is_object());
 
