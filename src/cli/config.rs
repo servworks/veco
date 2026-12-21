@@ -41,7 +41,7 @@ pub fn load_client_config(path: &Path) -> Result<ClientConfig> {
 
 /// Saves the client configuration atomically (`0600` in a `0700` dir), preserving symlinks.
 pub fn save_client_config(cfg: &ClientConfig, path: &Path) -> Result<()> {
-    cfg.save(path)
+    cfg.save_for(VECO_APP, path)
         .map_err(|e| VecoError::Internal(e.to_string()))
 }
 

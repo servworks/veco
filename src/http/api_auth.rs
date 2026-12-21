@@ -341,20 +341,39 @@ async fn add_ssh_key(
                 )
                 .into());
             }
-            let holder = caller_servworks_claims(&ctx.principal);
-            if holder.veco.is_none() {
-                if requested_repos.is_some() {
+            if token_scopes.is_none() {
+                if let Some(holder_repos) = repo_grants.as_ref().filter(|g| !g.is_empty()) {
+                    if let Some(ref req_repos) = requested_repos {
+                        let holder_veco = VecoAccess {
+                            scopes: Vec::new(),
+                            repos: holder_repos.clone(),
+                        };
+                        let req_veco = VecoAccess {
+                            scopes: Vec::new(),
+                            repos: req_repos.clone(),
+                        };
+                        if !holder_veco.is_subset_of(false, &req_veco) {
+                            return Err(VecoError::Forbidden(
+                                "requested SSH key claims exceed caller permissions".into(),
+                            )
+                            .into());
+                        }
+                    }
+                } else if requested_repos.is_some() {
                     return Err(VecoError::Forbidden(
                         "non-admin callers without explicit repo grants cannot register repo-granted SSH keys"
                             .into(),
                     )
                     .into());
                 }
-            } else if !holder.is_subset_of(false, &requested_claims) {
-                return Err(VecoError::Forbidden(
-                    "requested SSH key claims exceed caller permissions".into(),
-                )
-                .into());
+            } else {
+                let holder = caller_servworks_claims(&ctx.principal);
+                if !holder.is_subset_of(false, &requested_claims) {
+                    return Err(VecoError::Forbidden(
+                        "requested SSH key claims exceed caller permissions".into(),
+                    )
+                    .into());
+                }
             }
         }
         let effective_repos = if caller_admin {
@@ -867,6 +886,11 @@ async fn rotate_jwt_token(
     if !is_admin && !existing.subject.eq_ignore_ascii_case(username) {
         return Err(VecoError::Forbidden("cannot rotate another user's token".into()).into());
     }
+    if !is_admin && existing.admin {
+        return Err(
+            VecoError::Forbidden("non-admin caller cannot rotate admin token".into()).into(),
+        );
+    }
     if existing.revoked {
         return Err(VecoError::Conflict(format!("token already revoked: {jti}")).into());
     }
@@ -911,10 +935,7 @@ async fn rotate_jwt_token(
         Some(Audience::Many(existing.audiences.clone()))
     };
     let rotated_admin = existing.admin && is_admin;
-    let rotated_parent_jti = existing
-        .parent_jti
-        .clone()
-        .or_else(|| ctx.jti.as_ref().filter(|c| *c != &existing.jti).cloned());
+    let rotated_parent_jti = existing.parent_jti.clone();
     let (token, entry) = state.jwt.rotate_and_record(
         &jti,
         &existing.subject,

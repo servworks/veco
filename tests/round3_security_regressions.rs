@@ -813,3 +813,211 @@ fn cli_flag_non_collision_regression() {
         }) if a.archive_format == "zip" && a.repo == "alice/myrepo"
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round2_audit_repo_scoped_ssh_key_and_rotate_regressions() {
+    let tmp = tempdir().unwrap();
+    let (cfg, store, state) = setup_server(tmp.path());
+    store.create_user("admin", None, None, true, false).unwrap();
+    store
+        .create_user("alice", None, None, false, false)
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(serve_tcp(state.clone(), listener));
+    let http = reqwest::Client::new();
+
+    // Repo-scoped JWT (token_scopes: None, repo_grants: Some) can narrow scopes on add_ssh_key.
+    let mut grants = BTreeMap::new();
+    grants.insert(
+        "alice/app".to_string(),
+        VecoRepoPerm {
+            read: true,
+            write: true,
+            admin: false,
+        },
+    );
+    let (scoped_jwt, _) = state
+        .jwt
+        .mint_and_record(
+            "alice",
+            "repo-scoped",
+            None,
+            3600,
+            false,
+            Some(VecoJwtClaims {
+                scopes: Vec::new(),
+                repos: grants,
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+
+    let (_, pk1) = make_ed25519_keypair(61);
+    let r_narrow = http
+        .post(format!("{base}/api/v1/auth/ssh-keys"))
+        .bearer_auth(&scoped_jwt)
+        .json(&json!({
+            "name": "narrow-read-only",
+            "public_key": pk1,
+            "scopes": ["read"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_narrow.status(), 201);
+    let narrow_body: Value = r_narrow.json().await.unwrap();
+    let narrow_fp = narrow_body["fingerprint"].as_str().unwrap();
+    let key1 = store
+        .find_ssh_key_by_fingerprint(narrow_fp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(key1.token_scopes, Some(vec![TokenScope::Read]));
+    assert!(key1.repo_grants.as_ref().unwrap().contains_key("alice/app"));
+
+    let (_, pk2) = make_ed25519_keypair(62);
+    let r_narrow_both = http
+        .post(format!("{base}/api/v1/auth/ssh-keys"))
+        .bearer_auth(&scoped_jwt)
+        .json(&json!({
+            "name": "narrow-read-and-repo",
+            "public_key": pk2,
+            "scopes": ["read"],
+            "repos": { "alice/app": { "read": true } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_narrow_both.status(), 201);
+    let narrow_both_body: Value = r_narrow_both.json().await.unwrap();
+    let key2 = store
+        .find_ssh_key_by_fingerprint(narrow_both_body["fingerprint"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(key2.token_scopes, Some(vec![TokenScope::Read]));
+    let app_perm = &key2.repo_grants.as_ref().unwrap()["alice/app"];
+    assert!(app_perm.read && !app_perm.write && !app_perm.admin);
+
+    // Escalation attempts from the same repo-scoped JWT remain rejected with 403.
+    for (seed, payload) in [
+        (63u8, json!({ "name": "esc-admin", "scopes": ["admin"] })),
+        (64u8, json!({ "name": "esc-star", "scopes": ["*"] })),
+        (
+            65u8,
+            json!({ "name": "esc-claims-admin", "claims": { "admin": true } }),
+        ),
+        (
+            66u8,
+            json!({
+                "name": "esc-repo-admin",
+                "scopes": ["read"],
+                "repos": { "alice/app": { "read": true, "write": true, "admin": true } }
+            }),
+        ),
+        (
+            67u8,
+            json!({
+                "name": "esc-other-repo",
+                "scopes": ["read"],
+                "repos": { "bob/secret": { "read": true } }
+            }),
+        ),
+    ] {
+        let (_, pk) = make_ed25519_keypair(seed);
+        let mut body = payload;
+        body["public_key"] = json!(pk);
+        let resp = http
+            .post(format!("{base}/api/v1/auth/ssh-keys"))
+            .bearer_auth(&scoped_jwt)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+    }
+
+    // Admin rotating another user's root token preserves parent_jti: None.
+    let (admin_jwt, admin_entry) = state
+        .jwt
+        .mint_and_record("admin", "admin-root", None, 3600, true, None, None, None)
+        .unwrap();
+    let (_, alice_root_entry) = state
+        .jwt
+        .mint_and_record("alice", "alice-root", None, 3600, false, None, None, None)
+        .unwrap();
+    assert!(alice_root_entry.parent_jti.is_none());
+
+    let rot_resp = http
+        .post(format!(
+            "{base}/api/v1/tokens/{}/rotate",
+            alice_root_entry.jti
+        ))
+        .bearer_auth(&admin_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_resp.status(), 200);
+    let rot_body: Value = rot_resp.json().await.unwrap();
+    let rot_jti = rot_body["jti"].as_str().unwrap();
+    let rot_tok = rot_body["token"].as_str().unwrap();
+    let rot_entry = state.jwt.ledger().get(rot_jti).unwrap().unwrap();
+    assert_eq!(rot_entry.parent_jti, None);
+
+    state.jwt.ledger().revoke(&admin_entry.jti).unwrap();
+    assert_eq!(
+        http.get(format!("{base}/api/v1/auth/whoami"))
+            .bearer_auth(rot_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Non-admin attempting to rotate a same-subject admin token is rejected 403 without revoking it.
+    let (_, alice_admin_entry) = state
+        .jwt
+        .mint_and_record("alice", "alice-admin", None, 3600, true, None, None, None)
+        .unwrap();
+    let (alice_nonadmin_jwt, _) = state
+        .jwt
+        .mint_and_record("alice", "alice-user", None, 3600, false, None, None, None)
+        .unwrap();
+    let forbid_resp = http
+        .post(format!(
+            "{base}/api/v1/tokens/{}/rotate",
+            alice_admin_entry.jti
+        ))
+        .bearer_auth(&alice_nonadmin_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbid_resp.status(), 403);
+    let still_active = state
+        .jwt
+        .ledger()
+        .get(&alice_admin_entry.jti)
+        .unwrap()
+        .unwrap();
+    assert!(!still_active.revoked);
+    assert!(still_active.admin);
+
+    // Uppercase SSH:// remote URL still receives GIT_SSH_COMMAND from apply_ssh_env.
+    let mut git_cmd = std::process::Command::new("git");
+    veco::mirror::ssh::apply_ssh_env(
+        &mut git_cmd,
+        &cfg,
+        "SSH://git@github.com/org/repo.git",
+        false,
+    )
+    .unwrap();
+    assert!(
+        git_cmd
+            .get_envs()
+            .any(|(k, v)| k == "GIT_SSH_COMMAND" && v.is_some())
+    );
+
+    srv.abort();
+}

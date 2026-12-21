@@ -880,9 +880,16 @@ impl RemoteClient {
                     .unwrap_or_else(|| PathBuf::from(rp.name().as_str()));
                 let mut cmd = std::process::Command::new("git");
                 if let Some(ref tok) = self.token {
-                    cmd.env("GIT_CONFIG_COUNT", "1")
-                        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
-                        .env("GIT_CONFIG_VALUE_0", format!("Authorization: Bearer {tok}"));
+                    let idx = std::env::var("GIT_CONFIG_COUNT")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    cmd.env("GIT_CONFIG_COUNT", (idx + 1).to_string())
+                        .env(format!("GIT_CONFIG_KEY_{idx}"), "http.extraHeader")
+                        .env(
+                            format!("GIT_CONFIG_VALUE_{idx}"),
+                            format!("Authorization: Bearer {tok}"),
+                        );
                 }
                 let out = cmd
                     .arg("clone")

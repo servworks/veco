@@ -326,11 +326,12 @@ pub fn apply_ssh_env(
     allow_local_remotes: bool,
 ) -> Result<()> {
     strip_sensitive_env(cmd);
+    let lower = remote_url.to_ascii_lowercase();
     let is_local = allow_local_remotes
-        && (std::path::Path::new(remote_url).exists() || remote_url.starts_with("file://"));
+        && (std::path::Path::new(remote_url).exists() || lower.starts_with("file://"));
     if !is_local
-        && (remote_url.starts_with("ssh://")
-            || (!remote_url.starts_with("https://") && remote_url.contains('@')))
+        && (lower.starts_with("ssh://")
+            || (!lower.starts_with("https://") && remote_url.contains('@')))
     {
         let (git_ssh_cmd, sock) = prepare_mirror_ssh_env(cfg)?;
         cmd.env("GIT_SSH_COMMAND", git_ssh_cmd);
@@ -350,11 +351,12 @@ fn apply_ssh_env_tokio(
     allow_local_remotes: bool,
 ) -> Result<()> {
     strip_sensitive_env_tokio(cmd);
+    let lower = remote_url.to_ascii_lowercase();
     let is_local = allow_local_remotes
-        && (std::path::Path::new(remote_url).exists() || remote_url.starts_with("file://"));
+        && (std::path::Path::new(remote_url).exists() || lower.starts_with("file://"));
     if !is_local
-        && (remote_url.starts_with("ssh://")
-            || (!remote_url.starts_with("https://") && remote_url.contains('@')))
+        && (lower.starts_with("ssh://")
+            || (!lower.starts_with("https://") && remote_url.contains('@')))
     {
         let (git_ssh_cmd, sock) = prepare_mirror_ssh_env(cfg)?;
         cmd.env("GIT_SSH_COMMAND", git_ssh_cmd);
