@@ -440,13 +440,22 @@ pub async fn verify_s3_backup(s3: &S3BackupConfig, object_name: &str) -> Result<
     Ok(bytes.len())
 }
 
-/// Spawns the built-in background maintenance scheduler (`gc`, `commit-graph`, `trash-prune`, and optional S3 backup).
+/// Spawns the built-in background maintenance scheduler (`gc`, `commit-graph`, `trash-prune`, language cache refresh, and optional S3 backup).
 pub fn spawn_scheduler(cfg: VecoConfig, store: StateStore) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let startup_cfg = cfg.clone();
+        let startup_store = store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ =
+                crate::git::summary::refresh_all_repo_language_caches(&startup_cfg, &startup_store);
+        })
+        .await;
+
         let gc_hours = cfg.maint.gc_interval_hours.max(1);
         let trash_hours = cfg.maint.trash_prune_interval_hours.max(1);
         let mut gc_tick = tokio::time::interval(Duration::from_secs(gc_hours * 3600));
         let mut trash_tick = tokio::time::interval(Duration::from_secs(trash_hours * 3600));
+        let mut lang_tick = tokio::time::interval(Duration::from_secs(15 * 60));
         let mut backup_tick = cfg.maint.backup_interval_hours.and_then(|h| {
             let s3 = cfg.backup.s3.as_ref()?;
             if s3.endpoint.trim().is_empty() || s3.bucket.trim().is_empty() {
@@ -456,12 +465,20 @@ pub fn spawn_scheduler(cfg: VecoConfig, store: StateStore) -> tokio::task::JoinH
         });
         gc_tick.tick().await;
         trash_tick.tick().await;
+        lang_tick.tick().await;
         if let Some(ref mut bt) = backup_tick {
             bt.tick().await;
         }
 
         loop {
             tokio::select! {
+                _ = lang_tick.tick() => {
+                    let c = cfg.clone();
+                    let s = store.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::git::summary::refresh_all_repo_language_caches(&c, &s);
+                    }).await;
+                }
                 _ = gc_tick.tick() => {
                     let c = cfg.clone();
                     let s = store.clone();
