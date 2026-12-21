@@ -7,7 +7,7 @@ use url::Url;
 
 use crate::error::{Result, VecoError};
 
-pub use oath::client::{ClientConfig, OathSessionStore, ServerProfile};
+pub use oath::client::{ClientConfig, ServerProfile};
 
 /// Application metadata for `veco` client configuration (`VECO_*` env vars and XDG config path).
 pub const VECO_APP: ClientApp = ClientApp::new("veco", "VECO");

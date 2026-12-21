@@ -494,10 +494,6 @@ impl RemoteClient {
                 )
                 .await
             }
-            MaintAction::ImportLegacy { .. } => Err(VecoError::InvalidInput(
-                "import-legacy requires local disk access; use `veco admin maint import-legacy`"
-                    .into(),
-            )),
         }
     }
 

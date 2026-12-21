@@ -4019,7 +4019,7 @@ dependencies = [
 [[package]]
 name = "oath"
 version = "0.5.0"
-source = "git+https://github.com/servworks/gate.git?tag=v0.4.0#e1df56ccdcf1d4b3bbfbdf3e14c158256d1bb87e"
+source = "git+https://github.com/servworks/gate.git?tag=v0.4.1#0e81becfb74c9d7c6d8d1a181b4e86d5233381bd"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -6639,7 +6639,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "veco"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-compression",

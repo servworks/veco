@@ -81,7 +81,6 @@ fn cli_contract_slots_and_hidden_compat_aliases() {
         "login",
         "logout",
         "whoami",
-        "completions",
         "hook",
         "ssh-keys",
         "ssh-serve",

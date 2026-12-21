@@ -352,7 +352,7 @@ async fn http_api_parity_summary_remote_cli_completions_and_schema() {
     assert!(schema["paths"]["/api/v1/veco/events"].is_object());
 
     let comp_out = Command::new(veco_bin())
-        .args(["completions", "bash"])
+        .args(["system", "completions", "bash"])
         .output()
         .unwrap();
     assert!(comp_out.status.success());

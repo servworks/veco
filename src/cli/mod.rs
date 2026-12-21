@@ -112,12 +112,6 @@ pub enum Command {
     /// Hidden root compatibility shortcut for `veco auth ssh-key`.
     #[command(hide = true)]
     SshKey(AuthSshKeyCmd),
-    /// Hidden root compatibility shortcut for `veco system completions`.
-    #[command(hide = true, alias = "gen-completions")]
-    Completions {
-        /// Target shell.
-        shell: clap_complete::Shell,
-    },
     /// Hidden OpenSSH `AuthorizedKeysCommand` entrypoint.
     #[command(hide = true)]
     SshKeys {
@@ -346,7 +340,7 @@ pub struct AdminCmd {
 pub enum AdminAction {
     /// Manage post-quantum JWS signing keys, tokens, and revocations directly on disk.
     Token(AdminTokenCmd),
-    /// Run local maintenance tasks (`gc`, `fsck`, `commit-graph`, `stats`, `trash-prune`, `backup`, `import-legacy`).
+    /// Run local maintenance tasks (`gc`, `fsck`, `commit-graph`, `stats`, `trash-prune`, `backup`).
     Maint(ops::MaintCmd),
     /// Run local system health and consistency diagnostics.
     Doctor,
@@ -1062,8 +1056,7 @@ pub async fn run(cli: Cli) -> Result<()> {
 
     // 1. Commands that never require StateStore or remote HTTP calls.
     match &cli.command {
-        Command::Completions { shell }
-        | Command::System(SystemCmd {
+        Command::System(SystemCmd {
             action: SystemAction::Completions { shell },
         }) => {
             print_completions::<Cli>("veco", *shell);
@@ -1297,7 +1290,6 @@ pub async fn run(cli: Cli) -> Result<()> {
         | Command::Whoami
         | Command::Use { .. }
         | Command::SshKey(_)
-        | Command::Completions { .. }
         | Command::SshTransport(_) => Err(VecoError::InvalidInput(
             "command requires remote server configuration".into(),
         )),
@@ -1312,7 +1304,6 @@ fn is_local_only_command(cmd: &Command) -> bool {
             | Command::SshKeys { .. }
             | Command::SshServe { .. }
             | Command::Hook { .. }
-            | Command::Completions { .. }
             | Command::SshTransport(_)
             | Command::System(SystemCmd {
                 action: SystemAction::Lang(git::LangCmd {
@@ -2932,7 +2923,6 @@ mod tests {
             "login",
             "logout",
             "whoami",
-            "completions",
             "hook",
             "ssh-keys",
             "ssh-serve",

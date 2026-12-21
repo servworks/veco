@@ -8,7 +8,7 @@ Standalone, headless Rust Git, Radicle & Forge engine and CLI (Edition 2024).
 - **Native Radicle COBs (`xyz.radicle.issue` & `xyz.radicle.patch`)**: Git-backed CRDT COB DAGs stored in `refs/cobs/*` for both private local repos and Radicle P2P published repos.
 - **Gitolite-Grade Hierarchical ACLs (`policy.toml`)**: Nested folder globs, `$OWNER`, org teams, `@groups`, branch/tag protections, `require_approvals`/`require_ci`, archived lock, PAT scope intersection, deploy key isolation, wiki inheritance, explain traces, and `authz.jsonl`.
 - **Built-in SSH (`russh`) & Streaming Smart HTTP**: Native SSH server (plus OpenSSH `AuthorizedKeysCommand` fallback), SSH quick commands (`whoami`, `ls`, `create`, `perm`, `trash`, `restore`, `mirror`, `rad`), fail-closed `pre-receive`/`post-receive` hooks, gzip-streaming Smart HTTP Git, `/api/v1/veco/*` JSON API, Unix socket listener, and `/api/v1/*` Gitea-compat shim.
-- **Integral Mirroring, Webhooks, CI & Maintenance**: 3-way merge-base mirroring with TPM SSH agent + GitHub `:443`, SSRF-guarded HMAC-SHA256 webhooks with retries & replay, `muros` CI integration, `veco doctor`, `gc`, `fsck`, `commit-graph`, verified `.tar.gz` backups, and idempotent legacy import.
+- **Integral Mirroring, Webhooks, CI & Maintenance**: 3-way merge-base mirroring with TPM SSH agent + GitHub `:443`, SSRF-guarded HMAC-SHA256 webhooks with retries & replay, `muros` CI integration, `veco doctor`, `gc`, `fsck`, `commit-graph`, and verified `.tar.gz` backups.
 - **Standalone by Default + Optional Kanidm/OIDC Login**: Local users, orgs, teams, SSH keys, deploy keys, and PATs with optional reverse-proxy OIDC/Kanidm login federation (users & login only).
 
 ## Quickstart
