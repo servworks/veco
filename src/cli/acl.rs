@@ -400,7 +400,7 @@ fn split_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn simple_line_diff(old: &str, new: &str) -> String {
+pub fn simple_line_diff(old: &str, new: &str) -> String {
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
     let mut out = String::new();

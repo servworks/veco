@@ -8,6 +8,7 @@ use oath::flows::{
     AuthFlows, FLOW_TTL, ssh_login_namespace, validate_login_state, validate_loopback_callback,
     verify_ssh_signature,
 };
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::auth::jwt::VecoRepoPerm;
@@ -23,7 +24,7 @@ pub const EPHEMERAL_TTL_SECS: u64 = FLOW_TTL.as_secs();
 const MAX_CHALLENGES_PER_IP: usize = 16;
 
 /// Identity and permission grant bound to a single-use `--web` CLI login code.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CliLoginGrant {
     /// Authenticated username (`sub`).
     pub sub: String,
@@ -35,6 +36,9 @@ pub struct CliLoginGrant {
     pub repo_grants: Option<BTreeMap<String, VecoRepoPerm>>,
     /// Optional upper bound on minted token expiration timestamp (Unix seconds).
     pub max_exp: Option<i64>,
+    /// Optional parent token `jti` for transitive revocation cascade.
+    #[serde(default)]
+    pub parent_jti: Option<String>,
 }
 
 /// In-memory 60-second single-use store for `--web` CLI login exchange codes.
@@ -126,8 +130,12 @@ pub struct VerifiedSshLogin {
     pub is_admin: bool,
     /// Optional repo-grant cap bound to this SSH key.
     pub repo_grants: Option<BTreeMap<String, VecoRepoPerm>>,
+    /// Optional token scope cap bound to this SSH key.
+    pub token_scopes: Option<Vec<TokenScope>>,
     /// Optional expiration timestamp bound to this SSH key.
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Optional parent JTI bound to this SSH key for revocation cascade.
+    pub parent_jti: Option<String>,
 }
 
 /// In-memory 60-second single-use store for OpenSSH `SSHSIG` login challenges.
@@ -236,6 +244,15 @@ impl SshChallengeStore {
             return Err(VecoError::Unauthorized("SSH public key expired".into()));
         }
 
+        if let Some(ref parent_jti) = key_record.parent_jti {
+            let ledger = crate::auth::JwtTokenLedger::new(store.state_dir());
+            if ledger.is_jti_revoked_chain(parent_jti)? {
+                return Err(VecoError::Unauthorized(
+                    "parent token for SSH key has been revoked".into(),
+                ));
+            }
+        }
+
         let username = match key_record.kind {
             SshKeyKind::User { username } => username,
             SshKeyKind::Deploy { .. } => {
@@ -262,7 +279,9 @@ impl SshChallengeStore {
             username: user.username,
             is_admin: user.is_admin && key_record.admin_cap.unwrap_or(true),
             repo_grants: key_record.repo_grants,
+            token_scopes: key_record.token_scopes,
             expires_at: key_record.expires_at,
+            parent_jti: key_record.parent_jti,
         })
     }
 }
@@ -293,6 +312,7 @@ mod tests {
                     token_scopes: None,
                     repo_grants: None,
                     max_exp: None,
+                    parent_jti: None,
                 },
                 state,
             )
@@ -308,6 +328,7 @@ mod tests {
                     token_scopes: None,
                     repo_grants: None,
                     max_exp: None,
+                    parent_jti: None,
                 },
                 state,
             )

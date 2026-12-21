@@ -186,6 +186,31 @@ impl AuthService {
         admin_cap: Option<bool>,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<SshKeyRecord> {
+        self.add_user_ssh_key_full(
+            username,
+            title,
+            public_key,
+            repo_grants,
+            None,
+            admin_cap,
+            expires_at,
+            None,
+        )
+    }
+
+    /// Registers an OpenSSH public key with full permission caps, expiry, and parent JTI tracking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_user_ssh_key_full(
+        &self,
+        username: &str,
+        title: &str,
+        public_key: &str,
+        repo_grants: Option<BTreeMap<String, VecoRepoPerm>>,
+        token_scopes: Option<Vec<TokenScope>>,
+        admin_cap: Option<bool>,
+        expires_at: Option<DateTime<Utc>>,
+        parent_jti: Option<String>,
+    ) -> Result<SshKeyRecord> {
         let user = self
             .store
             .get_user(username)?
@@ -204,6 +229,8 @@ impl AuthService {
             repo_grants,
             admin_cap,
             expires_at,
+            parent_jti,
+            token_scopes,
         };
         self.store.insert_ssh_key(record)
     }
@@ -236,6 +263,8 @@ impl AuthService {
             repo_grants: None,
             admin_cap: None,
             expires_at: None,
+            parent_jti: None,
+            token_scopes: None,
         };
         self.store.insert_ssh_key(record)
     }
@@ -255,6 +284,15 @@ impl AuthService {
             ));
         }
 
+        if let Some(ref parent_jti) = key.parent_jti {
+            let ledger = JwtTokenLedger::new(self.store.state_dir());
+            if ledger.is_jti_revoked_chain(parent_jti)? {
+                return Err(VecoError::Unauthorized(
+                    "parent token for SSH key has been revoked".into(),
+                ));
+            }
+        }
+
         let _ = self.store.touch_ssh_key(fingerprint);
 
         match key.kind {
@@ -266,7 +304,7 @@ impl AuthService {
                 Ok(Principal::User {
                     username: user.username,
                     is_admin: user.is_admin && key.admin_cap.unwrap_or(true),
-                    token_scopes: None,
+                    token_scopes: key.token_scopes,
                     repo_grants: key.repo_grants,
                 })
             }

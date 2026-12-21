@@ -47,7 +47,11 @@ pub enum MirrorAction {
     /// Probe SSH/HTTPS reachability of a remote URL.
     Probe {
         /// Remote Git URL.
-        url: String,
+        #[arg(value_name = "URL")]
+        mirror_url: String,
+        /// Optional repository path for repo-scoped mirror permission evaluation.
+        #[arg(long)]
+        repo: Option<String>,
     },
     /// Add a mirror link to a repository.
     Add {
@@ -57,7 +61,8 @@ pub enum MirrorAction {
         #[arg(long, default_value = "origin")]
         name: String,
         /// Remote Git URL.
-        url: String,
+        #[arg(value_name = "URL")]
+        mirror_url: String,
         /// Sync direction (`push`, `pull`, `two-way`).
         #[arg(long, default_value = "push")]
         direction: String,
@@ -113,7 +118,8 @@ pub enum WebhookAction {
         /// Repository path.
         repo: String,
         /// Target HTTP(S) URL.
-        url: String,
+        #[arg(value_name = "URL")]
+        target_url: String,
         /// Comma-separated events (`push,issue,patch` or `*`).
         #[arg(long, default_value = "push")]
         events: String,
@@ -148,6 +154,9 @@ pub enum WebhookAction {
     Replay {
         /// Delivery UUID.
         delivery_id: Uuid,
+        /// Optional repository path for repo-scoped replay endpoint.
+        #[arg(long)]
+        repo: Option<String>,
     },
 }
 
@@ -199,11 +208,21 @@ pub enum CiAction {
         #[arg(long)]
         state: String,
         /// Optional target log URL.
-        #[arg(long)]
-        url: Option<String>,
+        #[arg(long = "target-url", value_name = "URL")]
+        target_url: Option<String>,
         /// Optional description.
         #[arg(long, default_value = "")]
         description: String,
+    },
+    /// Fetch plain-text build log for a Cast CI job.
+    JobLog {
+        /// Cast job ID.
+        id: String,
+    },
+    /// Trigger a Cast CI run rebuild.
+    Rebuild {
+        /// Cast run ID.
+        id: String,
     },
 }
 
@@ -283,7 +302,7 @@ pub enum MaintAction {
 }
 
 /// Handles `veco mirror ...`.
-pub fn handle_mirror(
+pub async fn handle_mirror(
     cmd: MirrorCmd,
     cfg: &VecoConfig,
     store: &StateStore,
@@ -306,8 +325,8 @@ pub fn handle_mirror(
             }
             Ok(())
         }
-        MirrorAction::Probe { url } => {
-            let rep = eng.probe(&url)?;
+        MirrorAction::Probe { mirror_url, .. } => {
+            let rep = eng.probe(&mirror_url).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
@@ -321,7 +340,7 @@ pub fn handle_mirror(
         MirrorAction::Add {
             repo,
             name,
-            url,
+            mirror_url,
             direction,
         } => {
             let dir = match direction.to_ascii_lowercase().as_str() {
@@ -334,7 +353,7 @@ pub fn handle_mirror(
                     )));
                 }
             };
-            let link = eng.add_mirror(&RepoPath::parse(&repo)?, &name, &url, dir)?;
+            let link = eng.add_mirror(&RepoPath::parse(&repo)?, &name, &mirror_url, dir)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&link)?);
             } else {
@@ -428,7 +447,7 @@ pub async fn handle_webhook(
         }
         WebhookAction::Add {
             repo,
-            url,
+            target_url,
             events,
             secret,
         } => {
@@ -438,7 +457,7 @@ pub async fn handle_webhook(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .collect();
-            let wh = eng.add_webhook(&RepoPath::parse(&repo)?, &url, evs, secret)?;
+            let wh = eng.add_webhook(&RepoPath::parse(&repo)?, &target_url, evs, secret)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&wh)?);
             } else {
@@ -487,7 +506,7 @@ pub async fn handle_webhook(
             }
             Ok(())
         }
-        WebhookAction::Replay { delivery_id } => {
+        WebhookAction::Replay { delivery_id, .. } => {
             let orig = eng
                 .list_deliveries(None, 0)?
                 .into_iter()
@@ -558,7 +577,7 @@ pub async fn handle_ci(
             commit,
             context,
             state,
-            url,
+            target_url,
             description,
         } => {
             let rec = ci.record_status(
@@ -566,13 +585,31 @@ pub async fn handle_ci(
                 &commit,
                 &context,
                 &state,
-                url,
+                target_url,
                 &description,
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rec)?);
             } else {
                 println!("recorded {} {}={}", rec.commit, rec.context, rec.state);
+            }
+            Ok(())
+        }
+        CiAction::JobLog { id } => {
+            let log = crate::integrations::CastIntegration::fetch_job_log(cfg, &id).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&log)?);
+            } else {
+                print!("{}", log.log.as_deref().unwrap_or(""));
+            }
+            Ok(())
+        }
+        CiAction::Rebuild { id } => {
+            let rep = crate::integrations::CastIntegration::trigger_rebuild(cfg, &id).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("triggered rebuild for run {id}");
             }
             Ok(())
         }

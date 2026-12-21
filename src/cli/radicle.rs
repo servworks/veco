@@ -27,6 +27,7 @@ pub struct IssueCmd {
 #[derive(Debug, Subcommand)]
 pub enum IssueAction {
     /// List issues in a repository.
+    #[command(alias = "list")]
     Ls {
         /// Repository path.
         repo: String,
@@ -35,7 +36,8 @@ pub enum IssueAction {
         state: String,
     },
     /// Create a new issue.
-    New {
+    #[command(alias = "new")]
+    Create {
         /// Repository path.
         repo: String,
         /// Issue title.
@@ -52,7 +54,8 @@ pub enum IssueAction {
         assignees: Option<String>,
     },
     /// View an issue and its comments.
-    View {
+    #[command(alias = "view", alias = "get")]
+    Show {
         /// Repository path.
         repo: String,
         /// Issue number (`#1`/`1`) or COB OID/prefix.
@@ -134,6 +137,7 @@ pub struct PatchCmd {
 #[derive(Debug, Subcommand)]
 pub enum PatchAction {
     /// List patches in a repository.
+    #[command(alias = "list")]
     Ls {
         /// Repository path.
         repo: String,
@@ -142,7 +146,8 @@ pub enum PatchAction {
         state: String,
     },
     /// Create a new patch proposal.
-    New {
+    #[command(alias = "new")]
+    Create {
         /// Repository path.
         repo: String,
         /// Patch title.
@@ -165,7 +170,8 @@ pub enum PatchAction {
         draft: bool,
     },
     /// View a patch, revisions, reviews, and comments.
-    View {
+    #[command(alias = "view", alias = "get")]
+    Show {
         /// Repository path.
         repo: String,
         /// Patch number or COB OID.
@@ -219,19 +225,8 @@ pub enum PatchAction {
         #[arg(long)]
         commit: Option<String>,
     },
-    /// Submit a code review verdict (`accept`, `reject`, `comment`).
-    Review {
-        /// Repository path.
-        repo: String,
-        /// Patch number or COB OID.
-        id: String,
-        /// Verdict (`accept`, `reject`, `comment`).
-        #[arg(long)]
-        verdict: String,
-        /// Review summary comment.
-        #[arg(long, default_value = "")]
-        summary: String,
-    },
+    /// Code review workflows, pending comments, conflicts, suggestions, and auto-merge.
+    Review(PatchReviewCmd),
     /// Merge a patch into its base branch (`merge`, `squash`, or `rebase`).
     Merge {
         /// Repository path.
@@ -254,6 +249,287 @@ pub enum PatchAction {
     },
     /// Reopen a closed or draft patch.
     Reopen {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+    },
+    /// Inspect or attach stacked patch metadata.
+    Stack(PatchStackCmd),
+    /// Manage the merge queue for patches.
+    Queue(PatchQueueCmd),
+}
+
+/// Patch code review command (`veco patch review`).
+#[derive(Debug, Args)]
+pub struct PatchReviewCmd {
+    /// Patch review subcommand.
+    #[command(subcommand)]
+    pub action: PatchReviewAction,
+}
+
+/// Patch review subcommands.
+#[derive(Debug, Subcommand)]
+pub enum PatchReviewAction {
+    /// Submit a code review verdict (`accept`, `reject`, `comment`).
+    Submit {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Verdict (`accept`, `reject`, `comment`).
+        #[arg(long)]
+        verdict: String,
+        /// Review summary comment.
+        #[arg(long, default_value = "")]
+        summary: String,
+    },
+    /// Show incremental changes since last review and per-file review markers.
+    Changes {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+    },
+    /// Mark or unmark a file as reviewed at the current patch head blob OID.
+    #[command(alias = "review-file")]
+    File {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Repository-relative file path.
+        file: String,
+        /// Clear the reviewed marker instead of setting it.
+        #[arg(long)]
+        unmark: bool,
+    },
+    /// Display the unified chronological timeline for a patch.
+    Timeline {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+    },
+    /// Evaluate the live ACL-backed merge readiness checklist for a patch.
+    Readiness {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+    },
+    /// Inspect worktree-free per-file merge conflicts for a patch.
+    Conflicts {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+    },
+    /// Commit conflict resolutions onto a patch's head branch.
+    ResolveConflicts {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Per-file resolution as `<path>=<content_or_@file>` (repeatable).
+        #[arg(long = "resolution")]
+        resolutions: Vec<String>,
+        /// JSON object mapping file paths to resolved contents.
+        #[arg(long)]
+        resolutions_json: Option<String>,
+        /// Optional expected base OID for optimistic CAS check.
+        #[arg(long)]
+        base_oid: Option<String>,
+        /// Optional expected head OID for optimistic CAS check.
+        #[arg(long)]
+        head_oid: Option<String>,
+    },
+    /// Suggest reviewers ranked by commit history on files modified by a patch.
+    SuggestReviewers {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+    },
+    /// Add or remove requested reviewers on a patch.
+    RequestReviewers {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Reviewer username(s) to request.
+        #[arg(long = "add")]
+        add: Vec<String>,
+        /// Reviewer username(s) to remove.
+        #[arg(long = "remove")]
+        remove: Vec<String>,
+    },
+    /// Resolve or reopen an inline comment thread on a patch.
+    ResolveThread {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Comment ID to resolve or reopen.
+        comment_id: String,
+        /// Reopen the thread instead of resolving it.
+        #[arg(long)]
+        reopen: bool,
+    },
+    /// Apply an inline review code suggestion directly onto the patch head branch.
+    ApplySuggestion {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Comment OID or unique prefix carrying the suggestion.
+        comment_id: String,
+    },
+    /// Enable or disable opt-in auto-merge on a patch.
+    AutoMerge {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Disable auto-merge instead of enabling it.
+        #[arg(long)]
+        disable: bool,
+        /// Merge strategy (`merge`, `squash`, `rebase`).
+        #[arg(long, default_value = "merge")]
+        strategy: String,
+    },
+    /// Manage pending batch review comments.
+    Pending {
+        /// Pending review action.
+        #[command(subcommand)]
+        action: PendingReviewAction,
+    },
+}
+
+/// Pending batch review comment actions (`veco patch review pending`).
+#[derive(Debug, Subcommand)]
+pub enum PendingReviewAction {
+    /// List queued draft comments in the user's pending batch review for a patch.
+    #[command(alias = "list")]
+    Ls {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+    },
+    /// Queue a draft comment into the user's pending batch review for a patch.
+    Add {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Comment markdown body.
+        body: String,
+        /// Optional file path for an inline comment or suggestion.
+        #[arg(long)]
+        file: Option<String>,
+        /// Optional 1-based start line number.
+        #[arg(long)]
+        line: Option<u32>,
+        /// Optional 1-based inclusive end line number.
+        #[arg(long)]
+        end_line: Option<u32>,
+        /// Optional suggested replacement code block.
+        #[arg(long)]
+        suggestion: Option<String>,
+    },
+    /// Atomically submit all pending draft comments along with a review verdict.
+    Submit {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Review verdict (`accept`, `reject`, `comment`).
+        #[arg(long)]
+        verdict: String,
+        /// Optional review summary text.
+        #[arg(long)]
+        summary: Option<String>,
+    },
+    /// Discard all queued draft comments for a patch.
+    Discard {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+    },
+}
+
+/// Patch stack management command (`veco patch stack`).
+#[derive(Debug, Args)]
+pub struct PatchStackCmd {
+    /// Patch stack subcommand.
+    #[command(subcommand)]
+    pub action: PatchStackAction,
+}
+
+/// Patch stack actions.
+#[derive(Debug, Subcommand)]
+pub enum PatchStackAction {
+    /// Inspect the topological dependency graph of a patch stack.
+    #[command(alias = "ls", alias = "get")]
+    Show {
+        /// Repository path.
+        repo: String,
+        /// Optional anchor patch number or COB OID.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Attach or update stack metadata on a patch.
+    #[command(alias = "set")]
+    Create {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Optional change ID.
+        #[arg(long)]
+        change_id: Option<String>,
+        /// Optional stack ID.
+        #[arg(long)]
+        stack_id: Option<String>,
+        /// Optional parent change ID in the stack.
+        #[arg(long)]
+        parent_change_id: Option<String>,
+    },
+}
+
+/// Merge queue command (`veco patch queue`).
+#[derive(Debug, Args)]
+pub struct PatchQueueCmd {
+    /// Merge queue subcommand.
+    #[command(subcommand)]
+    pub action: PatchQueueAction,
+}
+
+/// Merge queue actions.
+#[derive(Debug, Subcommand)]
+pub enum PatchQueueAction {
+    /// Enqueue a ready patch onto the merge queue.
+    Add {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Merge strategy (`merge`, `squash`, `rebase`).
+        #[arg(long, default_value = "merge")]
+        strategy: String,
+    },
+    /// Re-validate live invariants and process a queued patch merge.
+    Process {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+    },
+    /// Remove a patch from the merge queue.
+    #[command(alias = "remove", alias = "dequeue")]
+    Rm {
         /// Repository path.
         repo: String,
         /// Patch number or COB OID.
@@ -380,7 +656,7 @@ pub fn handle_issue(
             }
             Ok(())
         }
-        IssueAction::New {
+        IssueAction::Create {
             repo,
             title,
             body,
@@ -414,7 +690,7 @@ pub fn handle_issue(
             }
             Ok(())
         }
-        IssueAction::View { repo, id } => {
+        IssueAction::Show { repo, id } => {
             let rp = RepoPath::parse(&repo)?;
             let issue = CobStore::get_issue(&rp.bare_disk_path(&cfg.repos_dir), &id)?;
             if json {
@@ -646,7 +922,7 @@ pub fn handle_patch(
             }
             Ok(())
         }
-        PatchAction::New {
+        PatchAction::Create {
             repo,
             title,
             body,
@@ -687,7 +963,7 @@ pub fn handle_patch(
             }
             Ok(())
         }
-        PatchAction::View { repo, id } => {
+        PatchAction::Show { repo, id } => {
             let rp = RepoPath::parse(&repo)?;
             let patch = CobStore::get_patch(&rp.bare_disk_path(&cfg.repos_dir), &id)?;
             if json {
@@ -808,40 +1084,70 @@ pub fn handle_patch(
             }
             Ok(())
         }
-        PatchAction::Review {
-            repo,
-            id,
-            verdict,
-            summary,
-        } => {
-            let rp = RepoPath::parse(&repo)?;
-            let rec = check_not_archived(store, &rp)?;
-            let v = ReviewVerdict::parse(&verdict)?;
-            let patch = CobStore::review_patch(
-                &rp.bare_disk_path(&cfg.repos_dir),
-                &id,
-                v,
-                &summary,
-                &author,
-            )?;
-            bus.publish(VecoEvent::CobChanged {
-                repo_uuid: rec.uuid,
-                kind: "patch".into(),
-                object_id: patch.id.clone(),
-                action: "review".into(),
-                actor: actor.to_string(),
-            });
-            if json {
-                println!("{}", serde_json::to_string_pretty(&patch)?);
-            } else {
-                println!(
-                    "reviewed patch !{} ({:?}, approvals={})",
-                    patch.number,
-                    v,
-                    patch.approval_count()
-                );
+        PatchAction::Review(rev_cmd) => handle_patch_review(rev_cmd, cfg, store, bus, actor, json),
+        PatchAction::Stack(stack_cmd) => match stack_cmd.action {
+            PatchStackAction::Show { repo, id } => crate::cli::workspace::handle_review(
+                crate::cli::workspace::ReviewCmd {
+                    action: crate::cli::workspace::ReviewAction::Stack { repo, id },
+                },
+                cfg,
+                store,
+                bus,
+                actor,
+                json,
+            ),
+            PatchStackAction::Create {
+                repo,
+                id,
+                change_id,
+                stack_id,
+                parent_change_id,
+            } => {
+                let rp = RepoPath::parse(&repo)?;
+                let rec = check_not_archived(store, &rp)?;
+                let patch = CobStore::set_patch_stack(
+                    &rp.bare_disk_path(&cfg.repos_dir),
+                    &id,
+                    change_id,
+                    stack_id,
+                    parent_change_id,
+                    &author,
+                )?;
+                bus.publish(VecoEvent::CobChanged {
+                    repo_uuid: rec.uuid,
+                    kind: "patch".into(),
+                    object_id: patch.id.clone(),
+                    action: "stack".into(),
+                    actor: actor.to_string(),
+                });
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&patch)?);
+                } else {
+                    println!("updated stack metadata on patch !{}", patch.number);
+                }
+                Ok(())
             }
-            Ok(())
+        },
+        PatchAction::Queue(q_cmd) => {
+            let action = match q_cmd.action {
+                PatchQueueAction::Add { repo, id, strategy } => {
+                    crate::cli::workspace::ReviewAction::QueueAdd { repo, id, strategy }
+                }
+                PatchQueueAction::Process { repo, id } => {
+                    crate::cli::workspace::ReviewAction::QueueProcess { repo, id }
+                }
+                PatchQueueAction::Rm { repo, id } => {
+                    crate::cli::workspace::ReviewAction::QueueRemove { repo, id }
+                }
+            };
+            crate::cli::workspace::handle_review(
+                crate::cli::workspace::ReviewCmd { action },
+                cfg,
+                store,
+                bus,
+                actor,
+                json,
+            )
         }
         PatchAction::Merge {
             repo,
@@ -952,6 +1258,243 @@ pub fn handle_patch(
                 println!("reopened patch !{}", patch.number);
             }
             Ok(())
+        }
+    }
+}
+
+/// Parses `--resolution path=content_or_@file` pairs and optional `--resolutions-json` into a resolution map.
+pub fn parse_conflict_resolutions(
+    pairs: &[String],
+    json_raw: Option<&str>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut map = std::collections::BTreeMap::new();
+    if let Some(raw) = json_raw {
+        let parsed: std::collections::BTreeMap<String, String> = serde_json::from_str(raw)
+            .map_err(|e| VecoError::InvalidInput(format!("invalid --resolutions-json: {e}")))?;
+        map.extend(parsed);
+    }
+    for pair in pairs {
+        let (path, value) = pair.split_once('=').ok_or_else(|| {
+            VecoError::InvalidInput(format!(
+                "invalid --resolution '{pair}' (expected <path>=<content_or_@file>)"
+            ))
+        })?;
+        let resolved = if let Some(file_path) = value.strip_prefix('@') {
+            std::fs::read_to_string(file_path)?
+        } else {
+            value.to_string()
+        };
+        map.insert(path.trim().to_string(), resolved);
+    }
+    if map.is_empty() {
+        return Err(VecoError::InvalidInput(
+            "provide at least one --resolution <path>=<content> or --resolutions-json".into(),
+        ));
+    }
+    Ok(map)
+}
+
+fn handle_patch_review(
+    cmd: PatchReviewCmd,
+    cfg: &VecoConfig,
+    store: &StateStore,
+    bus: &EventBus,
+    actor: &str,
+    json: bool,
+) -> Result<()> {
+    let author = author_for(actor);
+    match cmd.action {
+        PatchReviewAction::Submit {
+            repo,
+            id,
+            verdict,
+            summary,
+        } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = check_not_archived(store, &rp)?;
+            let v = ReviewVerdict::parse(&verdict)?;
+            let patch = CobStore::review_patch(
+                &rp.bare_disk_path(&cfg.repos_dir),
+                &id,
+                v,
+                &summary,
+                &author,
+            )?;
+            bus.publish(VecoEvent::CobChanged {
+                repo_uuid: rec.uuid,
+                kind: "patch".into(),
+                object_id: patch.id.clone(),
+                action: "review".into(),
+                actor: actor.to_string(),
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&patch)?);
+            } else {
+                println!(
+                    "reviewed patch !{} ({:?}, approvals={})",
+                    patch.number,
+                    v,
+                    patch.approval_count()
+                );
+            }
+            Ok(())
+        }
+        PatchReviewAction::ResolveConflicts {
+            repo,
+            id,
+            resolutions,
+            resolutions_json,
+            base_oid,
+            head_oid,
+        } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = check_not_archived(store, &rp)?;
+            let bare = rp.bare_disk_path(&cfg.repos_dir);
+            let res_map = parse_conflict_resolutions(&resolutions, resolutions_json.as_deref())?;
+            let patch = crate::review::resolve_conflicts_at(
+                &bare,
+                &id,
+                res_map,
+                &author,
+                base_oid.as_deref(),
+                head_oid.as_deref(),
+            )?;
+            bus.publish(VecoEvent::CobChanged {
+                repo_uuid: rec.uuid,
+                kind: "patch".into(),
+                object_id: patch.id.clone(),
+                action: "synchronize".into(),
+                actor: actor.to_string(),
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&patch)?);
+            } else {
+                println!(
+                    "resolved conflicts on patch !{} (head={})",
+                    patch.number,
+                    &patch.head_oid[..7.min(patch.head_oid.len())]
+                );
+            }
+            Ok(())
+        }
+        other => {
+            let action = match other {
+                PatchReviewAction::Changes { repo, id } => {
+                    crate::cli::workspace::ReviewAction::Changes { repo, id }
+                }
+                PatchReviewAction::File {
+                    repo,
+                    id,
+                    file,
+                    unmark,
+                } => crate::cli::workspace::ReviewAction::ReviewFile {
+                    repo,
+                    id,
+                    file,
+                    unmark,
+                },
+                PatchReviewAction::Timeline { repo, id } => {
+                    crate::cli::workspace::ReviewAction::Timeline { repo, id }
+                }
+                PatchReviewAction::Readiness { repo, id } => {
+                    crate::cli::workspace::ReviewAction::Readiness { repo, id }
+                }
+                PatchReviewAction::Conflicts { repo, id } => {
+                    crate::cli::workspace::ReviewAction::Conflicts { repo, id }
+                }
+                PatchReviewAction::SuggestReviewers { repo, id } => {
+                    crate::cli::workspace::ReviewAction::SuggestReviewers { repo, id }
+                }
+                PatchReviewAction::RequestReviewers {
+                    repo,
+                    id,
+                    add,
+                    remove,
+                } => crate::cli::workspace::ReviewAction::RequestReviewers {
+                    repo,
+                    id,
+                    add,
+                    remove,
+                },
+                PatchReviewAction::ResolveThread {
+                    repo,
+                    id,
+                    comment_id,
+                    reopen,
+                } => crate::cli::workspace::ReviewAction::ResolveThread {
+                    repo,
+                    id,
+                    comment_id,
+                    reopen,
+                },
+                PatchReviewAction::ApplySuggestion {
+                    repo,
+                    id,
+                    comment_id,
+                } => crate::cli::workspace::ReviewAction::ApplySuggestion {
+                    repo,
+                    id,
+                    comment_id,
+                },
+                PatchReviewAction::AutoMerge {
+                    repo,
+                    id,
+                    disable,
+                    strategy,
+                } => crate::cli::workspace::ReviewAction::AutoMerge {
+                    repo,
+                    id,
+                    disable,
+                    strategy,
+                },
+                PatchReviewAction::Pending { action } => match action {
+                    PendingReviewAction::Ls { repo, id } => {
+                        crate::cli::workspace::ReviewAction::PendingLs { repo, id }
+                    }
+                    PendingReviewAction::Add {
+                        repo,
+                        id,
+                        body,
+                        file,
+                        line,
+                        end_line,
+                        suggestion,
+                    } => crate::cli::workspace::ReviewAction::PendingAdd {
+                        repo,
+                        id,
+                        body,
+                        file,
+                        line,
+                        end_line,
+                        suggestion,
+                    },
+                    PendingReviewAction::Submit {
+                        repo,
+                        id,
+                        verdict,
+                        summary,
+                    } => crate::cli::workspace::ReviewAction::PendingSubmit {
+                        repo,
+                        id,
+                        verdict,
+                        summary,
+                    },
+                    PendingReviewAction::Discard { repo, id } => {
+                        crate::cli::workspace::ReviewAction::PendingDiscard { repo, id }
+                    }
+                },
+                PatchReviewAction::Submit { .. } | PatchReviewAction::ResolveConflicts { .. } => {
+                    unreachable!()
+                }
+            };
+            crate::cli::workspace::handle_review(
+                crate::cli::workspace::ReviewCmd { action },
+                cfg,
+                store,
+                bus,
+                actor,
+                json,
+            )
         }
     }
 }

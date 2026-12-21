@@ -12,6 +12,18 @@ pub use oath::client::{ClientConfig, OathSessionStore, ServerProfile};
 /// Application metadata for `veco` client configuration (`VECO_*` env vars and XDG config path).
 pub const VECO_APP: ClientApp = ClientApp::new("veco", "VECO");
 
+/// Maps an `anyhow::Error` from `oath::cli` into a typed `VecoError` preserving standard exit codes.
+pub fn from_oath_error(err: anyhow::Error) -> VecoError {
+    match oath::cli::exit_code_for_error(&err) {
+        oath::cli::EXIT_USAGE => VecoError::InvalidInput(err.to_string()),
+        oath::cli::EXIT_UNAUTHORIZED => VecoError::Unauthorized(err.to_string()),
+        oath::cli::EXIT_FORBIDDEN => VecoError::Forbidden(err.to_string()),
+        oath::cli::EXIT_NOT_FOUND => VecoError::NotFound(err.to_string()),
+        oath::cli::EXIT_CONFLICT => VecoError::Conflict(err.to_string()),
+        _ => VecoError::Internal(err.to_string()),
+    }
+}
+
 /// Resolves the client config file path (`override_path` -> `VECO_CONFIG` -> `$XDG_CONFIG_HOME/veco/config.toml` -> `$HOME/.config/veco/config.toml`).
 pub fn resolve_config_path(override_path: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = override_path {
@@ -29,7 +41,7 @@ pub fn load_client_config(path: &Path) -> Result<ClientConfig> {
 
 /// Saves the client configuration atomically (`0600` in a `0700` dir), preserving symlinks.
 pub fn save_client_config(cfg: &ClientConfig, path: &Path) -> Result<()> {
-    cfg.save(path)
+    cfg.save_for(VECO_APP, path)
         .map_err(|e| VecoError::Internal(e.to_string()))
 }
 
@@ -166,9 +178,11 @@ mod tests {
 
         let loaded = load_client_config(&link_cfg).unwrap();
         assert_eq!(loaded.default_server.as_deref(), Some("prod"));
-        assert_eq!(
-            loaded.servers["prod"].resolved_token().unwrap().as_deref(),
-            Some("tok123")
+        assert!(
+            loaded.servers["prod"].token.is_none(),
+            "inline tokens must never be persisted to config.toml"
         );
+        let raw = fs::read_to_string(&real_cfg).unwrap();
+        assert!(!raw.contains("tok123"));
     }
 }

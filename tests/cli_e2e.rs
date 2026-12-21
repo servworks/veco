@@ -72,19 +72,24 @@ fn cli_binary_full_workflow_json_and_exit_codes() {
     );
     assert!(ok);
 
-    let (ok, _, out, _) = run_veco(
+    let (ok, _, out, err) = run_veco(
         &repos,
         &state,
         &[
-            "token", "create", "--user", "alice", "--name", "cli", "--scopes", "admin", "--json",
+            "auth", "token", "create", "--pat", "--user", "alice", "--name", "cli", "--scopes",
+            "admin", "--json",
         ],
     );
-    assert!(ok);
+    assert!(ok, "stderr: {err}");
     let tok: Value = serde_json::from_str(&out).unwrap();
     assert!(tok["token"].as_str().unwrap().starts_with("veco_"));
 
     // 2. Folder + Repo create + clone + push + git browse commands.
-    let (ok, _, _, _) = run_veco(&repos, &state, &["folder", "mkdir", "acme/sub", "--json"]);
+    let (ok, _, _, _) = run_veco(
+        &repos,
+        &state,
+        &["repo", "folder", "mkdir", "acme/sub", "--json"],
+    );
     assert!(ok);
 
     let (ok, _, out, err) = run_veco(
@@ -149,7 +154,11 @@ fn cli_binary_full_workflow_json_and_exit_codes() {
         .unwrap();
 
     // Browse tree, blob, log, search, release, wiki.
-    let (ok, _, out, _) = run_veco(&repos, &state, &["tree", "acme/sub/proj", "--json"]);
+    let (ok, _, out, _) = run_veco(
+        &repos,
+        &state,
+        &["repo", "git", "tree", "acme/sub/proj", "--json"],
+    );
     assert!(ok);
     let tree: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(tree[0]["name"], "hello.rs");
@@ -157,13 +166,17 @@ fn cli_binary_full_workflow_json_and_exit_codes() {
     let (ok, _, out, _) = run_veco(
         &repos,
         &state,
-        &["blob", "acme/sub/proj", "hello.rs", "--json"],
+        &["repo", "git", "blob", "acme/sub/proj", "hello.rs", "--json"],
     );
     assert!(ok);
     let blob: Value = serde_json::from_str(&out).unwrap();
     assert!(blob["text"].as_str().unwrap().contains("hello veco"));
 
-    let (ok, _, out, _) = run_veco(&repos, &state, &["search", "hello veco", "--json"]);
+    let (ok, _, out, _) = run_veco(
+        &repos,
+        &state,
+        &["workspace", "search", "hello veco", "--json"],
+    );
     assert!(ok);
     let hits: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(hits.as_array().unwrap().len(), 1);
@@ -172,6 +185,7 @@ fn cli_binary_full_workflow_json_and_exit_codes() {
         &repos,
         &state,
         &[
+            "repo",
             "release",
             "create",
             "acme/sub/proj",
@@ -189,6 +203,7 @@ fn cli_binary_full_workflow_json_and_exit_codes() {
         &repos,
         &state,
         &[
+            "repo",
             "wiki",
             "save",
             "acme/sub/proj",
@@ -201,7 +216,7 @@ fn cli_binary_full_workflow_json_and_exit_codes() {
     let (ok, _, out, _) = run_veco(
         &repos,
         &state,
-        &["wiki", "get", "acme/sub/proj", "Home", "--json"],
+        &["repo", "wiki", "get", "acme/sub/proj", "Home", "--json"],
     );
     assert!(ok);
     let wiki: Value = serde_json::from_str(&out).unwrap();
@@ -212,6 +227,7 @@ fn cli_binary_full_workflow_json_and_exit_codes() {
         &repos,
         &state,
         &[
+            "user",
             "acl",
             "check",
             "bob",
@@ -228,6 +244,7 @@ fn cli_binary_full_workflow_json_and_exit_codes() {
         &repos,
         &state,
         &[
+            "user",
             "acl",
             "check",
             "bob",
@@ -263,31 +280,27 @@ fn cli_binary_full_workflow_json_and_exit_codes() {
     let (ok, _, out, _) = run_veco(
         &repos,
         &state,
-        &["rad", "publish", "acme/sub/proj", "--json"],
+        &["repo", "rad", "publish", "acme/sub/proj", "--json"],
     );
     assert!(ok);
     let pub_rec: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(pub_rec["radicle"]["published"], true);
 
     // 5. Trash, purge without --confirm fails (exit 2), restore works.
-    let (ok, _, out, _) = run_veco(
-        &repos,
-        &state,
-        &["repo", "trash", "acme/sub/proj", "--json"],
-    );
+    let (ok, _, out, _) = run_veco(&repos, &state, &["repo", "rm", "acme/sub/proj", "--json"]);
     assert!(ok);
     let trashed: Value = serde_json::from_str(&out).unwrap();
     let tid = trashed["id"].as_str().unwrap();
 
-    let (ok, code, _, _) = run_veco(&repos, &state, &["repo", "purge", tid, "--json"]);
+    let (ok, code, _, _) = run_veco(&repos, &state, &["repo", "trash", "purge", tid, "--json"]);
     assert!(!ok);
     assert_eq!(code, 2, "purge without --confirm must exit with code 2");
 
-    let (ok, _, _, _) = run_veco(&repos, &state, &["repo", "restore", tid, "--json"]);
+    let (ok, _, _, _) = run_veco(&repos, &state, &["repo", "trash", "restore", tid, "--json"]);
     assert!(ok);
 
     // 6. Doctor, stats, gc, fsck, verified backup.
-    let (ok, _, out, _) = run_veco(&repos, &state, &["doctor", "--json"]);
+    let (ok, _, out, _) = run_veco(&repos, &state, &["admin", "doctor", "--json"]);
     assert!(ok);
     let doc: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(doc["ok"], true);
@@ -296,7 +309,13 @@ fn cli_binary_full_workflow_json_and_exit_codes() {
     let (ok, _, out, _) = run_veco(
         &repos,
         &state,
-        &["maint", "backup", backup_path.to_str().unwrap(), "--json"],
+        &[
+            "admin",
+            "maint",
+            "backup",
+            backup_path.to_str().unwrap(),
+            "--json",
+        ],
     );
     assert!(ok);
     let bkp: Value = serde_json::from_str(&out).unwrap();

@@ -329,13 +329,18 @@ fn fetch_heads_into(
 ) -> Result<()> {
     let mut cmd = Command::new("git");
     strip_sensitive_env(&mut cmd);
-    if use_ssh_env && !allow_local_remotes {
+    if use_ssh_env {
         cmd.args([
             "-c",
-            "protocol.file.allow=never",
+            "http.followRedirects=false",
+            "-c",
+            "protocol.http.allow=never",
             "-c",
             "protocol.ext.allow=never",
         ]);
+        if !allow_local_remotes {
+            cmd.args(["-c", "protocol.file.allow=never"]);
+        }
     } else {
         cmd.args(["-c", "protocol.ext.allow=never"]);
     }
@@ -375,13 +380,18 @@ fn push_branch(
 ) -> Result<()> {
     let mut cmd = Command::new("git");
     strip_sensitive_env(&mut cmd);
-    if use_ssh_env && !allow_local_remotes {
+    if use_ssh_env {
         cmd.args([
             "-c",
-            "protocol.file.allow=never",
+            "http.followRedirects=false",
+            "-c",
+            "protocol.http.allow=never",
             "-c",
             "protocol.ext.allow=never",
         ]);
+        if !allow_local_remotes {
+            cmd.args(["-c", "protocol.file.allow=never"]);
+        }
     } else {
         cmd.args(["-c", "protocol.ext.allow=never"]);
     }

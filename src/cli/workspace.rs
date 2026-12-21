@@ -29,7 +29,9 @@ use crate::review::{
     changes_since_last_review, discard_pending_comments, inspect_conflicts, list_pending_comments,
     mark_file_reviewed, merge_readiness, patch_timeline, submit_pending_review, suggest_reviewers,
 };
-use crate::social::{CreateCollectionReq, FollowKind, SocialEngine, UpdateProfileReq};
+use crate::social::{
+    CreateCollectionReq, FollowKind, SocialEngine, UpdateCollectionReq, UpdateProfileReq,
+};
 use crate::store::{DeploymentRecord, RepoRecord, StateStore};
 use crate::workspace::{
     ActivityIndexStore, ActivityKind, BulkActionKind, PersonalStateStore, PinnedItem, ResolvedPin,
@@ -104,6 +106,22 @@ pub struct WorkspaceCmd {
 /// Workspace and developer experience actions.
 #[derive(Debug, Subcommand)]
 pub enum WorkspaceAction {
+    /// Show the aggregated personal workspace dashboard.
+    Dashboard,
+    /// Show the chronological activity feed across watched repositories.
+    Feed(FeedArgs),
+    /// Manage the unified notification inbox and activity reconciliation.
+    Inbox(InboxCmd),
+    /// Show open patches awaiting review and authored by the caller.
+    ReviewQueue,
+    /// Show aggregated daily contribution heatmap across readable repositories.
+    Heatmap {
+        /// Lookback window in days.
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+    },
+    /// Search code or commit messages in parallel across repositories.
+    Search(crate::cli::git::SearchArgs),
     /// Set the watch notification preset for a repository.
     Watch {
         /// Repository path (`owner/[folder/]repo`).
@@ -172,7 +190,16 @@ pub enum WorkspaceAction {
         limit: usize,
     },
     /// List accessible template repositories.
-    Templates,
+    #[command(alias = "templates")]
+    Template,
+    /// Manage standalone code snippets.
+    Snippet(SnippetCmd),
+    /// Manage developer profiles, follows, curated collections, discovery, and endorsements.
+    Social(SocialCmd),
+    /// Repository intelligence, symbol search, release changelog, health, and ecosystem traceability.
+    Intel(IntelCmd),
+    /// Manage organizations, members, and teams.
+    Org(crate::cli::OrgCmd),
     /// Compare metadata, refs, COBs, and CI across multiple repositories.
     Compare {
         /// Repository paths to compare.
@@ -314,8 +341,60 @@ pub struct SocialCmd {
 /// Social coding actions.
 #[derive(Debug, Subcommand)]
 pub enum SocialAction {
-    /// View a developer profile, timeline, collections, endorsements, and badges.
+    /// View, edit, or link developer profiles.
     Profile {
+        /// Profile action.
+        #[command(subcommand)]
+        action: SocialProfileAction,
+    },
+    /// Manage user/organization follows.
+    Follow {
+        /// Follow action.
+        #[command(subcommand)]
+        action: SocialFollowAction,
+    },
+    /// Manage curated repository collections.
+    Collection {
+        /// Collection action.
+        #[command(subcommand)]
+        action: CollectionAction,
+    },
+    /// Discover trending public repositories and topics.
+    Trending {
+        /// Lookback window in days.
+        #[arg(long, default_value_t = 30)]
+        days: usize,
+        /// Maximum number of repositories and topics to return.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Find related public repositories for a given repository.
+    Related {
+        /// Target repository path.
+        repo: String,
+        /// Maximum number of related repositories.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Manage advisory contributor endorsements.
+    Endorse {
+        /// Endorsement action.
+        #[command(subcommand)]
+        action: SocialEndorseAction,
+    },
+    /// View advisory-only contributor reputation summary for a repository.
+    Reputation {
+        /// Repository path.
+        repo: String,
+    },
+}
+
+/// Social profile subcommands (`veco workspace social profile`).
+#[derive(Debug, Subcommand)]
+pub enum SocialProfileAction {
+    /// View a developer profile, timeline, collections, endorsements, and badges.
+    #[command(alias = "get", alias = "view")]
+    Show {
         /// Target username.
         username: String,
         /// Lookback window in days.
@@ -323,7 +402,8 @@ pub enum SocialAction {
         days: usize,
     },
     /// Update the acting user's public profile fields.
-    ProfileEdit {
+    #[command(alias = "set")]
+    Edit {
         /// Updated markdown bio.
         #[arg(long)]
         bio: Option<String>,
@@ -356,50 +436,51 @@ pub enum SocialAction {
         #[arg(long)]
         avatar: Option<String>,
     },
+}
+
+/// Social follow subcommands (`veco workspace social follow`).
+#[derive(Debug, Subcommand)]
+pub enum SocialFollowAction {
+    /// Show followers and following lists for a user.
+    #[command(alias = "list")]
+    Ls {
+        /// Target username.
+        username: String,
+    },
     /// Follow a user or organization.
-    Follow {
+    #[command(alias = "create")]
+    Add {
         /// Target kind (`user` or `org`).
         kind: String,
         /// Target username or organization name.
         target: String,
     },
     /// Unfollow a user or organization.
-    Unfollow {
+    #[command(alias = "delete", alias = "remove")]
+    Rm {
         /// Target kind (`user` or `org`).
         kind: String,
         /// Target username or organization name.
         target: String,
     },
-    /// Show followers and following lists for a user.
-    Follows {
-        /// Target username.
-        username: String,
-    },
-    /// Manage curated repository collections.
-    Collection {
-        /// Collection action.
-        #[command(subcommand)]
-        action: CollectionAction,
-    },
-    /// Discover trending public repositories and topics.
-    Trending {
-        /// Lookback window in days.
-        #[arg(long, default_value_t = 30)]
-        days: usize,
-        /// Maximum number of repositories and topics to return.
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-    },
-    /// Find related public repositories for a given repository.
-    Related {
-        /// Target repository path.
-        repo: String,
-        /// Maximum number of related repositories.
-        #[arg(long, default_value_t = 10)]
-        limit: usize,
+}
+
+/// Social endorsement subcommands (`veco workspace social endorse`).
+#[derive(Debug, Subcommand)]
+pub enum SocialEndorseAction {
+    /// List visible contributor endorsements.
+    #[command(alias = "list")]
+    Ls {
+        /// Optional target username filter.
+        #[arg(long)]
+        user: Option<String>,
+        /// Optional repository path filter.
+        #[arg(long)]
+        repo: Option<String>,
     },
     /// Record an advisory non-privilege endorsement for a contributor.
-    Endorse {
+    #[command(alias = "create")]
+    Add {
         /// Target username to endorse.
         user: String,
         /// Optional repository path scoping the endorsement.
@@ -410,20 +491,29 @@ pub enum SocialAction {
         note: Option<String>,
     },
     /// Revoke an endorsement by UUID.
-    EndorseRm {
+    #[command(alias = "delete", alias = "revoke")]
+    Rm {
         /// Endorsement UUID.
         id: Uuid,
     },
-    /// View advisory-only contributor reputation summary for a repository.
-    Reputation {
-        /// Repository path.
-        repo: String,
-    },
 }
 
-/// Curated collection subcommands (`veco social collection`).
+/// Curated collection subcommands (`veco workspace social collection`).
 #[derive(Debug, Subcommand)]
 pub enum CollectionAction {
+    /// List visible curated collections.
+    #[command(alias = "list")]
+    Ls {
+        /// Optional owner username filter.
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// Show a single curated collection by UUID or slug.
+    #[command(alias = "get", alias = "view")]
+    Show {
+        /// Collection UUID or slug.
+        id: String,
+    },
     /// Create a curated repository collection.
     Create {
         /// Human-readable collection title.
@@ -438,30 +528,54 @@ pub enum CollectionAction {
         #[arg(long)]
         private: bool,
     },
-    /// List visible curated collections.
-    Ls {
-        /// Optional owner username filter.
+    /// Update a curated repository collection.
+    Edit {
+        /// Collection UUID or slug.
+        id: String,
+        /// Updated title.
         #[arg(long)]
-        owner: Option<String>,
+        title: Option<String>,
+        /// Updated description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Set collection visibility to private.
+        #[arg(long)]
+        private: bool,
+        /// Set collection visibility to public.
+        #[arg(long, conflicts_with = "private")]
+        public: bool,
     },
+    /// Delete a curated collection by UUID or slug.
+    #[command(alias = "delete")]
+    Rm {
+        /// Collection UUID or slug.
+        id: String,
+    },
+    /// Manage repositories inside a curated collection.
+    Repo {
+        /// Collection repository action.
+        #[command(subcommand)]
+        action: CollectionRepoAction,
+    },
+}
+
+/// Collection repository membership actions.
+#[derive(Debug, Subcommand)]
+pub enum CollectionRepoAction {
     /// Add a repository to a curated collection.
-    AddRepo {
+    Add {
         /// Collection UUID.
         id: Uuid,
         /// Repository path.
         repo: String,
     },
     /// Remove a repository from a curated collection.
-    RmRepo {
+    #[command(alias = "delete", alias = "remove")]
+    Rm {
         /// Collection UUID.
         id: Uuid,
         /// Repository path or UUID.
         repo: String,
-    },
-    /// Delete a curated collection by UUID or slug.
-    Rm {
-        /// Collection UUID or slug.
-        id: String,
     },
 }
 
@@ -469,7 +583,7 @@ pub enum CollectionAction {
 // Snippets CLI
 // -----------------------------------------------------------------------------
 
-/// Standalone code snippets (gists) command (`veco snippet`).
+/// Standalone code snippets (gists) command (`veco workspace snippet`).
 #[derive(Debug, Args)]
 pub struct SnippetCmd {
     /// Snippet subcommand.
@@ -481,13 +595,15 @@ pub struct SnippetCmd {
 #[derive(Debug, Subcommand)]
 pub enum SnippetAction {
     /// List visible code snippets.
+    #[command(alias = "list")]
     Ls {
         /// Optional owner username filter.
         #[arg(long)]
         owner: Option<String>,
     },
     /// View a code snippet by UUID.
-    Get {
+    #[command(alias = "get", alias = "view")]
+    Show {
         /// Snippet UUID.
         id: Uuid,
     },
@@ -505,7 +621,25 @@ pub enum SnippetAction {
         #[arg(long)]
         private: bool,
     },
+    /// Edit a standalone code snippet.
+    Edit {
+        /// Snippet UUID.
+        id: Uuid,
+        /// Optional updated title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional updated description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Optional replacement filename.
+        #[arg(long)]
+        file: Option<String>,
+        /// Optional replacement content.
+        #[arg(long)]
+        content: Option<String>,
+    },
     /// Delete a code snippet by UUID.
+    #[command(alias = "delete")]
     Rm {
         /// Snippet UUID.
         id: Uuid,
@@ -792,28 +926,11 @@ pub enum IntelAction {
         #[arg(long)]
         rev: Option<String>,
     },
-    /// List recorded deployments for a repository (optionally filtered by revision/commit).
-    Deployments {
-        /// Repository path.
-        repo: String,
-        /// Optional revision or commit SHA filter.
-        #[arg(long)]
-        rev: Option<String>,
-    },
-    /// Record a deployment event for a repository commit.
-    RecordDeployment {
-        /// Repository path.
-        repo: String,
-        /// Target environment name (e.g. `production`, `staging`).
-        env: String,
-        /// Deployed commit SHA.
-        commit: String,
-        /// Deployment status (`pending`, `in_progress`, `success`, `failure`, `rolled_back`).
-        #[arg(long, default_value = "success")]
-        status: String,
-        /// Optional deployment URL.
-        #[arg(long)]
-        url: Option<String>,
+    /// Manage deployment records for a repository.
+    Deployment {
+        /// Deployment action.
+        #[command(subcommand)]
+        action: IntelDeploymentAction,
     },
     /// Discover published artifacts for a commit or tag from manual links and Bank.
     Artifacts {
@@ -830,6 +947,35 @@ pub enum IntelAction {
     RadAvailability {
         /// Repository path.
         repo: String,
+    },
+}
+
+/// Deployment record subcommands (`veco workspace intel deployment`).
+#[derive(Debug, Subcommand)]
+pub enum IntelDeploymentAction {
+    /// List recorded deployments for a repository.
+    #[command(alias = "list")]
+    Ls {
+        /// Repository path.
+        repo: String,
+        /// Optional revision or commit SHA filter.
+        #[arg(long)]
+        rev: Option<String>,
+    },
+    /// Record a deployment event for a repository commit.
+    Record {
+        /// Repository path.
+        repo: String,
+        /// Target environment name (e.g. `production`, `staging`).
+        env: String,
+        /// Deployed commit SHA.
+        commit: String,
+        /// Deployment status (`pending`, `in_progress`, `success`, `failure`, `rolled_back`).
+        #[arg(long, default_value = "success")]
+        status: String,
+        /// Optional deployment URL.
+        #[arg(long = "deploy-url", value_name = "URL")]
+        deploy_url: Option<String>,
     },
 }
 
@@ -1026,7 +1172,7 @@ pub fn handle_inbox(
 }
 
 /// Handles `veco workspace ...`.
-pub fn handle_workspace(
+pub async fn handle_workspace(
     cmd: WorkspaceCmd,
     cfg: &VecoConfig,
     store: &StateStore,
@@ -1036,6 +1182,65 @@ pub fn handle_workspace(
 ) -> Result<()> {
     let principal = resolve_actor_principal(store, actor)?;
     match cmd.action {
+        WorkspaceAction::Dashboard => handle_dashboard(cfg, store, actor, json),
+        WorkspaceAction::Feed(args) => handle_feed(args, cfg, store, actor, json),
+        WorkspaceAction::Inbox(inbox_cmd) => handle_inbox(inbox_cmd, cfg, store, actor, json),
+        WorkspaceAction::ReviewQueue => {
+            let rq = WorkspaceEngine::review_queue(cfg, store, &principal)?;
+            if json {
+                return emit_json(&rq);
+            }
+            println!(
+                "awaiting_review={} authored={}",
+                rq.awaiting_my_review.len(),
+                rq.authored_by_me.len()
+            );
+            for item in &rq.awaiting_my_review {
+                println!(
+                    "  [review]   {} !{} {} (approvals={})",
+                    item.repo_path, item.number, item.title, item.approvals
+                );
+            }
+            for item in &rq.authored_by_me {
+                println!(
+                    "  [authored] {} !{} {} (approvals={})",
+                    item.repo_path, item.number, item.title, item.approvals
+                );
+            }
+            Ok(())
+        }
+        WorkspaceAction::Heatmap { days } => {
+            let visible = WorkspaceEngine::visible_repos_map(cfg, store, &principal)?;
+            let mut dailies = Vec::new();
+            for rec in visible.values() {
+                if let Ok(rp) = RepoPath::parse(&rec.path) {
+                    let bare = rp.bare_disk_path(&cfg.repos_dir);
+                    if bare.exists()
+                        && let Ok(pulse) = crate::git::read::build_repo_pulse(&bare, None, days)
+                    {
+                        dailies.push(pulse.daily);
+                    }
+                }
+            }
+            let hm = crate::git::read::aggregate_activity_heatmap(
+                principal.username().map(ToOwned::to_owned),
+                days,
+                &dailies,
+            );
+            if json {
+                return emit_json(&hm);
+            }
+            println!(
+                "heatmap: total={} days={} repos={} streak={}",
+                hm.total_commits, hm.days, hm.repo_count, hm.current_streak
+            );
+            Ok(())
+        }
+        WorkspaceAction::Search(args) => crate::cli::git::handle_search(args, cfg, store, json),
+        WorkspaceAction::Snippet(snippet_cmd) => handle_snippet(snippet_cmd, store, actor, json),
+        WorkspaceAction::Social(social_cmd) => handle_social(social_cmd, cfg, store, actor, json),
+        WorkspaceAction::Intel(intel_cmd) => handle_intel(intel_cmd, cfg, store, actor, json).await,
+        WorkspaceAction::Org(org_cmd) => crate::cli::handle_org(org_cmd, store, json),
         WorkspaceAction::Watch { repo, preset } => {
             let username = require_username(&principal)?;
             let rec = resolve_repo_record(store, &repo)?;
@@ -1403,7 +1608,7 @@ pub fn handle_workspace(
             }
             Ok(())
         }
-        WorkspaceAction::Templates => {
+        WorkspaceAction::Template => {
             let visible = WorkspaceEngine::visible_repos_map(cfg, store, &principal)?;
             let mut templates: Vec<RepoRecord> =
                 visible.into_values().filter(|r| r.is_template).collect();
@@ -1473,149 +1678,195 @@ pub fn handle_social(
 ) -> Result<()> {
     let principal = resolve_actor_principal(store, actor)?;
     match cmd.action {
-        SocialAction::Profile { username, days } => {
-            let prof = SocialEngine::developer_profile(cfg, store, &principal, &username, days)?;
-            if json {
-                return emit_json(&prof);
+        SocialAction::Profile { action } => match action {
+            SocialProfileAction::Show { username, days } => {
+                let prof =
+                    SocialEngine::developer_profile(cfg, store, &principal, &username, days)?;
+                if json {
+                    return emit_json(&prof);
+                }
+                println!("{} ({})", prof.user.username, prof.user.display_name);
+                if !prof.user.bio.is_empty() {
+                    println!("bio:        {}", prof.user.bio);
+                }
+                if let Some(ref loc) = prof.user.location {
+                    println!("location:   {loc}");
+                }
+                if let Some(ref web) = prof.user.website {
+                    println!("website:    {web}");
+                }
+                if let Some(ref st) = prof.user.status_text {
+                    println!("status:     {st}");
+                }
+                println!(
+                    "social:     followers={} following={} collections={} endorsements={}",
+                    prof.followers_count,
+                    prof.following_count,
+                    prof.collections.len(),
+                    prof.endorsements.len()
+                );
+                println!(
+                    "activity:   commits={} issues={} patches={} merged={} reviews={}",
+                    prof.summary.commits,
+                    prof.summary.issues,
+                    prof.summary.patches,
+                    prof.summary.merged_patches,
+                    prof.summary.reviews
+                );
+                if !prof.badges.is_empty() {
+                    let labels: Vec<&str> = prof.badges.iter().map(|b| b.label.as_str()).collect();
+                    println!("badges:     {}", labels.join(", "));
+                }
+                Ok(())
             }
-            println!("{} ({})", prof.user.username, prof.user.display_name);
-            if !prof.user.bio.is_empty() {
-                println!("bio:        {}", prof.user.bio);
+            SocialProfileAction::Edit {
+                bio,
+                location,
+                website,
+                pronouns,
+                status,
+            } => {
+                let username = require_username(&principal)?;
+                let updated = SocialEngine::update_profile(
+                    store,
+                    username,
+                    UpdateProfileReq {
+                        display_name: None,
+                        bio,
+                        location,
+                        website,
+                        pronouns,
+                        status_text: status,
+                        avatar_url: None,
+                        links: None,
+                    },
+                )?;
+                if json {
+                    return emit_json(&updated);
+                }
+                println!("updated profile for {}", updated.username);
+                Ok(())
             }
-            if let Some(ref loc) = prof.user.location {
-                println!("location:   {loc}");
-            }
-            if let Some(ref web) = prof.user.website {
-                println!("website:    {web}");
-            }
-            if let Some(ref st) = prof.user.status_text {
-                println!("status:     {st}");
-            }
-            println!(
-                "social:     followers={} following={} collections={} endorsements={}",
-                prof.followers_count,
-                prof.following_count,
-                prof.collections.len(),
-                prof.endorsements.len()
-            );
-            println!(
-                "activity:   commits={} issues={} patches={} merged={} reviews={}",
-                prof.summary.commits,
-                prof.summary.issues,
-                prof.summary.patches,
-                prof.summary.merged_patches,
-                prof.summary.reviews
-            );
-            if !prof.badges.is_empty() {
-                let labels: Vec<&str> = prof.badges.iter().map(|b| b.label.as_str()).collect();
-                println!("badges:     {}", labels.join(", "));
-            }
-            Ok(())
-        }
-        SocialAction::ProfileEdit {
-            bio,
-            location,
-            website,
-            pronouns,
-            status,
-        } => {
-            let username = require_username(&principal)?;
-            let updated = SocialEngine::update_profile(
-                store,
+            SocialProfileAction::GateLink {
                 username,
-                UpdateProfileReq {
-                    display_name: None,
-                    bio,
-                    location,
-                    website,
-                    pronouns,
-                    status_text: status,
-                    avatar_url: None,
-                    links: None,
-                },
-            )?;
-            if json {
-                return emit_json(&updated);
+                subject,
+                display_name,
+                email,
+                avatar,
+            } => {
+                let updated = GateIntegration::link_gate_profile(
+                    store,
+                    &username,
+                    &subject,
+                    display_name.as_deref(),
+                    email.as_deref(),
+                    avatar.as_deref(),
+                )?;
+                if json {
+                    return emit_json(&updated);
+                }
+                println!(
+                    "linked gate subject {} -> {}",
+                    updated.gate_subject.as_deref().unwrap_or(""),
+                    updated.username
+                );
+                Ok(())
             }
-            println!("updated profile for {}", updated.username);
-            Ok(())
-        }
-        SocialAction::GateLink {
-            username,
-            subject,
-            display_name,
-            email,
-            avatar,
-        } => {
-            let updated = GateIntegration::link_gate_profile(
-                store,
-                &username,
-                &subject,
-                display_name.as_deref(),
-                email.as_deref(),
-                avatar.as_deref(),
-            )?;
-            if json {
-                return emit_json(&updated);
+        },
+        SocialAction::Follow { action } => match action {
+            SocialFollowAction::Ls { username } => {
+                let followers = SocialEngine::list_followers(store, FollowKind::User, &username)?;
+                let following = SocialEngine::list_following(store, &username)?;
+                if json {
+                    return emit_json(&json!({
+                        "username": username,
+                        "followers": followers,
+                        "following": following,
+                    }));
+                }
+                println!(
+                    "{}: {} follower(s), {} following",
+                    username,
+                    followers.len(),
+                    following.len()
+                );
+                for f in &followers {
+                    println!("  follower:  {}", f.follower);
+                }
+                for f in &following {
+                    println!("  following: {:?}:{}", f.target_kind, f.target);
+                }
+                Ok(())
             }
-            println!(
-                "linked gate subject {} -> {}",
-                updated.gate_subject.as_deref().unwrap_or(""),
-                updated.username
-            );
-            Ok(())
-        }
-        SocialAction::Follow { kind, target } => {
-            let username = require_username(&principal)?;
-            let edge = SocialEngine::follow(store, username, FollowKind::parse(&kind)?, &target)?;
-            if json {
-                return emit_json(&edge);
+            SocialFollowAction::Add { kind, target } => {
+                let username = require_username(&principal)?;
+                let edge =
+                    SocialEngine::follow(store, username, FollowKind::parse(&kind)?, &target)?;
+                if json {
+                    return emit_json(&edge);
+                }
+                println!(
+                    "{} now follows {:?}:{}",
+                    edge.follower, edge.target_kind, edge.target
+                );
+                Ok(())
             }
-            println!(
-                "{} now follows {:?}:{}",
-                edge.follower, edge.target_kind, edge.target
-            );
-            Ok(())
-        }
-        SocialAction::Unfollow { kind, target } => {
-            let username = require_username(&principal)?;
-            let parsed_kind = FollowKind::parse(&kind)?;
-            let removed = SocialEngine::unfollow(store, username, parsed_kind, &target)?;
-            if json {
-                return emit_json(&json!({
-                    "unfollowed": removed,
-                    "target_kind": parsed_kind,
-                    "target": target,
-                }));
+            SocialFollowAction::Rm { kind, target } => {
+                let username = require_username(&principal)?;
+                let parsed_kind = FollowKind::parse(&kind)?;
+                let removed = SocialEngine::unfollow(store, username, parsed_kind, &target)?;
+                if json {
+                    return emit_json(&json!({
+                        "unfollowed": removed,
+                        "target_kind": parsed_kind,
+                        "target": target,
+                    }));
+                }
+                println!("unfollowed {kind}:{target} (existed={removed})");
+                Ok(())
             }
-            println!("unfollowed {kind}:{target} (existed={removed})");
-            Ok(())
-        }
-        SocialAction::Follows { username } => {
-            let followers = SocialEngine::list_followers(store, FollowKind::User, &username)?;
-            let following = SocialEngine::list_following(store, &username)?;
-            if json {
-                return emit_json(&json!({
-                    "username": username,
-                    "followers": followers,
-                    "following": following,
-                }));
-            }
-            println!(
-                "{}: {} follower(s), {} following",
-                username,
-                followers.len(),
-                following.len()
-            );
-            for f in &followers {
-                println!("  follower:  {}", f.follower);
-            }
-            for f in &following {
-                println!("  following: {:?}:{}", f.target_kind, f.target);
-            }
-            Ok(())
-        }
+        },
         SocialAction::Collection { action } => match action {
+            CollectionAction::Ls { owner } => {
+                let list =
+                    SocialEngine::list_collections(cfg, store, &principal, owner.as_deref())?;
+                if json {
+                    return emit_json(&list);
+                }
+                for c in list {
+                    println!(
+                        "{}  {}/{:<18}  public={:<5}  repos={}  {}",
+                        c.id,
+                        c.owner,
+                        c.slug,
+                        c.public,
+                        c.repos.len(),
+                        c.title
+                    );
+                }
+                Ok(())
+            }
+            CollectionAction::Show { id } => {
+                let col = SocialEngine::get_collection(
+                    cfg,
+                    store,
+                    &principal,
+                    principal.username(),
+                    &id,
+                )?;
+                if json {
+                    return emit_json(&col);
+                }
+                println!(
+                    "{}/{} ({}) public={} repos={}",
+                    col.owner,
+                    col.slug,
+                    col.id,
+                    col.public,
+                    col.repos.len()
+                );
+                Ok(())
+            }
             CollectionAction::Create {
                 title,
                 slug,
@@ -1647,70 +1898,38 @@ pub fn handle_social(
                 );
                 Ok(())
             }
-            CollectionAction::Ls { owner } => {
-                let list =
-                    SocialEngine::list_collections(cfg, store, &principal, owner.as_deref())?;
-                if json {
-                    return emit_json(&list);
-                }
-                for c in list {
-                    println!(
-                        "{}  {}/{:<18}  public={:<5}  repos={}  {}",
-                        c.id,
-                        c.owner,
-                        c.slug,
-                        c.public,
-                        c.repos.len(),
-                        c.title
-                    );
-                }
-                Ok(())
-            }
-            CollectionAction::AddRepo { id, repo } => {
+            CollectionAction::Edit {
+                id,
+                title,
+                description,
+                private,
+                public,
+            } => {
                 let username = require_username(&principal)?;
-                let rec = resolve_repo_record(store, &repo)?;
-                let col = SocialEngine::add_repo_to_collection(
-                    store,
-                    username,
-                    principal.is_admin(),
-                    id,
-                    rec.uuid,
-                )?;
-                if json {
-                    return emit_json(&col);
-                }
-                println!(
-                    "added {} to collection {}/{} ({} repos)",
-                    rec.path,
-                    col.owner,
-                    col.slug,
-                    col.repo_uuids.len()
-                );
-                Ok(())
-            }
-            CollectionAction::RmRepo { id, repo } => {
-                let username = require_username(&principal)?;
-                let repo_uuid = match Uuid::parse_str(repo.trim()) {
-                    Ok(u) => u,
-                    Err(_) => resolve_repo_record(store, &repo)?.uuid,
+                let pub_opt = if private {
+                    Some(false)
+                } else if public {
+                    Some(true)
+                } else {
+                    None
                 };
-                let col = SocialEngine::remove_repo_from_collection(
+                let col = SocialEngine::update_collection(
                     store,
                     username,
                     principal.is_admin(),
-                    id,
-                    repo_uuid,
+                    &id,
+                    Some(username),
+                    UpdateCollectionReq {
+                        title,
+                        description,
+                        public: pub_opt,
+                        repo_uuids: None,
+                    },
                 )?;
                 if json {
                     return emit_json(&col);
                 }
-                println!(
-                    "removed {} from collection {}/{} ({} repos)",
-                    repo,
-                    col.owner,
-                    col.slug,
-                    col.repo_uuids.len()
-                );
+                println!("updated collection {}/{} ({})", col.owner, col.slug, col.id);
                 Ok(())
             }
             CollectionAction::Rm { id } => {
@@ -1731,6 +1950,55 @@ pub fn handle_social(
                 );
                 Ok(())
             }
+            CollectionAction::Repo { action } => match action {
+                CollectionRepoAction::Add { id, repo } => {
+                    let username = require_username(&principal)?;
+                    let rec = resolve_repo_record(store, &repo)?;
+                    let col = SocialEngine::add_repo_to_collection(
+                        store,
+                        username,
+                        principal.is_admin(),
+                        id,
+                        rec.uuid,
+                    )?;
+                    if json {
+                        return emit_json(&col);
+                    }
+                    println!(
+                        "added {} to collection {}/{} ({} repos)",
+                        rec.path,
+                        col.owner,
+                        col.slug,
+                        col.repo_uuids.len()
+                    );
+                    Ok(())
+                }
+                CollectionRepoAction::Rm { id, repo } => {
+                    let username = require_username(&principal)?;
+                    let repo_uuid = match Uuid::parse_str(repo.trim()) {
+                        Ok(u) => u,
+                        Err(_) => resolve_repo_record(store, &repo)?.uuid,
+                    };
+                    let col = SocialEngine::remove_repo_from_collection(
+                        store,
+                        username,
+                        principal.is_admin(),
+                        id,
+                        repo_uuid,
+                    )?;
+                    if json {
+                        return emit_json(&col);
+                    }
+                    println!(
+                        "removed {} from collection {}/{} ({} repos)",
+                        repo,
+                        col.owner,
+                        col.slug,
+                        col.repo_uuids.len()
+                    );
+                    Ok(())
+                }
+            },
         },
         SocialAction::Trending { days, limit } => {
             let rep = SocialEngine::trending(cfg, store, &principal, days, limit)?;
@@ -1775,34 +2043,52 @@ pub fn handle_social(
             }
             Ok(())
         }
-        SocialAction::Endorse { user, repo, note } => {
-            let username = require_username(&principal)?;
-            let repo_uuid = match repo {
-                Some(ref r) => Some(resolve_repo_record(store, r)?.uuid),
-                None => None,
-            };
-            let rec = SocialEngine::endorse_contributor(
-                store,
-                username,
-                &user,
-                repo_uuid,
-                note.as_deref().unwrap_or(""),
-            )?;
-            if json {
-                return emit_json(&rec);
+        SocialAction::Endorse { action } => match action {
+            SocialEndorseAction::Ls { user, repo } => {
+                let repo_uuid = match repo {
+                    Some(ref r) => Some(resolve_repo_record(store, r)?.uuid),
+                    None => None,
+                };
+                let list =
+                    SocialEngine::list_endorsements(store, user.as_deref(), repo_uuid, false)?;
+                if json {
+                    return emit_json(&list);
+                }
+                for e in list {
+                    println!("{}  {} -> {}  {}", e.id, e.from_user, e.to_user, e.note);
+                }
+                Ok(())
             }
-            println!("endorsed {} -> {} ({})", rec.from_user, rec.to_user, rec.id);
-            Ok(())
-        }
-        SocialAction::EndorseRm { id } => {
-            let username = require_username(&principal)?;
-            let rec = SocialEngine::revoke_endorsement(store, username, principal.is_admin(), id)?;
-            if json {
-                return emit_json(&rec);
+            SocialEndorseAction::Add { user, repo, note } => {
+                let username = require_username(&principal)?;
+                let repo_uuid = match repo {
+                    Some(ref r) => Some(resolve_repo_record(store, r)?.uuid),
+                    None => None,
+                };
+                let rec = SocialEngine::endorse_contributor(
+                    store,
+                    username,
+                    &user,
+                    repo_uuid,
+                    note.as_deref().unwrap_or(""),
+                )?;
+                if json {
+                    return emit_json(&rec);
+                }
+                println!("endorsed {} -> {} ({})", rec.from_user, rec.to_user, rec.id);
+                Ok(())
             }
-            println!("revoked endorsement {}", rec.id);
-            Ok(())
-        }
+            SocialEndorseAction::Rm { id } => {
+                let username = require_username(&principal)?;
+                let rec =
+                    SocialEngine::revoke_endorsement(store, username, principal.is_admin(), id)?;
+                if json {
+                    return emit_json(&rec);
+                }
+                println!("revoked endorsement {}", rec.id);
+                Ok(())
+            }
+        },
         SocialAction::Reputation { repo } => {
             let rp = RepoPath::parse(&repo)?;
             let rep = SocialEngine::repo_reputation(cfg, store, &principal, &rp)?;
@@ -1851,7 +2137,7 @@ pub fn handle_snippet(cmd: SnippetCmd, store: &StateStore, actor: &str, json: bo
             }
             Ok(())
         }
-        SnippetAction::Get { id } => {
+        SnippetAction::Show { id } => {
             let s = SnippetStore::get_visible(store, &principal, id)?;
             if json {
                 return emit_json(&s);
@@ -1860,6 +2146,29 @@ pub fn handle_snippet(cmd: SnippetCmd, store: &StateStore, actor: &str, json: bo
             for f in &s.files {
                 println!("\n--- {} ---\n{}", f.filename, f.content);
             }
+            Ok(())
+        }
+        SnippetAction::Edit {
+            id,
+            title,
+            description,
+            file,
+            content,
+        } => {
+            let files = match (file, content) {
+                (Some(filename), Some(text)) => Some(vec![SnippetFile {
+                    filename,
+                    content: text,
+                    language: None,
+                }]),
+                _ => None,
+            };
+            let updated =
+                SnippetStore::update(store, &principal, id, title, description, None, files)?;
+            if json {
+                return emit_json(&updated);
+            }
+            println!("updated snippet {} ({})", updated.title, updated.id);
             Ok(())
         }
         SnippetAction::Create {
@@ -2584,68 +2893,70 @@ pub async fn handle_intel(
             );
             Ok(())
         }
-        IntelAction::Deployments { repo, rev } => {
-            let rp = RepoPath::parse(&repo)?.parent_repo();
-            let bare = rp.bare_disk_path(&cfg.repos_dir);
-            let commit_filter = rev.as_deref().map(|r| {
-                open_gix(&bare)
-                    .ok()
-                    .and_then(|g| resolve_commit_oid(&g, Some(r)).ok().flatten())
-                    .map(|oid| oid.to_string())
-                    .unwrap_or_else(|| r.to_string())
-            });
-            let list = CastIntegration::list_deployments(store, &rp, commit_filter.as_deref())?;
-            if json {
-                return emit_json(&list);
+        IntelAction::Deployment { action } => match action {
+            IntelDeploymentAction::Ls { repo, rev } => {
+                let rp = RepoPath::parse(&repo)?.parent_repo();
+                let bare = rp.bare_disk_path(&cfg.repos_dir);
+                let commit_filter = rev.as_deref().map(|r| {
+                    open_gix(&bare)
+                        .ok()
+                        .and_then(|g| resolve_commit_oid(&g, Some(r)).ok().flatten())
+                        .map(|oid| oid.to_string())
+                        .unwrap_or_else(|| r.to_string())
+                });
+                let list = CastIntegration::list_deployments(store, &rp, commit_filter.as_deref())?;
+                if json {
+                    return emit_json(&list);
+                }
+                for d in list {
+                    println!(
+                        "{}  {:<12}  {:<11}  {}  by={}  {}",
+                        d.deployed_at.to_rfc3339(),
+                        d.environment,
+                        d.status,
+                        short_sha(&d.commit_oid),
+                        d.actor,
+                        d.url.as_deref().unwrap_or("")
+                    );
+                }
+                Ok(())
             }
-            for d in list {
+            IntelDeploymentAction::Record {
+                repo,
+                env,
+                commit,
+                status,
+                deploy_url,
+            } => {
+                let rp = RepoPath::parse(&repo)?;
+                let rec = CastIntegration::record_deployment(
+                    store,
+                    &rp,
+                    DeploymentRecord {
+                        id: String::new(),
+                        environment: env,
+                        commit_oid: commit,
+                        ref_name: None,
+                        status,
+                        url: deploy_url,
+                        actor: actor.to_string(),
+                        cast_run_id: None,
+                        deployed_at: Utc::now(),
+                    },
+                )?;
+                if json {
+                    return emit_json(&rec);
+                }
                 println!(
-                    "{}  {:<12}  {:<11}  {}  by={}  {}",
-                    d.deployed_at.to_rfc3339(),
-                    d.environment,
-                    d.status,
-                    short_sha(&d.commit_oid),
-                    d.actor,
-                    d.url.as_deref().unwrap_or("")
+                    "recorded deployment {} ({} @ {} = {})",
+                    rec.id,
+                    rec.environment,
+                    short_sha(&rec.commit_oid),
+                    rec.status
                 );
+                Ok(())
             }
-            Ok(())
-        }
-        IntelAction::RecordDeployment {
-            repo,
-            env,
-            commit,
-            status,
-            url,
-        } => {
-            let rp = RepoPath::parse(&repo)?;
-            let rec = CastIntegration::record_deployment(
-                store,
-                &rp,
-                DeploymentRecord {
-                    id: String::new(),
-                    environment: env,
-                    commit_oid: commit,
-                    ref_name: None,
-                    status,
-                    url,
-                    actor: actor.to_string(),
-                    cast_run_id: None,
-                    deployed_at: Utc::now(),
-                },
-            )?;
-            if json {
-                return emit_json(&rec);
-            }
-            println!(
-                "recorded deployment {} ({} @ {} = {})",
-                rec.id,
-                rec.environment,
-                short_sha(&rec.commit_oid),
-                rec.status
-            );
-            Ok(())
-        }
+        },
         IntelAction::Artifacts { repo, rev, tag } => {
             let rp = RepoPath::parse(&repo)?.parent_repo();
             let bare = rp.bare_disk_path(&cfg.repos_dir);
@@ -2756,6 +3067,30 @@ pub async fn remote_inbox(client: &RemoteClient, action: &InboxAction) -> Result
 /// Dispatches `veco workspace ...` over HTTP.
 pub async fn remote_workspace(client: &RemoteClient, action: &WorkspaceAction) -> Result<Value> {
     match action {
+        WorkspaceAction::Dashboard => remote_dashboard(client).await,
+        WorkspaceAction::Feed(args) => remote_feed(client, args).await,
+        WorkspaceAction::Inbox(cmd) => remote_inbox(client, &cmd.action).await,
+        WorkspaceAction::ReviewQueue => client.get_json("/api/v1/veco/review-queue").await,
+        WorkspaceAction::Heatmap { days } => {
+            client
+                .get_json(&format!("/api/v1/veco/activity/heatmap?days={days}"))
+                .await
+        }
+        WorkspaceAction::Search(args) => {
+            client
+                .search(
+                    &args.query,
+                    args.repo.as_deref(),
+                    args.commits,
+                    args.regex,
+                    args.limit,
+                )
+                .await
+        }
+        WorkspaceAction::Snippet(cmd) => remote_snippet(client, &cmd.action).await,
+        WorkspaceAction::Social(cmd) => remote_social(client, &cmd.action).await,
+        WorkspaceAction::Intel(cmd) => remote_intel(client, &cmd.action).await,
+        WorkspaceAction::Org(cmd) => client.exec_org(&cmd.action).await,
         WorkspaceAction::Watch { repo, preset } => {
             client
                 .post_json(
@@ -2914,7 +3249,7 @@ pub async fn remote_workspace(client: &RemoteClient, action: &WorkspaceAction) -
             }
             client.get_json(&qs).await
         }
-        WorkspaceAction::Templates => client.get_json("/api/v1/veco/templates").await,
+        WorkspaceAction::Template => client.get_json("/api/v1/veco/templates").await,
         WorkspaceAction::Compare { repos } => {
             client
                 .post_json("/api/v1/veco/repos/compare", &json!({ "repos": repos }))
@@ -2941,93 +3276,111 @@ pub async fn remote_workspace(client: &RemoteClient, action: &WorkspaceAction) -
     }
 }
 
-/// Dispatches `veco social ...` over HTTP.
+/// Dispatches `veco workspace social ...` over HTTP.
 pub async fn remote_social(client: &RemoteClient, action: &SocialAction) -> Result<Value> {
     match action {
-        SocialAction::Profile { username, days } => {
-            client
-                .get_json(&format!(
-                    "/api/v1/veco/users/{}/profile?days={days}",
-                    url_encode(username)
-                ))
-                .await
-        }
-        SocialAction::ProfileEdit {
-            bio,
-            location,
-            website,
-            pronouns,
-            status,
-        } => {
-            let whoami = client.get_json("/api/v1/veco/whoami").await?;
-            let username = whoami
-                .get("username")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    VecoError::Unauthorized("authenticated user required to edit profile".into())
-                })?;
-            client
-                .patch_json(
-                    &format!("/api/v1/veco/users/{}/profile", url_encode(username)),
-                    &json!({
-                        "bio": bio,
-                        "location": location,
-                        "website": website,
-                        "pronouns": pronouns,
-                        "status_text": status,
-                    }),
-                )
-                .await
-        }
-        SocialAction::GateLink {
-            username,
-            subject,
-            display_name,
-            email,
-            avatar,
-        } => {
-            client
-                .post_json(
-                    &format!("/api/v1/veco/users/{}/gate-link", url_encode(username)),
-                    &json!({
-                        "gate_subject": subject,
-                        "display_name": display_name,
-                        "email": email,
-                        "avatar_url": avatar,
-                    }),
-                )
-                .await
-        }
-        SocialAction::Follow { kind, target } => {
-            client
-                .post_json(
-                    &format!(
+        SocialAction::Profile { action } => match action {
+            SocialProfileAction::Show { username, days } => {
+                client
+                    .get_json(&format!(
+                        "/api/v1/veco/users/{}/profile?days={days}",
+                        url_encode(username)
+                    ))
+                    .await
+            }
+            SocialProfileAction::Edit {
+                bio,
+                location,
+                website,
+                pronouns,
+                status,
+            } => {
+                let whoami = client.get_json("/api/v1/veco/whoami").await?;
+                let username = whoami
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        VecoError::Unauthorized(
+                            "authenticated user required to edit profile".into(),
+                        )
+                    })?;
+                client
+                    .patch_json(
+                        &format!("/api/v1/veco/users/{}/profile", url_encode(username)),
+                        &json!({
+                            "bio": bio,
+                            "location": location,
+                            "website": website,
+                            "pronouns": pronouns,
+                            "status_text": status,
+                        }),
+                    )
+                    .await
+            }
+            SocialProfileAction::GateLink {
+                username,
+                subject,
+                display_name,
+                email,
+                avatar,
+            } => {
+                client
+                    .post_json(
+                        &format!("/api/v1/veco/users/{}/gate-link", url_encode(username)),
+                        &json!({
+                            "gate_subject": subject,
+                            "display_name": display_name,
+                            "email": email,
+                            "avatar_url": avatar,
+                        }),
+                    )
+                    .await
+            }
+        },
+        SocialAction::Follow { action } => match action {
+            SocialFollowAction::Ls { username } => {
+                client
+                    .get_json(&format!(
+                        "/api/v1/veco/users/{}/follows",
+                        url_encode(username)
+                    ))
+                    .await
+            }
+            SocialFollowAction::Add { kind, target } => {
+                client
+                    .post_json(
+                        &format!(
+                            "/api/v1/veco/follow/{}/{}",
+                            url_encode(kind),
+                            url_encode(target)
+                        ),
+                        &json!({}),
+                    )
+                    .await
+            }
+            SocialFollowAction::Rm { kind, target } => {
+                client
+                    .delete_json(&format!(
                         "/api/v1/veco/follow/{}/{}",
                         url_encode(kind),
                         url_encode(target)
-                    ),
-                    &json!({}),
-                )
-                .await
-        }
-        SocialAction::Unfollow { kind, target } => {
-            client
-                .delete_json(&format!(
-                    "/api/v1/veco/follow/{}/{}",
-                    url_encode(kind),
-                    url_encode(target)
-                ))
-                .await
-        }
-        SocialAction::Follows { username } => {
-            client
-                .get_json(&format!(
-                    "/api/v1/veco/users/{}/follows",
-                    url_encode(username)
-                ))
-                .await
-        }
+                    ))
+                    .await
+            }
+        },
         SocialAction::Collection { action } => match action {
+            CollectionAction::Ls { owner } => {
+                let path = match owner {
+                    Some(o) => format!("/api/v1/veco/collections?owner={}", url_encode(o)),
+                    None => "/api/v1/veco/collections".to_string(),
+                };
+                client.get_json(&path).await
+            }
+            CollectionAction::Show { id } => {
+                client
+                    .get_json(&format!("/api/v1/veco/collections/{}", url_encode(id)))
+                    .await
+            }
             CollectionAction::Create {
                 title,
                 slug,
@@ -3052,26 +3405,28 @@ pub async fn remote_social(client: &RemoteClient, action: &SocialAction) -> Resu
                     )
                     .await
             }
-            CollectionAction::Ls { owner } => {
-                let path = match owner {
-                    Some(o) => format!("/api/v1/veco/collections?owner={}", url_encode(o)),
-                    None => "/api/v1/veco/collections".to_string(),
+            CollectionAction::Edit {
+                id,
+                title,
+                description,
+                private,
+                public,
+            } => {
+                let pub_opt = if *private {
+                    Some(false)
+                } else if *public {
+                    Some(true)
+                } else {
+                    None
                 };
-                client.get_json(&path).await
-            }
-            CollectionAction::AddRepo { id, repo } => {
                 client
-                    .post_json(
-                        &format!("/api/v1/veco/collections/{id}/repos"),
-                        &json!({ "repo": repo }),
-                    )
-                    .await
-            }
-            CollectionAction::RmRepo { id, repo } => {
-                client
-                    .delete_json_with_body(
-                        &format!("/api/v1/veco/collections/{id}/repos"),
-                        &json!({ "repo": repo }),
+                    .patch_json(
+                        &format!("/api/v1/veco/collections/{}", url_encode(id)),
+                        &json!({
+                            "title": title,
+                            "description": description,
+                            "public": pub_opt,
+                        }),
                     )
                     .await
             }
@@ -3080,6 +3435,24 @@ pub async fn remote_social(client: &RemoteClient, action: &SocialAction) -> Resu
                     .delete_json(&format!("/api/v1/veco/collections/{}", url_encode(id)))
                     .await
             }
+            CollectionAction::Repo { action } => match action {
+                CollectionRepoAction::Add { id, repo } => {
+                    client
+                        .post_json(
+                            &format!("/api/v1/veco/collections/{id}/repos"),
+                            &json!({ "repo": repo }),
+                        )
+                        .await
+                }
+                CollectionRepoAction::Rm { id, repo } => {
+                    client
+                        .delete_json_with_body(
+                            &format!("/api/v1/veco/collections/{id}/repos"),
+                            &json!({ "repo": repo }),
+                        )
+                        .await
+                }
+            },
         },
         SocialAction::Trending { days, limit } => {
             client
@@ -3093,23 +3466,38 @@ pub async fn remote_social(client: &RemoteClient, action: &SocialAction) -> Resu
                 .get_json(&format!("/api/v1/veco/repo/{repo}/-/related?limit={limit}"))
                 .await
         }
-        SocialAction::Endorse { user, repo, note } => {
-            client
-                .post_json(
-                    "/api/v1/veco/endorsements",
-                    &json!({
-                        "to_user": user,
-                        "repo": repo,
-                        "note": note.as_deref().unwrap_or(""),
-                    }),
-                )
-                .await
-        }
-        SocialAction::EndorseRm { id } => {
-            client
-                .delete_json(&format!("/api/v1/veco/endorsements/{id}"))
-                .await
-        }
+        SocialAction::Endorse { action } => match action {
+            SocialEndorseAction::Ls { user, repo } => {
+                let mut qs = "/api/v1/veco/endorsements?".to_string();
+                if let Some(u) = user {
+                    qs.push_str(&format!("user={}&", url_encode(u)));
+                }
+                if let Some(r) = repo {
+                    qs.push_str(&format!("repo={}&", url_encode(r)));
+                }
+                client.get_json(qs.trim_end_matches(['?', '&'])).await
+            }
+            SocialEndorseAction::Add { user, repo, note } => {
+                client
+                    .post_json(
+                        "/api/v1/veco/endorsements",
+                        &json!({
+                            "to_user": user,
+                            "repo": repo,
+                            "note": note.as_deref().unwrap_or(""),
+                        }),
+                    )
+                    .await
+            }
+            SocialEndorseAction::Rm { id } => {
+                client
+                    .delete_json(&format!(
+                        "/api/v1/veco/endorsements/{}",
+                        url_encode(&id.to_string())
+                    ))
+                    .await
+            }
+        },
         SocialAction::Reputation { repo } => {
             client
                 .get_json(&format!("/api/v1/veco/repo/{repo}/-/reputation"))
@@ -3118,7 +3506,7 @@ pub async fn remote_social(client: &RemoteClient, action: &SocialAction) -> Resu
     }
 }
 
-/// Dispatches `veco snippet ...` over HTTP.
+/// Dispatches `veco workspace snippet ...` over HTTP.
 pub async fn remote_snippet(client: &RemoteClient, action: &SnippetAction) -> Result<Value> {
     match action {
         SnippetAction::Ls { owner } => {
@@ -3128,9 +3516,12 @@ pub async fn remote_snippet(client: &RemoteClient, action: &SnippetAction) -> Re
             };
             client.get_json(&path).await
         }
-        SnippetAction::Get { id } => {
+        SnippetAction::Show { id } => {
             client
-                .get_json(&format!("/api/v1/veco/snippets/{id}"))
+                .get_json(&format!(
+                    "/api/v1/veco/snippets/{}",
+                    url_encode(&id.to_string())
+                ))
                 .await
         }
         SnippetAction::Create {
@@ -3154,9 +3545,36 @@ pub async fn remote_snippet(client: &RemoteClient, action: &SnippetAction) -> Re
                 )
                 .await
         }
+        SnippetAction::Edit {
+            id,
+            title,
+            description,
+            file,
+            content,
+        } => {
+            let mut body = serde_json::Map::new();
+            if let Some(t) = title {
+                body.insert("title".into(), json!(t));
+            }
+            if let Some(d) = description {
+                body.insert("description".into(), json!(d));
+            }
+            if let (Some(f), Some(c)) = (file, content) {
+                body.insert("files".into(), json!([{ "filename": f, "content": c }]));
+            }
+            client
+                .patch_json(
+                    &format!("/api/v1/veco/snippets/{}", url_encode(&id.to_string())),
+                    &Value::Object(body),
+                )
+                .await
+        }
         SnippetAction::Rm { id } => {
             client
-                .delete_json(&format!("/api/v1/veco/snippets/{id}"))
+                .delete_json(&format!(
+                    "/api/v1/veco/snippets/{}",
+                    url_encode(&id.to_string())
+                ))
                 .await
         }
     }
@@ -3457,32 +3875,34 @@ pub async fn remote_intel(client: &RemoteClient, action: &IntelAction) -> Result
             }
             client.get_json(&qs).await
         }
-        IntelAction::Deployments { repo, rev } => {
-            let mut qs = format!("/api/v1/veco/repo/{repo}/-/deployments");
-            if let Some(r) = rev {
-                qs.push_str(&format!("?rev={}", url_encode(r)));
+        IntelAction::Deployment { action } => match action {
+            IntelDeploymentAction::Ls { repo, rev } => {
+                let mut qs = format!("/api/v1/veco/repo/{repo}/-/deployments");
+                if let Some(r) = rev {
+                    qs.push_str(&format!("?rev={}", url_encode(r)));
+                }
+                client.get_json(&qs).await
             }
-            client.get_json(&qs).await
-        }
-        IntelAction::RecordDeployment {
-            repo,
-            env,
-            commit,
-            status,
-            url,
-        } => {
-            client
-                .post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/deployments"),
-                    &json!({
-                        "environment": env,
-                        "commit_oid": commit,
-                        "status": status,
-                        "url": url,
-                    }),
-                )
-                .await
-        }
+            IntelDeploymentAction::Record {
+                repo,
+                env,
+                commit,
+                status,
+                deploy_url,
+            } => {
+                client
+                    .post_json(
+                        &format!("/api/v1/veco/repo/{repo}/-/deployments"),
+                        &json!({
+                            "environment": env,
+                            "commit_oid": commit,
+                            "status": status,
+                            "url": deploy_url,
+                        }),
+                    )
+                    .await
+            }
+        },
         IntelAction::Artifacts { repo, rev, tag } => {
             let mut qs = format!("/api/v1/veco/repo/{repo}/-/artifacts?");
             if let Some(r) = rev {

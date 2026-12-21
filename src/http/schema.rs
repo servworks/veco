@@ -11,6 +11,28 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({ "get": { "summary": "Prometheus text exposition metrics" } }),
         ),
         (
+            "/api/v1/schema",
+            json!({ "get": { "summary": "OpenAPI 3.1 schema document" } }),
+        ),
+        (
+            "/api/v1/tokens",
+            json!({
+                "get": { "summary": "List JWT ledger entries (admin or own)" },
+                "post": { "summary": "Mint a post-quantum JWT token (admin)" }
+            }),
+        ),
+        (
+            "/api/v1/tokens/{jti}",
+            json!({
+                "get": { "summary": "Show JWT ledger entry by JTI" },
+                "delete": { "summary": "Revoke JWT by JTI" }
+            }),
+        ),
+        (
+            "/api/v1/tokens/{jti}/rotate",
+            json!({ "post": { "summary": "Rotate JWT by JTI and revoke previous token" } }),
+        ),
+        (
             "/api/v1/veco/health",
             json!({ "get": { "summary": "Server health and Radicle node status" } }),
         ),
@@ -68,6 +90,18 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({ "delete": { "summary": "Delete user SSH key" } }),
         ),
         (
+            "/api/v1/veco/users/{username}/gpg",
+            json!({
+                "get": { "summary": "List user GPG public keys" },
+                "post": { "summary": "Add GPG public key for user" },
+                "delete": { "summary": "Delete user GPG public key by query id" }
+            }),
+        ),
+        (
+            "/api/v1/veco/users/{username}/gpg/{id}",
+            json!({ "delete": { "summary": "Delete user GPG public key" } }),
+        ),
+        (
             "/api/v1/veco/ssh-keys/{id}",
             json!({ "delete": { "summary": "Delete SSH key by UUID or fingerprint" } }),
         ),
@@ -97,6 +131,7 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             "/api/v1/veco/orgs/{name}",
             json!({
                 "get": { "summary": "Get organization details" },
+                "patch": { "summary": "Update organization metadata (owner or admin)" },
                 "delete": { "summary": "Delete organization (admin)" }
             }),
         ),
@@ -160,6 +195,18 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({ "post": { "summary": "Evaluate ACL authorization decision" } }),
         ),
         (
+            "/api/v1/veco/acl/effective",
+            json!({ "post": { "summary": "List effective permissions across standard actions" } }),
+        ),
+        (
+            "/api/v1/veco/acl/grant",
+            json!({ "post": { "summary": "Add or update an ACL rule (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/acl/revoke",
+            json!({ "post": { "summary": "Remove an ACL rule by ID (admin)" } }),
+        ),
+        (
             "/api/v1/veco/acl/policy",
             json!({
                 "get": { "summary": "Get active policy.toml (admin)" },
@@ -167,8 +214,40 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             }),
         ),
         (
+            "/api/v1/veco/acl/policy/validate",
+            json!({ "post": { "summary": "Validate candidate or active policy.toml (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/acl/policy/diff",
+            json!({ "post": { "summary": "Diff candidate policy.toml against active policy (admin)" } }),
+        ),
+        (
             "/api/v1/veco/acl/audit",
             json!({ "get": { "summary": "Query authorization audit log (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/maint/gc",
+            json!({ "post": { "summary": "Run git gc across one repo (repo:admin) or all repos (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/maint/fsck",
+            json!({ "post": { "summary": "Run git fsck across one repo (repo:admin) or all repos (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/maint/commit-graph",
+            json!({ "post": { "summary": "Rebuild commit-graph across one repo (repo:admin) or all repos (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/maint/stats",
+            json!({ "get": { "summary": "Compute storage and usage statistics (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/maint/trash-prune",
+            json!({ "post": { "summary": "Prune expired trash entries (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/maint/backup",
+            json!({ "post": { "summary": "Create and verify server backup archive (admin)" } }),
         ),
         (
             "/api/v1/veco/search",
@@ -193,6 +272,14 @@ pub fn build_openapi_schema(domain: &str) -> Value {
         (
             "/api/v1/veco/mirrors",
             json!({ "get": { "summary": "List mirrors across authorized repositories" } }),
+        ),
+        (
+            "/api/v1/veco/mirrors/probe",
+            json!({ "post": { "summary": "Probe reachability of a remote Git mirror URL (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/webhooks/replay",
+            json!({ "post": { "summary": "Replay a previously logged webhook delivery by UUID" } }),
         ),
         (
             "/api/v1/veco/doctor",
@@ -393,7 +480,7 @@ pub fn build_openapi_schema(domain: &str) -> Value {
                 },
                 "post": {
                     "summary": "Repository POST operations",
-                    "description": "file, branch, tag, release, releases/links, wiki, deploy-keys, settings, template, mv, fork, sync-fork, star, watch, watch/preset, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, patches/stack, patches/reviewers, patches/resolve-thread, patches/review-file, patches/pending, patches/pending/submit, patches/pending/discard, patches/apply-suggestion, patches/resolve-conflicts, patches/auto-merge, patches/queue, patches/queue/process, patches/queue/dequeue, rad/publish, rad/unpublish, rad/sync, rad/delegates, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status, deployments"
+                    "description": "file, branch, tag, release, release/edit, releases/links, wiki, deploy-keys, settings, template, mv, fork, sync-fork, star, watch, watch/preset, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, patches/stack, patches/reviewers, patches/resolve-thread, patches/review-file, patches/pending, patches/pending/submit, patches/pending/discard, patches/apply-suggestion, patches/resolve-conflicts, patches/auto-merge, patches/queue, patches/queue/process, patches/queue/dequeue, rad/publish, rad/unpublish, rad/sync, rad/delegates, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status, deployments"
                 },
                 "delete": {
                     "summary": "Repository DELETE operations",

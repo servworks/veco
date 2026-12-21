@@ -10,16 +10,136 @@ use crate::error::{Result, VecoError};
 use crate::git::RepoManager;
 use crate::git::archive::{ArchiveFormat, build_archive_bytes};
 use crate::git::read::{
-    blame_file, compare_revs, diff_revs, get_commit_detail, list_branches, list_commits, list_tags,
-    list_tree, read_blob,
+    blame_file, build_commit_graph, build_repo_pulse, build_treemap_with_registry, compare_revs,
+    diff_revs, get_commit_detail, list_branches, list_commits, list_tags, list_tree, read_blob,
 };
 use crate::git::search::{SearchOptions, SearchTarget, search_repos};
 use crate::git::write::{
-    CommitAuthor, create_branch, create_release, create_tag, delete_branch, delete_release,
-    delete_tag, edit_release, list_releases, wiki_delete, wiki_get, wiki_list, wiki_save,
+    CommitAuthor, FileWriteRequest, create_branch, create_release, create_tag, delete_branch,
+    delete_file_in_bare_repo, delete_release, delete_tag, edit_release, list_releases, wiki_delete,
+    wiki_get, wiki_list, wiki_save, write_file_in_bare_repo,
 };
 use crate::path::RepoPath;
 use crate::store::StateStore;
+
+/// Repository Git inspection command (`veco repo git`).
+#[derive(Debug, Args)]
+pub struct RepoGitCmd {
+    /// Git inspection action.
+    #[command(subcommand)]
+    pub action: RepoGitAction,
+}
+
+/// Repository Git inspection actions.
+#[derive(Debug, Subcommand)]
+pub enum RepoGitAction {
+    /// List directory entries in a repository tree.
+    Tree(TreeArgs),
+    /// Read a file blob from a repository.
+    Blob(BlobArgs),
+    /// Show commit history.
+    Log(LogArgs),
+    /// Show commit details and diff.
+    Commit(CommitArgs),
+    /// Show file diffs between two revisions.
+    Diff(RevPairArgs),
+    /// Compare two revisions (ahead/behind commits and diff).
+    Compare(RevPairArgs),
+    /// Show line-by-line blame for a file.
+    Blame(BlameArgs),
+    /// Export a repository snapshot as `.tar.gz` or `.zip`.
+    Archive(ArchiveArgs),
+    /// Verify the cryptographic signature on a commit.
+    Verify {
+        /// Repository path.
+        repo: String,
+        /// Commit revision or SHA (defaults to `HEAD`).
+        #[arg(long)]
+        rev: Option<String>,
+    },
+    /// Show commit graph with parent/lane topology.
+    Graph {
+        /// Repository path.
+        repo: String,
+        /// Starting revision (defaults to `HEAD`).
+        #[arg(long)]
+        rev: Option<String>,
+        /// Maximum number of commits.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Optional revset filter.
+        #[arg(long)]
+        revset: Option<String>,
+    },
+    /// Compute repository directory/language treemap breakdown.
+    Treemap {
+        /// Repository path.
+        repo: String,
+        /// Revision (defaults to `HEAD`).
+        #[arg(long)]
+        rev: Option<String>,
+    },
+    /// Compute repository commit pulse over a lookback window.
+    Pulse {
+        /// Repository path.
+        repo: String,
+        /// Revision (defaults to `HEAD`).
+        #[arg(long)]
+        rev: Option<String>,
+        /// Lookback window in days.
+        #[arg(long, default_value_t = 90)]
+        days: u32,
+    },
+}
+
+/// Bare-repository file write/delete command (`veco repo file`).
+#[derive(Debug, Args)]
+pub struct RepoFileCmd {
+    /// File mutation action.
+    #[command(subcommand)]
+    pub action: RepoFileAction,
+}
+
+/// Bare-repository file mutation actions.
+#[derive(Debug, Subcommand)]
+pub enum RepoFileAction {
+    /// Create or update a file directly in a repository branch.
+    #[command(alias = "write", alias = "put")]
+    Set {
+        /// Repository path.
+        repo: String,
+        /// Target branch name.
+        #[arg(long, default_value = "main")]
+        branch: String,
+        /// Repository-relative file path.
+        path: String,
+        /// File content string (or `@<local-file>` to read from disk).
+        content: String,
+        /// Commit message.
+        #[arg(long, default_value = "update file")]
+        message: String,
+        /// Optional expected previous branch tip OID for CAS protection.
+        #[arg(long)]
+        expected_old_oid: Option<String>,
+        /// Optional file mode (`100644` or `100755`).
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Delete a file directly from a repository branch.
+    #[command(alias = "delete")]
+    Rm {
+        /// Repository path.
+        repo: String,
+        /// Target branch name.
+        #[arg(long, default_value = "main")]
+        branch: String,
+        /// Repository-relative file path.
+        path: String,
+        /// Commit message.
+        #[arg(long, default_value = "delete file")]
+        message: String,
+    },
+}
 
 /// Tree listing arguments.
 #[derive(Debug, Args)]
@@ -127,7 +247,8 @@ pub enum BranchAction {
         target: String,
     },
     /// Delete a branch.
-    Delete {
+    #[command(alias = "delete")]
+    Rm {
         /// Repository path.
         repo: String,
         /// Branch name to delete.
@@ -165,7 +286,8 @@ pub enum TagAction {
         message: Option<String>,
     },
     /// Delete a tag.
-    Delete {
+    #[command(alias = "delete")]
+    Rm {
         /// Repository path.
         repo: String,
         /// Tag name.
@@ -182,8 +304,8 @@ pub struct ArchiveArgs {
     #[arg(long)]
     pub rev: Option<String>,
     /// Format (`tar.gz` or `zip`).
-    #[arg(long, default_value = "tar.gz")]
-    pub format: String,
+    #[arg(long = "archive-format", default_value = "tar.gz")]
+    pub archive_format: String,
     /// Output file path.
     #[arg(short, long)]
     pub output: PathBuf,
@@ -288,8 +410,8 @@ pub enum ReleaseLinkAction {
         #[arg(long)]
         name: String,
         /// External download URL (e.g. in `bank`).
-        #[arg(long)]
-        url: String,
+        #[arg(long = "asset-url", value_name = "URL")]
+        asset_url: String,
         /// Optional hex SHA-256 digest.
         #[arg(long)]
         sha256: Option<String>,
@@ -331,6 +453,7 @@ pub enum WikiAction {
         repo: String,
     },
     /// Read a wiki page by slug.
+    #[command(alias = "show")]
     Get {
         /// Repository path.
         repo: String,
@@ -338,6 +461,7 @@ pub enum WikiAction {
         slug: String,
     },
     /// Create or update a wiki page.
+    #[command(alias = "set")]
     Save {
         /// Repository path.
         repo: String,
@@ -705,7 +829,7 @@ pub fn handle_branch(cmd: BranchCmd, cfg: &VecoConfig, json: bool) -> Result<()>
             }
             Ok(())
         }
-        BranchAction::Delete { repo, name } => {
+        BranchAction::Rm { repo, name } => {
             let disk = bare_path(cfg, &repo)?;
             delete_branch(&disk, &name)?;
             if json {
@@ -768,7 +892,7 @@ pub fn handle_tag(cmd: TagCmd, cfg: &VecoConfig, actor: &str, json: bool) -> Res
             }
             Ok(())
         }
-        TagAction::Delete { repo, name } => {
+        TagAction::Rm { repo, name } => {
             let disk = bare_path(cfg, &repo)?;
             delete_tag(&disk, &name)?;
             if json {
@@ -791,7 +915,7 @@ pub fn handle_archive(args: ArchiveArgs, cfg: &VecoConfig, json: bool) -> Result
     if !disk.exists() {
         return Err(VecoError::NotFound(format!("repository not found: {rp}")));
     }
-    let format = ArchiveFormat::parse(&args.format)?;
+    let format = ArchiveFormat::parse(&args.archive_format)?;
     let bytes = build_archive_bytes(&disk, args.rev.as_deref(), rp.name().as_str(), format)?;
     fs::write(&args.output, &bytes)?;
     if json {
@@ -988,7 +1112,7 @@ pub fn handle_release(
                 repo,
                 tag,
                 name,
-                url,
+                asset_url,
                 sha256,
                 size,
                 content_type,
@@ -996,7 +1120,7 @@ pub fn handle_release(
             } => {
                 let rp = RepoPath::parse(&repo)?;
                 let disk = bare_path(cfg, &repo)?;
-                crate::git::write::validate_release_link_url(&url)?;
+                crate::git::write::validate_release_link_url(&asset_url)?;
                 if !list_releases(&disk)?.iter().any(|r| r.tag == tag) {
                     return Err(VecoError::NotFound(format!("release not found: {tag}")));
                 }
@@ -1006,7 +1130,7 @@ pub fn handle_release(
                 let link = crate::store::ReleaseAssetLink {
                     tag: tag.clone(),
                     name: name.trim().to_string(),
-                    url: url.trim().to_string(),
+                    url: asset_url.trim().to_string(),
                     sha256: sha256.map(|s| s.trim().to_ascii_lowercase()),
                     size,
                     content_type,
@@ -1143,6 +1267,163 @@ pub fn handle_wiki(
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
                 println!("deleted wiki page {slug}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Handles `veco repo git ...` in local mode.
+pub fn handle_repo_git(
+    cmd: RepoGitCmd,
+    cfg: &VecoConfig,
+    store: &StateStore,
+    json: bool,
+) -> Result<()> {
+    match cmd.action {
+        RepoGitAction::Tree(args) => handle_tree(args, cfg, json),
+        RepoGitAction::Blob(args) => handle_blob(args, cfg, json),
+        RepoGitAction::Log(args) => handle_log(args, cfg, json),
+        RepoGitAction::Commit(args) => handle_commit(args, cfg, store, json),
+        RepoGitAction::Diff(args) => handle_diff(args, cfg, json),
+        RepoGitAction::Compare(args) => handle_compare(args, cfg, json),
+        RepoGitAction::Blame(args) => handle_blame(args, cfg, json),
+        RepoGitAction::Archive(args) => handle_archive(args, cfg, json),
+        RepoGitAction::Verify { repo, rev } => {
+            let disk = bare_path(cfg, &repo)?;
+            let sig = crate::git::verify::verify_commit_at_rev(
+                &disk,
+                rev.as_deref().unwrap_or("HEAD"),
+                store,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&sig)?);
+            } else {
+                println!(
+                    "verified={} format={} signer={} reason={}",
+                    sig.verified,
+                    sig.format,
+                    sig.signer.as_deref().unwrap_or("-"),
+                    sig.reason
+                );
+            }
+            Ok(())
+        }
+        RepoGitAction::Graph {
+            repo,
+            rev,
+            limit,
+            revset,
+        } => {
+            let disk = bare_path(cfg, &repo)?;
+            let graph = build_commit_graph(&disk, rev.as_deref(), limit, revset.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&graph)?);
+            } else {
+                for node in &graph.commits {
+                    println!("{}  {}  {}", node.short_sha, node.author, node.subject);
+                }
+            }
+            Ok(())
+        }
+        RepoGitAction::Treemap { repo, rev } => {
+            let disk = bare_path(cfg, &repo)?;
+            let reg = crate::git::lang::LanguageRegistry::load(&cfg.state_dir)?;
+            let tm = build_treemap_with_registry(&disk, rev.as_deref(), &reg)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tm)?);
+            } else {
+                println!(
+                    "treemap: {} ({} files, {} bytes)",
+                    tm.root.name, tm.file_count, tm.total_bytes
+                );
+            }
+            Ok(())
+        }
+        RepoGitAction::Pulse { repo, rev, days } => {
+            let disk = bare_path(cfg, &repo)?;
+            let pulse = build_repo_pulse(&disk, rev.as_deref(), days)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&pulse)?);
+            } else {
+                println!(
+                    "commits={} authors={} days={}",
+                    pulse.total_commits,
+                    pulse.authors.len(),
+                    days
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Handles `veco repo file ...` in local mode.
+pub fn handle_repo_file(cmd: RepoFileCmd, cfg: &VecoConfig, actor: &str, json: bool) -> Result<()> {
+    match cmd.action {
+        RepoFileAction::Set {
+            repo,
+            branch,
+            path,
+            content,
+            message,
+            expected_old_oid,
+            mode,
+        } => {
+            let disk = bare_path(cfg, &repo)?;
+            let bytes = if let Some(file_path) = content.strip_prefix('@') {
+                fs::read(file_path)?
+            } else {
+                content.into_bytes()
+            };
+            let res = write_file_in_bare_repo(
+                &disk,
+                &FileWriteRequest {
+                    branch,
+                    file_path: path.clone(),
+                    content: bytes,
+                    message,
+                    author: actor_author(actor),
+                    expected_old_oid,
+                    mode,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "wrote {} on {} ({})",
+                    path,
+                    res.full_ref,
+                    &res.commit_oid[..7.min(res.commit_oid.len())]
+                );
+            }
+            Ok(())
+        }
+        RepoFileAction::Rm {
+            repo,
+            branch,
+            path,
+            message,
+        } => {
+            let disk = bare_path(cfg, &repo)?;
+            let res = delete_file_in_bare_repo(
+                &disk,
+                &branch,
+                &path,
+                &message,
+                &actor_author(actor),
+                None,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "deleted {} on {} ({})",
+                    path,
+                    res.full_ref,
+                    &res.commit_oid[..7.min(res.commit_oid.len())]
+                );
             }
             Ok(())
         }

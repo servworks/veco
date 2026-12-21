@@ -280,8 +280,14 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
     );
 
     // 6. CLI login / use / whoami / ssh-key add -> same key authenticates BOTH `--ssh` AND git SSH!
-    let client_cfg = tmp.path().join("client_config.toml");
+    let xdg_cfg = tmp.path().join("xdg_config");
+    let xdg_state = tmp.path().join("xdg_state");
+    let xdg_rt = tmp.path().join("xdg_runtime");
+    let client_cfg = xdg_cfg.join("veco/config.toml");
     let login_cli = Command::new(veco_bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
         .args([
             "-f",
             client_cfg.to_str().unwrap(),
@@ -299,8 +305,21 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
         "stderr: {}",
         String::from_utf8_lossy(&login_cli.stderr)
     );
+    // Verify zero secrets were written into XDG_CONFIG_HOME!
+    let cfg_raw = fs::read_to_string(&client_cfg).unwrap();
+    assert!(
+        !cfg_raw.contains(&web_jwt),
+        "token must NEVER be written under XDG_CONFIG_HOME"
+    );
+    assert!(
+        xdg_state.join("oath/tokens.toml").exists(),
+        "token must be saved in XDG_STATE_HOME/oath/tokens.toml"
+    );
 
     let whoami_cli = Command::new(veco_bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
         .args(["-f", client_cfg.to_str().unwrap(), "whoami", "--json"])
         .output()
         .unwrap();
@@ -331,6 +350,9 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
             .success()
     );
     let add_key = Command::new(veco_bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
         .args([
             "-f",
             client_cfg.to_str().unwrap(),
@@ -353,6 +375,9 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
 
     // Exact same key authenticates `veco login ssh-profile <url> --ssh --identity <key>`.
     let ssh_login_cli = Command::new(veco_bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
         .args([
             "-f",
             client_cfg.to_str().unwrap(),
@@ -375,6 +400,9 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
     // Switch default profile via `veco use ssh-profile` and verify `veco whoami`.
     assert!(
         Command::new(veco_bin)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("XDG_RUNTIME_DIR", &xdg_rt)
             .args([
                 "-f",
                 client_cfg.to_str().unwrap(),
@@ -387,6 +415,9 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
             .success()
     );
     let whoami_ssh = Command::new(veco_bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
         .args(["-f", client_cfg.to_str().unwrap(), "whoami", "--json"])
         .output()
         .unwrap();
@@ -424,6 +455,9 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
 
     // List & revoke SSH key via CLI.
     let list_keys = Command::new(veco_bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
         .args([
             "-f",
             client_cfg.to_str().unwrap(),
@@ -438,6 +472,9 @@ async fn unified_pq_auth_web_ssh_proxy_and_cli_flows() {
     assert_eq!(listed["ssh_keys"].as_array().unwrap().len(), 1);
 
     let revoke_key = Command::new(veco_bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
         .args([
             "-f",
             client_cfg.to_str().unwrap(),

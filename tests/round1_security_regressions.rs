@@ -326,8 +326,8 @@ effect = "allow"
     srv.abort();
 }
 
-#[test]
-fn mirror_url_blocks_file_bare_paths_unsafe_schemes_and_ssrf() {
+#[tokio::test]
+async fn mirror_url_blocks_file_bare_paths_unsafe_schemes_and_ssrf() {
     let tmp = tempdir().unwrap();
     let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
     let store = StateStore::open(&cfg.state_dir).unwrap();
@@ -389,7 +389,7 @@ fn mirror_url_blocks_file_bare_paths_unsafe_schemes_and_ssrf() {
             .add_mirror(&rp, "bare", "/tmp/bare.git", MirrorDirection::Pull)
             .is_err()
     );
-    assert!(probe_remote(&cfg, "file:///etc/passwd").is_err());
+    assert!(probe_remote(&cfg, "file:///etc/passwd").await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

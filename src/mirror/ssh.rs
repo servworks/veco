@@ -4,7 +4,7 @@ use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -186,15 +186,26 @@ fn validate_mirror_host(host: &str, port: u16) -> Result<()> {
         }
         return Ok(());
     }
-    if let Ok(addrs) = (bare_host, port).to_socket_addrs() {
-        for addr in addrs {
-            if is_blocked_ssrf_ip(addr.ip()) {
-                return Err(VecoError::Forbidden(format!(
-                    "SSRF guard blocked resolved private IP {} for mirror host {}",
-                    addr.ip(),
-                    host
-                )));
-            }
+    let addrs: Vec<_> = (bare_host, port)
+        .to_socket_addrs()
+        .map_err(|e| {
+            VecoError::Forbidden(format!(
+                "SSRF guard failed to resolve mirror host {host}: {e}"
+            ))
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(VecoError::Forbidden(format!(
+            "SSRF guard resolved no addresses for mirror host {host}"
+        )));
+    }
+    for addr in addrs {
+        if is_blocked_ssrf_ip(addr.ip()) {
+            return Err(VecoError::Forbidden(format!(
+                "SSRF guard blocked resolved private IP {} for mirror host {}",
+                addr.ip(),
+                host
+            )));
         }
     }
     Ok(())
@@ -202,6 +213,12 @@ fn validate_mirror_host(host: &str, port: u16) -> Result<()> {
 
 /// Strips server secrets from child `git`/`ssh` process environments.
 pub(crate) fn strip_sensitive_env(cmd: &mut Command) {
+    cmd.env_remove("VECO_PROXY_SECRET")
+        .env_remove("VECO_CAST_TOKEN")
+        .env_remove("VECO_MUROS_TOKEN");
+}
+
+fn strip_sensitive_env_tokio(cmd: &mut tokio::process::Command) {
     cmd.env_remove("VECO_PROXY_SECRET")
         .env_remove("VECO_CAST_TOKEN")
         .env_remove("VECO_MUROS_TOKEN");
@@ -309,11 +326,12 @@ pub fn apply_ssh_env(
     allow_local_remotes: bool,
 ) -> Result<()> {
     strip_sensitive_env(cmd);
+    let lower = remote_url.to_ascii_lowercase();
     let is_local = allow_local_remotes
-        && (std::path::Path::new(remote_url).exists() || remote_url.starts_with("file://"));
+        && (std::path::Path::new(remote_url).exists() || lower.starts_with("file://"));
     if !is_local
-        && (remote_url.starts_with("ssh://")
-            || (!remote_url.starts_with("https://") && remote_url.contains('@')))
+        && (lower.starts_with("ssh://")
+            || (!lower.starts_with("https://") && remote_url.contains('@')))
     {
         let (git_ssh_cmd, sock) = prepare_mirror_ssh_env(cfg)?;
         cmd.env("GIT_SSH_COMMAND", git_ssh_cmd);
@@ -326,37 +344,84 @@ pub fn apply_ssh_env(
     Ok(())
 }
 
-/// Probes reachability and advertised ref count of a remote Git mirror URL.
-pub fn probe_remote(cfg: &VecoConfig, remote_url: &str) -> Result<ProbeReport> {
-    probe_remote_inner(cfg, remote_url, false)
+fn apply_ssh_env_tokio(
+    cmd: &mut tokio::process::Command,
+    cfg: &VecoConfig,
+    remote_url: &str,
+    allow_local_remotes: bool,
+) -> Result<()> {
+    strip_sensitive_env_tokio(cmd);
+    let lower = remote_url.to_ascii_lowercase();
+    let is_local = allow_local_remotes
+        && (std::path::Path::new(remote_url).exists() || lower.starts_with("file://"));
+    if !is_local
+        && (lower.starts_with("ssh://")
+            || (!lower.starts_with("https://") && remote_url.contains('@')))
+    {
+        let (git_ssh_cmd, sock) = prepare_mirror_ssh_env(cfg)?;
+        cmd.env("GIT_SSH_COMMAND", git_ssh_cmd);
+        cmd.env("GIT_SSH_VARIANT", "ssh");
+        if let Some(s) = sock {
+            cmd.env("SSH_AUTH_SOCK", s);
+        }
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    Ok(())
 }
 
-pub(crate) fn probe_remote_inner(
+/// Timeout enforced on `git ls-remote` mirror probes.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Probes reachability and advertised ref count of a remote Git mirror URL.
+pub async fn probe_remote(cfg: &VecoConfig, remote_url: &str) -> Result<ProbeReport> {
+    probe_remote_inner(cfg, remote_url, false).await
+}
+
+pub(crate) async fn probe_remote_inner(
     cfg: &VecoConfig,
     remote_url: &str,
     allow_local_remotes: bool,
 ) -> Result<ProbeReport> {
-    if allow_local_remotes {
-        validate_remote_url_basic(remote_url)?;
-    } else {
-        validate_remote_url(remote_url)?;
-    }
+    let url_owned = remote_url.to_string();
+    tokio::task::spawn_blocking(move || {
+        if allow_local_remotes {
+            validate_remote_url_basic(&url_owned).map(|_| ())
+        } else {
+            validate_remote_url(&url_owned)
+        }
+    })
+    .await
+    .map_err(|e| VecoError::Internal(format!("mirror URL validation task failed: {e}")))??;
+
     let start = Instant::now();
-    let mut cmd = Command::new("git");
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.kill_on_drop(true);
+    cmd.args([
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "protocol.http.allow=never",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
     if !allow_local_remotes {
-        cmd.args([
-            "-c",
-            "protocol.file.allow=never",
-            "-c",
-            "protocol.ext.allow=never",
-        ]);
-    } else {
-        cmd.args(["-c", "protocol.ext.allow=never"]);
+        cmd.args(["-c", "protocol.file.allow=never"]);
     }
     cmd.args(["ls-remote", "--heads", "--tags", "--", remote_url]);
-    apply_ssh_env(&mut cmd, cfg, remote_url, allow_local_remotes)?;
+    apply_ssh_env_tokio(&mut cmd, cfg, remote_url, allow_local_remotes)?;
 
-    let out = cmd.output()?;
+    let out = match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Ok(ProbeReport {
+                remote_url: remote_url.to_string(),
+                reachable: false,
+                latency_ms: start.elapsed().as_millis() as u64,
+                ref_count: 0,
+                error: Some("mirror probe timed out after 10s".into()),
+            });
+        }
+    };
     let latency_ms = start.elapsed().as_millis() as u64;
     if out.status.success() {
         let ref_count = String::from_utf8_lossy(&out.stdout)
