@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use chrono::{DateTime, TimeZone, Utc};
 use gix::bstr::ByteSlice;
 use gix::object::tree::EntryKind;
 use serde::{Deserialize, Serialize};
@@ -376,7 +377,49 @@ pub fn detect_primary_language(
     })
 }
 
-/// Refreshes a repository's cached primary language only when its tip OID changed.
+/// Returns the latest commit timestamp across all local branches in an open bare repository.
+pub fn detect_latest_commit_time_in_repo(
+    gix_repo: &gix::Repository,
+    default_branch: &str,
+) -> Option<DateTime<Utc>> {
+    let mut latest: Option<DateTime<Utc>> = None;
+    if let Ok(refs) = gix_repo.references()
+        && let Ok(iter) = refs.local_branches()
+    {
+        for item in iter.flatten() {
+            let mut r = item;
+            if let Ok(commit) = r.peel_to_commit()
+                && let Ok(decoded) = commit.decode()
+                && let Ok(committer) = decoded.committer()
+                && let Some(dt) = Utc.timestamp_opt(committer.seconds(), 0).single()
+            {
+                latest = Some(match latest {
+                    Some(prev) => prev.max(dt),
+                    None => dt,
+                });
+            }
+        }
+    }
+    if latest.is_some() {
+        return latest;
+    }
+    let tip_oid = resolve_commit_oid(gix_repo, Some(default_branch))
+        .ok()
+        .flatten()
+        .or_else(|| resolve_commit_oid(gix_repo, None).ok().flatten())?;
+    let commit = gix_repo.find_commit(tip_oid).ok()?;
+    let decoded = commit.decode().ok()?;
+    let committer = decoded.committer().ok()?;
+    Utc.timestamp_opt(committer.seconds(), 0).single()
+}
+
+/// Returns the latest commit timestamp across all local branches in a bare repository on disk.
+pub fn detect_latest_commit_time(bare_dir: &Path, default_branch: &str) -> Option<DateTime<Utc>> {
+    let gix_repo = open_gix(bare_dir).ok()?;
+    detect_latest_commit_time_in_repo(&gix_repo, default_branch)
+}
+
+/// Refreshes a repository's cached primary language and latest commit timestamp when changed.
 pub fn refresh_repo_language_cache_with_registry(
     cfg: &crate::config::VecoConfig,
     store: &crate::store::StateStore,
@@ -400,11 +443,21 @@ pub fn refresh_repo_language_cache_with_registry(
             .map(|o| o.to_string())
             .unwrap_or_else(|| "empty".to_string()),
     );
+    let latest_pushed_at = detect_latest_commit_time_in_repo(&gix_repo, &repo.default_branch);
     if repo.primary_language_oid.as_deref() == Some(current_key.as_str()) {
-        return Ok(repo.clone());
+        if repo.pushed_at == latest_pushed_at {
+            return Ok(repo.clone());
+        }
+        return store.set_repo_pushed_at(repo.uuid, latest_pushed_at);
     }
     let info = detect_primary_language(&bare_dir, &repo.default_branch, registry)?;
-    store.set_repo_language_cache(repo.uuid, info.language, info.color, Some(info.oid))
+    store.set_repo_language_cache(
+        repo.uuid,
+        info.language,
+        info.color,
+        Some(info.oid),
+        latest_pushed_at,
+    )
 }
 
 /// Refreshes a single repository's cached primary language using the configured registry.
@@ -417,7 +470,7 @@ pub fn refresh_repo_language_cache(
     refresh_repo_language_cache_with_registry(cfg, store, repo, &registry)
 }
 
-/// Backfills and refreshes cached primary languages across all repositories whose tip OID changed.
+/// Backfills and refreshes cached primary languages and commit timestamps across all repositories.
 pub fn refresh_all_repo_language_caches(
     cfg: &crate::config::VecoConfig,
     store: &crate::store::StateStore,
@@ -431,7 +484,8 @@ pub fn refresh_all_repo_language_caches(
     let mut updated = 0usize;
     for repo in &repos {
         if let Ok(next) = refresh_repo_language_cache_with_registry(cfg, store, repo, &registry)
-            && next.primary_language_oid != repo.primary_language_oid
+            && (next.primary_language_oid != repo.primary_language_oid
+                || next.pushed_at != repo.pushed_at)
         {
             updated += 1;
         }
@@ -470,6 +524,7 @@ mod tests {
 
         let empty_cached = refresh_repo_language_cache(&cfg, &store, &rec).unwrap();
         assert_eq!(empty_cached.primary_language, None);
+        assert_eq!(empty_cached.pushed_at, None);
         assert_eq!(
             empty_cached.primary_language_oid.as_deref(),
             Some("v2:empty")
@@ -505,7 +560,16 @@ mod tests {
             rust_cached.primary_language_oid.as_deref(),
             Some(language_cache_key(&write_res.commit_oid).as_str())
         );
+        assert!(rust_cached.pushed_at.is_some());
         assert_eq!(rust_cached.updated_at, rec.updated_at);
+
+        let silent = store
+            .update_repo_silent(rust_cached.uuid, |r| {
+                r.description = "silent check".into();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(silent.updated_at, rec.updated_at);
 
         let unchanged = refresh_all_repo_language_caches(&cfg, &store);
         assert_eq!(unchanged, 0);

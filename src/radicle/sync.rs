@@ -298,7 +298,7 @@ impl RadicleEngine {
             }
         }
 
-        self.store.update_repo(rec.uuid, |r| {
+        self.store.update_repo_silent(rec.uuid, |r| {
             r.radicle.last_sync_at = Some(Utc::now());
             Ok(())
         })?;

@@ -586,10 +586,20 @@ pub struct RepoRecord {
     /// Commit OID (or `"empty"`) for which `primary_language` was computed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_language_oid: Option<String>,
+    /// Timestamp of the latest Git commit across repository branches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_at: Option<DateTime<Utc>>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Last update timestamp.
     pub updated_at: DateTime<Utc>,
+}
+
+impl RepoRecord {
+    /// Returns the latest Git commit timestamp, falling back to `created_at` for empty repositories.
+    pub fn last_activity_at(&self) -> DateTime<Utc> {
+        self.pushed_at.unwrap_or(self.created_at)
+    }
 }
 
 /// Soft-deleted repository record stored in `state_dir/trash/<id>.json`.
@@ -1474,8 +1484,23 @@ impl StateStore {
         Ok(record)
     }
 
-    /// Updates a repository record atomically under the repository lock.
+    /// Updates a repository record atomically under the repository lock and bumps `updated_at`.
     pub fn update_repo<F>(&self, uuid: Uuid, f: F) -> Result<RepoRecord>
+    where
+        F: FnOnce(&mut RepoRecord) -> Result<()>,
+    {
+        self.update_repo_inner(uuid, f, true)
+    }
+
+    /// Updates a repository record atomically under the repository lock without bumping `updated_at`.
+    pub fn update_repo_silent<F>(&self, uuid: Uuid, f: F) -> Result<RepoRecord>
+    where
+        F: FnOnce(&mut RepoRecord) -> Result<()>,
+    {
+        self.update_repo_inner(uuid, f, false)
+    }
+
+    fn update_repo_inner<F>(&self, uuid: Uuid, f: F, touch_updated_at: bool) -> Result<RepoRecord>
     where
         F: FnOnce(&mut RepoRecord) -> Result<()>,
     {
@@ -1501,18 +1526,21 @@ impl StateStore {
                 )));
             }
         }
-        record.updated_at = Utc::now();
+        if touch_updated_at {
+            record.updated_at = Utc::now();
+        }
         write_json_atomic(&path, &record, false)?;
         Ok(record)
     }
 
-    /// Updates cached primary language fields without bumping `updated_at`.
+    /// Updates cached primary language and latest commit timestamp without bumping `updated_at`.
     pub fn set_repo_language_cache(
         &self,
         uuid: Uuid,
         language: Option<String>,
         color: Option<String>,
         oid: Option<String>,
+        pushed_at: Option<DateTime<Utc>>,
     ) -> Result<RepoRecord> {
         let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "repos"))?;
         let path = self.repo_meta_path(uuid);
@@ -1523,12 +1551,34 @@ impl StateStore {
         if record.primary_language == language
             && record.primary_language_color == color
             && record.primary_language_oid == oid
+            && record.pushed_at == pushed_at
         {
             return Ok(record);
         }
         record.primary_language = language;
         record.primary_language_color = color;
         record.primary_language_oid = oid;
+        record.pushed_at = pushed_at;
+        write_json_atomic(&path, &record, false)?;
+        Ok(record)
+    }
+
+    /// Updates cached latest commit timestamp without bumping `updated_at`.
+    pub fn set_repo_pushed_at(
+        &self,
+        uuid: Uuid,
+        pushed_at: Option<DateTime<Utc>>,
+    ) -> Result<RepoRecord> {
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "repos"))?;
+        let path = self.repo_meta_path(uuid);
+        if !path.exists() {
+            return Err(VecoError::NotFound(format!("repository not found: {uuid}")));
+        }
+        let mut record: RepoRecord = serde_json::from_slice(&fs::read(&path)?)?;
+        if record.pushed_at == pushed_at {
+            return Ok(record);
+        }
+        record.pushed_at = pushed_at;
         write_json_atomic(&path, &record, false)?;
         Ok(record)
     }
@@ -1730,6 +1780,7 @@ mod tests {
             primary_language: None,
             primary_language_color: None,
             primary_language_oid: None,
+            pushed_at: None,
             created_at: now,
             updated_at: now,
         };

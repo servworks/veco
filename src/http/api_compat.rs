@@ -10,6 +10,7 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -143,6 +144,9 @@ struct CompatRepo {
     html_url: String,
     stars_count: usize,
     watchers_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pushed_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
     owner: Value,
 }
 
@@ -163,6 +167,8 @@ fn to_compat_repo(rec: &RepoRecord, domain: &str, ssh_user: &str) -> CompatRepo 
         html_url: format!("https://{domain}/{}", rec.path),
         stars_count: rec.stars.len(),
         watchers_count: rec.watchers.len(),
+        pushed_at: rec.pushed_at,
+        updated_at: rec.last_activity_at(),
         owner: json!({
             "login": owner,
             "username": owner,

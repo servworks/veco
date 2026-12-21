@@ -309,7 +309,7 @@ fn update_link_state(
     synced_refs: Option<BTreeMap<String, String>>,
     error: Option<String>,
 ) -> Result<()> {
-    store.update_repo(repo_uuid, |r| {
+    store.update_repo_silent(repo_uuid, |r| {
         if let Some(m) = r.mirrors.iter_mut().find(|m| m.id == mirror_id) {
             m.state = state;
             m.last_sync_at = Some(Utc::now());
