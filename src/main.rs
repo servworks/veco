@@ -38,7 +38,8 @@ async fn main() {
             Err(err) => fail(&err, false),
         }
     }
-    let json = cli.global.is_json();
+    let plain = std::env::var_os(veco::cli::context::PLAIN_ERRORS).is_some();
+    let json = cli.global.is_json() && !plain;
     if let Err(err) = veco::cli::run(cli).await {
         fail(&err, json);
     }

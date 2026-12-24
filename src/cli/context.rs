@@ -21,6 +21,9 @@ const PASSTHROUGH: &[&str] = &[
     "__ssh-transport",
 ];
 
+/// Variable that keeps errors readable when only standard output is filtered.
+pub const PLAIN_ERRORS: &str = "VECO_PLAIN_ERRORS";
+
 /// Repository commands whose first positional names the repository.
 const PATH_COMMANDS: &[&str] = &[
     "show",
@@ -119,6 +122,7 @@ impl Prepared {
     pub fn run_filtered(&self) -> Result<i32> {
         let out = Process::new(std::env::current_exe()?)
             .args(&self.args[1..])
+            .env(PLAIN_ERRORS, "1")
             .stdin(Stdio::inherit())
             .stderr(Stdio::inherit())
             .output()?;

@@ -1894,6 +1894,22 @@ async fn parse_response(resp: reqwest::Response) -> Result<Value> {
                 .map(ToString::to_string)
         })
         .unwrap_or(text);
+    let class = [
+        "invalid input: ",
+        "unauthorized: ",
+        "forbidden: ",
+        "not found: ",
+    ];
+    let class = class.into_iter().chain([
+        "conflict: ",
+        "locked: ",
+        "too many requests: ",
+        "service unavailable: ",
+    ]);
+    let msg = class
+        .filter_map(|prefix| msg.strip_prefix(prefix))
+        .next()
+        .map_or_else(|| msg.clone(), ToString::to_string);
     Err(match status.as_u16() {
         400 => VecoError::InvalidInput(msg),
         401 => VecoError::Unauthorized(msg),
@@ -1901,6 +1917,8 @@ async fn parse_response(resp: reqwest::Response) -> Result<Value> {
         404 => VecoError::NotFound(msg),
         409 => VecoError::Conflict(msg),
         423 => VecoError::Locked(msg),
+        429 => VecoError::TooManyRequests(msg),
+        503 => VecoError::ServiceUnavailable(msg),
         _ => VecoError::Internal(format!("HTTP {status}: {msg}")),
     })
 }

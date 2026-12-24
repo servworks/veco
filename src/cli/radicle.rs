@@ -97,7 +97,7 @@ pub enum IssueAction {
         /// Issue number or COB OID.
         id: String,
         /// Comment markdown body.
-        #[arg(value_name = "BODY")]
+        #[arg(value_name = "BODY", conflicts_with_all = ["body", "body_file"])]
         text: Option<String>,
         /// Comment body from a file or editor.
         #[command(flatten)]
@@ -437,7 +437,7 @@ pub enum PatchAction {
         /// Patch number or COB OID.
         id: String,
         /// Comment markdown body.
-        #[arg(value_name = "BODY")]
+        #[arg(value_name = "BODY", conflicts_with_all = ["body", "body_file"])]
         text: Option<String>,
         /// Comment body from a file or editor.
         #[command(flatten)]

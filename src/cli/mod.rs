@@ -1255,10 +1255,10 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Command::System(SystemCmd {
             action: SystemAction::Alias { action },
-        }) => return emit_remote_value(&system::alias(action)?, &global),
+        }) => return emit_view(&cli.command, &system::alias(action)?, &global),
         Command::System(SystemCmd {
             action: SystemAction::Config { action },
-        }) => return emit_remote_value(&system::config(action)?, &global),
+        }) => return emit_view(&cli.command, &system::config(action)?, &global),
         Command::System(SystemCmd {
             action: SystemAction::Extension { action },
         }) => {
@@ -1337,9 +1337,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             return oath::cli::emit_output(&global, &val, |fmt| print_whoami_human(&val, fmt))
                 .map_err(config::from_oath_error);
         }
-        if global.is_json() || global.quiet || !view::render(&cli.command, &val, &global)? {
-            emit_remote_value(&val, &global)?;
-        }
+        emit_view(&cli.command, &val, &global)?;
         match view::exit_code(&cli.command, &val) {
             0 => return Ok(()),
             code => std::process::exit(code),
@@ -1476,6 +1474,14 @@ fn is_local_only_command(cmd: &Command) -> bool {
 // -----------------------------------------------------------------------------
 // Output Formatting (`oath::cli::Table` / `print_kv` / deterministic JSON)
 // -----------------------------------------------------------------------------
+
+/// Prints a command result through its dedicated view, or generically without one.
+fn emit_view(command: &Command, val: &Value, global: &GlobalArgs) -> Result<()> {
+    if global.is_json() || global.quiet || !view::render(command, val, global)? {
+        emit_remote_value(val, global)?;
+    }
+    Ok(())
+}
 
 /// Renders a JSON response as deterministic pretty JSON when `--json` is set, or aligned human tables / KV otherwise.
 pub fn emit_remote_value(val: &Value, global: &GlobalArgs) -> Result<()> {

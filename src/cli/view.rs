@@ -12,9 +12,10 @@ use crate::cli::git::{ReleaseAction, ReleaseAssetAction, SearchScope};
 use crate::cli::ops::{CiAction, CiRunAction};
 use crate::cli::radicle::{IssueAction, PatchAction};
 use crate::cli::settings::Settings;
+use crate::cli::system::{AliasAction, ConfigAction};
 use crate::cli::tracker::text;
 use crate::cli::workspace::WorkspaceAction;
-use crate::cli::{Command, RepoAction};
+use crate::cli::{Command, RepoAction, SystemAction};
 use crate::error::Result;
 
 const BOLD: &str = "1";
@@ -43,6 +44,26 @@ pub fn render(command: &Command, value: &Value, global: &GlobalArgs) -> Result<b
         Command::Issue(cmd) => issue(&mut page, &cmd.action, value),
         Command::Patch(cmd) => patch(&mut page, &cmd.action, value),
         Command::Repo(cmd) => repo(&mut page, &cmd.action, value),
+        Command::System(cmd) => match &cmd.action {
+            SystemAction::Alias {
+                action: AliasAction::Ls,
+            } => {
+                page.table(value, &[("NAME", "name"), ("EXPANSION", "expansion")]);
+                Some(false)
+            }
+            SystemAction::Config {
+                action: ConfigAction::Ls,
+            } => {
+                let columns = [
+                    ("NAME", "name"),
+                    ("VALUE", "value"),
+                    ("DESCRIPTION", "description"),
+                ];
+                page.table(value, &columns);
+                Some(false)
+            }
+            _ => None,
+        },
         Command::Workspace(cmd) => match &cmd.action {
             WorkspaceAction::Search(search) => match search.scope {
                 Some(SearchScope::Issues(_)) => {
@@ -241,6 +262,36 @@ fn repo(page: &mut Page, action: &RepoAction, value: &Value) -> Option<bool> {
         RepoAction::Show { readme: true, .. } => {
             page.line(&s(value, "content"));
             return Some(true);
+        }
+        RepoAction::Show { .. } => {
+            let title = page.paint(BOLD, &s(value, "path"));
+            page.line(&title);
+            let description = s(value, "description");
+            if !description.is_empty() {
+                page.line(&description);
+            }
+            let private = value["private"] == true;
+            page.fact("visibility", if private { "private" } else { "public" });
+            for flag in ["archived", "is_template"] {
+                if value[flag] == true {
+                    page.fact("flag", flag.trim_start_matches("is_"));
+                }
+            }
+            let facts = [
+                ("branch", "default_branch"),
+                ("language", "primary_language"),
+                ("topics", "topics"),
+                ("radicle", "rid"),
+            ];
+            page.facts(value, &facts);
+            let stars = value["stars"].as_array().map_or(0, Vec::len);
+            page.fact("stars", &stars.to_string());
+            for (label, key) in [("pushed", "pushed_at"), ("created", "created_at")] {
+                page.fact(label, &ago(&s(value, key)));
+            }
+        }
+        RepoAction::Create { .. } => {
+            page.line(&format!("Created repository {}", s(value, "path")));
         }
         RepoAction::Browse { .. } => page.line(&s(value, "url")),
         RepoAction::Label {
@@ -471,7 +522,7 @@ impl Page {
         for row in rows {
             table.row(columns.iter().map(|(_, key)| match *key {
                 "created_at" | "updated_at" => ago(&s(row, key)),
-                "commit_oid" => s(row, key).chars().take(8).collect(),
+                "commit_oid" | "commit" => s(row, key).chars().take(8).collect(),
                 _ => cell(&row[*key]),
             }));
         }
