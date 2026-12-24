@@ -599,7 +599,7 @@ async fn ci_runs_through_cast() {
         "bad" => run("bad", "failed"),
         _ => json!({ "id": id, "repo_id": "r2", "status": "failed" }),
     };
-    let list = one.clone();
+    let list = one;
     let cast = Router::new()
         .route(
             "/api/v1/repos",

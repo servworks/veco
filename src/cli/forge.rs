@@ -773,9 +773,9 @@ async fn release_asset(client: &RemoteClient, action: &ReleaseAssetAction) -> Re
 /// Returns the release for `tag`, or the most recent one.
 async fn find_release(client: &RemoteClient, repo: &str, tag: Option<&str>) -> Result<Value> {
     let all = client.get_json(&op(repo, "releases")).await?;
-    let all = all.as_array().into_iter().flatten();
+    let mut all = all.as_array().into_iter().flatten();
     let found = match tag {
-        Some(tag) => all.cloned().find(|r| text(r, "tag") == Some(tag)),
+        Some(tag) => all.find(|r| text(r, "tag") == Some(tag)).cloned(),
         None => all
             .max_by(|a, b| text(a, "created_at").cmp(&text(b, "created_at")))
             .cloned(),
