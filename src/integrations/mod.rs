@@ -602,7 +602,7 @@ impl CastIntegration {
         limit: usize,
     ) -> Result<Vec<CastRunInfo>> {
         let canonical = repo.parent_repo().canonical();
-        let mut query = vec![("limit", limit.to_string())];
+        let mut query = vec![("repo", canonical.clone()), ("limit", limit.to_string())];
         query.extend(branch.map(|b| ("branch", b.to_string())));
         query.extend(status.map(|s| ("status", s.to_string())));
         let query = query
@@ -610,7 +610,7 @@ impl CastIntegration {
             .map(|(k, v)| format!("{k}={}", crate::cli::client::url_encode(v)))
             .collect::<Vec<_>>()
             .join("&");
-        let path = format!("/api/v1/repos/{canonical}/runs?{query}");
+        let path = format!("/api/v1/runs?{query}");
         let (base, payload) = cast_request(cfg, reqwest::Method::GET, &path).await?;
         let runs = payload
             .as_array()
