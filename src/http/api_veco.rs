@@ -3393,11 +3393,8 @@ async fn repo_ops_post(
                 rec.ci_statuses.clone(),
                 delete_branch,
             )?;
-            let _ = crate::git::summary::refresh_repo_language_cache(
-                &state.config,
-                &state.store,
-                &rec,
-            );
+            let _ =
+                crate::git::summary::refresh_repo_language_cache(&state.config, &state.store, &rec);
             publish_api_push(&state, &rp, &actor, &res.full_ref, &res.commit_oid);
             publish_api_cob(&state, &rp, "patch", &merged.id, "merge", &actor);
             Ok(Json(json!({ "patch": merged, "merge": res })))
