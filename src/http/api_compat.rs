@@ -599,6 +599,18 @@ fn list_commit_statuses_compat(
     Ok(Json(Value::Array(out)))
 }
 
+fn check_unlocked(
+    state: &AppState,
+    principal: &Principal,
+    rp: &RepoPath,
+    locked: bool,
+) -> Result<()> {
+    if locked && check_acl(state, principal, "repo:write", rp).is_err() {
+        return Err(VecoError::Locked("conversation is locked".into()));
+    }
+    Ok(())
+}
+
 async fn repo_wildcard_post(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
@@ -666,6 +678,8 @@ async fn repo_wildcard_post(
         };
         if let Some(issue_id) = target_issue_id {
             check_acl(&state, &principal, "issue:write", &rp)?;
+            let locked = CobStore::get_issue(&bare, &issue_id)?.locked;
+            check_unlocked(&state, &principal, &rp, locked)?;
             let issue = CobStore::comment_issue(&bare, &issue_id, &payload.body, None, &author)?;
             if let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) {
                 state.bus.publish(crate::events::VecoEvent::CobChanged {
@@ -692,6 +706,8 @@ async fn repo_wildcard_post(
         };
         if let Some(patch_id) = target_patch_id {
             check_acl(&state, &principal, "patch:write", &rp)?;
+            let locked = CobStore::get_patch(&bare, &patch_id)?.locked;
+            check_unlocked(&state, &principal, &rp, locked)?;
             let patch = CobStore::comment_patch(&bare, &patch_id, &payload.body, None, &author)?;
             if let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) {
                 state.bus.publish(crate::events::VecoEvent::CobChanged {

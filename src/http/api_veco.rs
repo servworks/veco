@@ -39,6 +39,7 @@ use crate::git::write::{
     delete_file_in_bare_repo, delete_release, delete_tag, list_releases, wiki_delete, wiki_get,
     wiki_list, wiki_save, write_file_in_bare_repo,
 };
+use crate::http::api_tracker::{self, Scope};
 use crate::http::{
     ApiError, AppState, PeerIp, ViaUnixSocket, extract_auth_context, extract_principal_with_peer,
 };
@@ -2961,7 +2962,19 @@ async fn repo_ops_get(
             )?)
             .into_response())
         }
-        other => Err(VecoError::NotFound(format!("unknown repo operation: {other}")).into()),
+        other => {
+            let scope = Scope {
+                state: &state,
+                principal: &principal,
+                rp: &rp,
+                bare: &bare,
+            };
+            let (id, branch) = (q.id.as_deref(), q.branch.as_deref());
+            let value =
+                api_tracker::repo_get(&scope, other, id, branch, q.state.as_deref(), q.limit)
+                    .await?;
+            Ok(Json(value).into_response())
+        }
     }
 }
 
@@ -2980,6 +2993,12 @@ async fn repo_ops_post(
     let author = CommitAuthor {
         name: actor.clone(),
         email: format!("{actor}@{}", state.config.domain),
+    };
+    let scope = Scope {
+        state: &state,
+        principal: &principal,
+        rp: &rp,
+        bare: &bare,
     };
 
     match op {
@@ -3136,7 +3155,8 @@ async fn repo_ops_post(
         }
         "issues" => {
             authorize(&state, &principal, "issue:write", &rp, None)?;
-            let issue = CobStore::create_issue(
+            let milestone = scope.new_item_milestone(&body)?;
+            let mut issue = CobStore::create_issue(
                 &bare,
                 &str_field(&body, "title")?,
                 body.get("body").and_then(Value::as_str).unwrap_or(""),
@@ -3144,14 +3164,19 @@ async fn repo_ops_post(
                 str_vec_field(&body, "assignees"),
                 &author,
             )?;
+            if milestone.is_some() {
+                issue = CobStore::set_issue_milestone(&bare, &issue.id, milestone, &author)?;
+            }
             publish_api_cob(&state, &rp, "issue", &issue.id, "create", &actor);
             Ok(Json(serde_json::to_value(issue)?))
         }
         "issues/comment" => {
             authorize(&state, &principal, "issue:write", &rp, None)?;
+            let target = CobStore::get_issue(&bare, &str_field(&body, "id")?)?;
+            scope.check_unlocked(target.locked)?;
             let issue = CobStore::comment_issue(
                 &bare,
-                &str_field(&body, "id")?,
+                &target.id,
                 &str_field(&body, "body")?,
                 None,
                 &author,
@@ -3211,8 +3236,14 @@ async fn repo_ops_post(
                     );
                 }
             };
-            let issue =
-                CobStore::set_issue_state(&bare, &str_field(&body, "id")?, next_state, &author)?;
+            let id = str_field(&body, "id")?;
+            let reason = body.get("reason").and_then(Value::as_str);
+            let issue = match (next_state, reason) {
+                (IssueState::Closed, Some(reason)) => {
+                    CobStore::close_issue(&bare, &id, Some(reason.to_string()), &author)?
+                }
+                _ => CobStore::set_issue_state(&bare, &id, next_state, &author)?,
+            };
             publish_api_cob(&state, &rp, "issue", &issue.id, &raw_state, &actor);
             Ok(Json(serde_json::to_value(issue)?))
         }
@@ -3222,7 +3253,9 @@ async fn repo_ops_post(
                 .store
                 .get_repo_by_path(&rp)?
                 .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
-            let patch = CobStore::create_patch(
+            let milestone = scope.new_item_milestone(&body)?;
+            let reviewers = str_vec_field(&body, "reviewers");
+            let mut patch = CobStore::create_patch(
                 &bare,
                 &NewPatchRequest {
                     title: str_field(&body, "title")?,
@@ -3239,9 +3272,21 @@ async fn repo_ops_post(
                     head_branch: str_field(&body, "head")?,
                     labels: str_vec_field(&body, "labels"),
                     draft: body.get("draft").and_then(Value::as_bool).unwrap_or(false),
-                    author,
+                    author: author.clone(),
                 },
             )?;
+            if milestone.is_some() {
+                patch = CobStore::set_patch_milestone(&bare, &patch.id, milestone, &author)?;
+            }
+            if !reviewers.is_empty() {
+                patch = CobStore::request_patch_reviewers(
+                    &bare,
+                    &patch.id,
+                    reviewers,
+                    Vec::new(),
+                    &author,
+                )?;
+            }
             publish_api_cob(&state, &rp, "patch", &patch.id, "create", &actor);
             Ok(Json(serde_json::to_value(patch)?))
         }
@@ -3286,9 +3331,11 @@ async fn repo_ops_post(
                 }),
                 _ => None,
             };
+            let target = CobStore::get_patch(&bare, &str_field(&body, "id")?)?;
+            scope.check_unlocked(target.locked)?;
             let patch = CobStore::comment_patch_inline(
                 &bare,
-                &str_field(&body, "id")?,
+                &target.id,
                 &str_field(&body, "body")?,
                 body.get("reply_to")
                     .and_then(Value::as_str)
@@ -3870,6 +3917,7 @@ async fn repo_ops_post(
             authorize(&state, &principal, "patch:review", &rp, None)?;
             let _username = require_user_principal(&principal)?;
             let id = str_field(&body, "id")?;
+            scope.check_unlocked(CobStore::get_patch(&bare, &id)?.locked)?;
             let verdict = ReviewVerdict::parse(
                 body.get("verdict")
                     .and_then(Value::as_str)
@@ -4131,7 +4179,7 @@ async fn repo_ops_post(
             let sanitized = sanitize_repo_record(&state, &principal, &rp, updated)?;
             Ok(Json(serde_json::to_value(sanitized)?))
         }
-        other => Err(VecoError::NotFound(format!("unknown POST repo op: {other}")).into()),
+        other => Ok(Json(api_tracker::repo_post(&scope, other, &body).await?)),
     }
 }
 
@@ -4314,11 +4362,26 @@ async fn repo_ops_delete(
             let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
             Ok(Json(serde_json::to_value(eng.remove_mirror(&rp, id)?)?))
         }
-        other => Err(VecoError::NotFound(format!("unknown DELETE repo op: {other}")).into()),
+        other => {
+            let scope = Scope {
+                state: &state,
+                principal: &principal,
+                rp: &rp,
+                bare: &bare,
+            };
+            let name = q.name.as_deref();
+            Ok(Json(api_tracker::repo_delete(&scope, other, name)?))
+        }
     }
 }
 
-fn publish_api_push(state: &AppState, rp: &RepoPath, actor: &str, full_ref: &str, new_oid: &str) {
+pub(super) fn publish_api_push(
+    state: &AppState,
+    rp: &RepoPath,
+    actor: &str,
+    full_ref: &str,
+    new_oid: &str,
+) {
     state.metrics.inc_push();
     if let Ok(Some(rec)) = state.store.get_repo_by_path(rp) {
         state.bus.publish(VecoEvent::Push {
@@ -4336,7 +4399,7 @@ fn publish_api_push(state: &AppState, rp: &RepoPath, actor: &str, full_ref: &str
     }
 }
 
-fn publish_api_cob(
+pub(super) fn publish_api_cob(
     state: &AppState,
     rp: &RepoPath,
     kind: &str,
@@ -4355,14 +4418,14 @@ fn publish_api_cob(
     }
 }
 
-fn str_field(body: &Value, key: &str) -> Result<String> {
+pub(super) fn str_field(body: &Value, key: &str) -> Result<String> {
     body.get(key)
         .and_then(Value::as_str)
         .map(ToString::to_string)
         .ok_or_else(|| VecoError::InvalidInput(format!("missing string field '{key}'")))
 }
 
-fn str_vec_field(body: &Value, key: &str) -> Vec<String> {
+pub(super) fn str_vec_field(body: &Value, key: &str) -> Vec<String> {
     body.get(key)
         .and_then(Value::as_array)
         .map(|arr| {

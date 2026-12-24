@@ -520,6 +520,36 @@ pub struct DeploymentRecord {
     pub deployed_at: DateTime<Utc>,
 }
 
+/// Repository label definition shared by issues and patches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelRecord {
+    /// Label name.
+    pub name: String,
+    /// Six-digit lowercase hex color without `#`.
+    pub color: String,
+    /// Label description.
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Repository milestone grouping issues and patches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneRecord {
+    /// Milestone title, unique within the repository.
+    pub title: String,
+    /// Milestone description.
+    #[serde(default)]
+    pub description: String,
+    /// Optional due date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_on: Option<chrono::NaiveDate>,
+    /// Whether the milestone is closed.
+    #[serde(default)]
+    pub closed: bool,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
 /// Persistent repository metadata record stored in `state_dir/repos/<uuid>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRecord {
@@ -577,6 +607,12 @@ pub struct RepoRecord {
     /// Recorded deployments targeting this repository's commits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deployments: Vec<DeploymentRecord>,
+    /// Label definitions for issues and patches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<LabelRecord>,
+    /// Milestones for issues and patches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub milestones: Vec<MilestoneRecord>,
     /// Cached primary programming language detected at `primary_language_oid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_language: Option<String>,
@@ -1777,6 +1813,8 @@ mod tests {
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
             deployments: Vec::new(),
+            labels: Vec::new(),
+            milestones: Vec::new(),
             primary_language: None,
             primary_language_color: None,
             primary_language_oid: None,
