@@ -137,6 +137,8 @@ enum IssueOp {
         labels: Vec<String>,
         #[serde(default)]
         assignees: Vec<String>,
+        #[serde(default)]
+        created_at: Option<DateTime<Utc>>,
     },
     Edit {
         title: Option<String>,
@@ -369,6 +371,8 @@ enum PatchOp {
         draft: bool,
         #[serde(default)]
         change_id: Option<String>,
+        #[serde(default)]
+        created_at: Option<DateTime<Utc>>,
     },
     Revision {
         base_oid: String,
@@ -579,6 +583,7 @@ impl CobStore {
             description: description.to_string(),
             labels: normalize_tags(labels),
             assignees: normalize_tags(assignees),
+            created_at: Some(Utc::now()),
         };
         let root_oid = write_cob_commit(bare_dir, ISSUE_TYPE_NAME, None, &op, author)?;
         let full_ref = format!("refs/cobs/{ISSUE_TYPE_NAME}/{root_oid}");
@@ -851,6 +856,7 @@ impl CobStore {
             labels: normalize_tags(req.labels.clone()),
             draft: req.draft,
             change_id,
+            created_at: Some(Utc::now()),
         };
         let root_oid = write_cob_commit(bare_dir, PATCH_TYPE_NAME, None, &op, &req.author)?;
         let full_ref = format!("refs/cobs/{PATCH_TYPE_NAME}/{root_oid}");
@@ -1710,7 +1716,10 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
     let mut close_reason = None;
     let (mut pinned, mut locked, mut deleted) = (false, false, false);
     let mut comments = Vec::new();
-    let created_at = first.timestamp;
+    let created_at = match first.op {
+        IssueOp::Create { created_at, .. } => created_at.unwrap_or(first.timestamp),
+        _ => first.timestamp,
+    };
     let author = first.author.clone();
     let mut updated_at = created_at;
 
@@ -1722,6 +1731,7 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 description: d,
                 labels: ls,
                 assignees: asg,
+                ..
             } => {
                 title = t;
                 description = d;
@@ -1830,7 +1840,10 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
     let mut requested_reviewers = BTreeSet::new();
     let mut auto_merge: Option<AutoMergeConfig> = None;
     let mut merge_queue: Option<MergeQueueEntry> = None;
-    let created_at = first.timestamp;
+    let created_at = match first.op {
+        PatchOp::Create { created_at, .. } => created_at.unwrap_or(first.timestamp),
+        _ => first.timestamp,
+    };
     let author = first.author.clone();
     let mut updated_at = created_at;
 
@@ -1847,6 +1860,7 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 labels: ls,
                 draft,
                 change_id: cid,
+                ..
             } => {
                 title = t;
                 description = d.clone();
@@ -2125,4 +2139,24 @@ fn hash_blob(bare_dir: &Path, bytes: &[u8]) -> Result<String> {
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_operations_without_a_timestamp_still_load() {
+        let issue = r#"{"type":"create","title":"t","description":"d"}"#;
+        let IssueOp::Create { created_at, .. } = serde_json::from_str(issue).unwrap() else {
+            panic!("not a create operation");
+        };
+        assert!(created_at.is_none());
+        let patch = r#"{"type":"create","title":"t","description":"d","base_branch":"main",
+            "head_branch":"x","base_oid":"a","head_oid":"b"}"#;
+        let PatchOp::Create { created_at, .. } = serde_json::from_str(patch).unwrap() else {
+            panic!("not a create operation");
+        };
+        assert!(created_at.is_none());
+    }
 }
