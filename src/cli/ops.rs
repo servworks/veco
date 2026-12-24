@@ -186,12 +186,18 @@ pub enum CiAction {
     Trigger {
         /// Repository path.
         repo: String,
-        /// Commit SHA.
+        /// Commit SHA (defaults to the tip of the ref).
         #[arg(long)]
-        commit: String,
-        /// Git ref name (defaults to `refs/heads/main`).
-        #[arg(long = "ref", default_value = "refs/heads/main")]
-        ref_name: String,
+        commit: Option<String>,
+        /// Git ref name (defaults to the default branch).
+        #[arg(long = "ref")]
+        ref_name: Option<String>,
+    },
+    /// List, inspect, watch, cancel, or rerun `cast` runs and read their logs.
+    Run {
+        /// CI run action.
+        #[command(subcommand)]
+        action: CiRunAction,
     },
     /// Record or update a CI check status for a commit.
     Set {
@@ -213,13 +219,90 @@ pub enum CiAction {
         #[arg(long, default_value = "")]
         description: String,
     },
-    /// Fetch plain-text build log for a Cast CI job.
+    /// Fetch plain-text build log for a Cast CI job (see `ci run log`).
+    #[command(hide = true)]
     JobLog {
         /// Cast job ID.
         id: String,
+        /// Repository path (required for remote servers).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Cast run ID (required for remote servers).
+        #[arg(long)]
+        run: Option<String>,
     },
-    /// Trigger a Cast CI run rebuild.
+    /// Trigger a Cast CI run rebuild (see `ci run rerun`).
+    #[command(hide = true)]
     Rebuild {
+        /// Cast run ID.
+        id: String,
+        /// Repository path (required for remote servers).
+        #[arg(long)]
+        repo: Option<String>,
+    },
+}
+
+/// Cast CI run actions.
+#[derive(Debug, Subcommand)]
+pub enum CiRunAction {
+    /// List recent runs.
+    #[command(alias = "list")]
+    Ls {
+        /// Repository path.
+        repo: String,
+        /// Filter by branch.
+        #[arg(short, long)]
+        branch: Option<String>,
+        /// Filter by status.
+        #[arg(short, long)]
+        status: Option<String>,
+        /// Maximum runs to return.
+        #[arg(short = 'L', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show a run and its jobs.
+    #[command(alias = "view", alias = "get")]
+    Show {
+        /// Repository path.
+        repo: String,
+        /// Cast run ID.
+        id: String,
+    },
+    /// Wait for a run to finish, failing when the run fails.
+    Watch {
+        /// Repository path.
+        repo: String,
+        /// Cast run ID.
+        id: String,
+        /// Seconds between refreshes.
+        #[arg(short, long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+        interval: u64,
+    },
+    /// Print job logs of a run.
+    #[command(alias = "logs")]
+    Log {
+        /// Repository path.
+        repo: String,
+        /// Cast run ID.
+        id: String,
+        /// Only this job (ID or name).
+        #[arg(short, long)]
+        job: Option<String>,
+        /// Only failed jobs.
+        #[arg(long, conflicts_with = "job")]
+        failed: bool,
+    },
+    /// Cancel an active run.
+    Cancel {
+        /// Repository path.
+        repo: String,
+        /// Cast run ID.
+        id: String,
+    },
+    /// Run a finished run again.
+    Rerun {
+        /// Repository path.
+        repo: String,
         /// Cast run ID.
         id: String,
     },
@@ -552,6 +635,9 @@ pub async fn handle_ci(
             commit,
             ref_name,
         } => {
+            let commit =
+                commit.ok_or_else(|| VecoError::InvalidInput("--commit is required".into()))?;
+            let ref_name = ref_name.unwrap_or_else(|| "refs/heads/main".into());
             let rep = ci
                 .trigger(&RepoPath::parse(&repo)?, &commit, &ref_name, actor)
                 .await?;
@@ -588,7 +674,8 @@ pub async fn handle_ci(
             }
             Ok(())
         }
-        CiAction::JobLog { id } => {
+        CiAction::Run { .. } => Err(crate::cli::radicle::needs_server()),
+        CiAction::JobLog { id, .. } => {
             let log = crate::integrations::CastIntegration::fetch_job_log(cfg, &id).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&log)?);
@@ -597,7 +684,7 @@ pub async fn handle_ci(
             }
             Ok(())
         }
-        CiAction::Rebuild { id } => {
+        CiAction::Rebuild { id, .. } => {
             let rep = crate::integrations::CastIntegration::trigger_rebuild(cfg, &id).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);

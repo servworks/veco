@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::acl::{AclEngine, AuthzRequest, BranchRequirements, Policy};
 use crate::auth::Principal;
 use crate::cli::client::{RemoteClient, url_encode};
+use crate::cli::git::{SearchArgs, SearchScope};
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::events::{EventBus, VecoEvent};
@@ -107,6 +108,7 @@ pub struct WorkspaceCmd {
 #[derive(Debug, Subcommand)]
 pub enum WorkspaceAction {
     /// Show the aggregated personal workspace dashboard.
+    #[command(alias = "status")]
     Dashboard,
     /// Show the chronological activity feed across watched repositories.
     Feed(FeedArgs),
@@ -120,8 +122,8 @@ pub enum WorkspaceAction {
         #[arg(long, default_value_t = 365)]
         days: u32,
     },
-    /// Search code or commit messages in parallel across repositories.
-    Search(crate::cli::git::SearchArgs),
+    /// Search code, commits, repositories, issues, or patches.
+    Search(crate::cli::git::SearchCmd),
     /// Set the watch notification preset for a repository.
     Watch {
         /// Repository path (`owner/[folder/]repo`).
@@ -611,12 +613,15 @@ pub enum SnippetAction {
     Create {
         /// Snippet title.
         title: String,
-        /// Filename inside the snippet.
-        #[arg(long)]
+        /// Files to include (`-` for standard input).
+        #[arg(required_unless_present = "content")]
+        files: Vec<std::path::PathBuf>,
+        /// Filename inside the snippet for `--content` or standard input.
+        #[arg(long, default_value = "snippet.txt")]
         file: String,
         /// File text content.
-        #[arg(long)]
-        content: String,
+        #[arg(long, conflicts_with = "files")]
+        content: Option<String>,
         /// Mark the snippet private to its owner.
         #[arg(long)]
         private: bool,
@@ -1236,7 +1241,17 @@ pub async fn handle_workspace(
             );
             Ok(())
         }
-        WorkspaceAction::Search(args) => crate::cli::git::handle_search(args, cfg, store, json),
+        WorkspaceAction::Search(cmd) => {
+            let args = match (cmd.scope, cmd.args) {
+                (Some(SearchScope::Code(args)), _) | (None, Some(args)) => args,
+                (Some(SearchScope::Commits(args)), _) => SearchArgs {
+                    commits: true,
+                    ..args
+                },
+                _ => return Err(crate::cli::radicle::needs_server()),
+            };
+            crate::cli::git::handle_search(args, cfg, store, json)
+        }
         WorkspaceAction::Snippet(snippet_cmd) => handle_snippet(snippet_cmd, store, actor, json),
         WorkspaceAction::Social(social_cmd) => handle_social(social_cmd, cfg, store, actor, json),
         WorkspaceAction::Intel(intel_cmd) => handle_intel(intel_cmd, cfg, store, actor, json).await,
@@ -2173,27 +2188,19 @@ pub fn handle_snippet(cmd: SnippetCmd, store: &StateStore, actor: &str, json: bo
         }
         SnippetAction::Create {
             title,
+            files,
             file,
             content,
             private,
         } => {
+            let files = snippet_files(&files, &file, content.as_deref())?;
             let visibility = if private {
                 SnippetVisibility::Private
             } else {
                 SnippetVisibility::Public
             };
-            let created = SnippetStore::create(
-                store,
-                &principal,
-                title,
-                String::new(),
-                visibility,
-                vec![SnippetFile {
-                    filename: file,
-                    language: None,
-                    content,
-                }],
-            )?;
+            let created =
+                SnippetStore::create(store, &principal, title, String::new(), visibility, files)?;
             if json {
                 return emit_json(&created);
             }
@@ -3076,17 +3083,7 @@ pub async fn remote_workspace(client: &RemoteClient, action: &WorkspaceAction) -
                 .get_json(&format!("/api/v1/veco/activity/heatmap?days={days}"))
                 .await
         }
-        WorkspaceAction::Search(args) => {
-            client
-                .search(
-                    &args.query,
-                    args.repo.as_deref(),
-                    args.commits,
-                    args.regex,
-                    args.limit,
-                )
-                .await
-        }
+        WorkspaceAction::Search(cmd) => crate::cli::forge::search(client, cmd).await,
         WorkspaceAction::Snippet(cmd) => remote_snippet(client, &cmd.action).await,
         WorkspaceAction::Social(cmd) => remote_social(client, &cmd.action).await,
         WorkspaceAction::Intel(cmd) => remote_intel(client, &cmd.action).await,
@@ -3526,10 +3523,12 @@ pub async fn remote_snippet(client: &RemoteClient, action: &SnippetAction) -> Re
         }
         SnippetAction::Create {
             title,
+            files,
             file,
             content,
             private,
         } => {
+            let files = snippet_files(files, file, content.as_deref())?;
             client
                 .post_json(
                     "/api/v1/veco/snippets",
@@ -3537,10 +3536,7 @@ pub async fn remote_snippet(client: &RemoteClient, action: &SnippetAction) -> Re
                         "title": title,
                         "description": "",
                         "visibility": if *private { "private" } else { "public" },
-                        "files": [{
-                            "filename": file,
-                            "content": content,
-                        }],
+                        "files": files,
                     }),
                 )
                 .await
@@ -3928,6 +3924,31 @@ pub async fn remote_intel(client: &RemoteClient, action: &IntelAction) -> Result
 fn emit_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+/// Collects snippet files from paths, standard input, or inline content.
+fn snippet_files(
+    paths: &[std::path::PathBuf],
+    name: &str,
+    content: Option<&str>,
+) -> Result<Vec<SnippetFile>> {
+    let entry = |filename: String, content: String| SnippetFile {
+        filename,
+        language: None,
+        content,
+    };
+    if let Some(text) = content {
+        return Ok(vec![entry(name.to_string(), text.to_string())]);
+    }
+    paths
+        .iter()
+        .map(|path| {
+            let text = crate::cli::input::read_file_or_stdin(path)?;
+            let base = path.file_name().filter(|n| *n != "-");
+            let base = base.map_or(name.to_string(), |n| n.to_string_lossy().into_owned());
+            Ok(entry(base, text))
+        })
+        .collect()
 }
 
 fn short_sha(sha: &str) -> &str {

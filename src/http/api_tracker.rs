@@ -488,6 +488,15 @@ fn save_label(scope: &Scope<'_>, body: &Value) -> Result<Value> {
     {
         return Err(VecoError::Conflict(format!("label already exists: {new}")));
     }
+    check_mode(body, "label", &name, existing.is_some(), || {
+        let labels = list_labels(scope)?;
+        let mut names = labels.as_array().into_iter().flatten();
+        Ok(names.any(|l| {
+            l["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+        }))
+    })?;
     let old = existing.map_or(name.clone(), |l| l.name.clone());
     let label = LabelRecord {
         name: renamed.unwrap_or_else(|| old.clone()),
@@ -508,6 +517,22 @@ fn save_label(scope: &Scope<'_>, body: &Value) -> Result<Value> {
         retag(scope, &old, Some(&label.name))?;
     }
     Ok(serde_json::to_value(label)?)
+}
+
+/// Enforces the optional `mode` field: `create` rejects existing items, `edit` requires one.
+fn check_mode<F>(body: &Value, kind: &str, name: &str, exists: bool, in_use: F) -> Result<()>
+where
+    F: FnOnce() -> Result<bool>,
+{
+    match body.get("mode").and_then(Value::as_str) {
+        Some("create") if exists => Err(VecoError::Conflict(format!(
+            "{kind} already exists: {name}"
+        ))),
+        Some("edit") if !exists && !in_use()? => {
+            Err(VecoError::NotFound(format!("{kind} not found: {name}")))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn parse_color(raw: &str) -> Result<String> {
@@ -597,6 +622,7 @@ fn save_milestone(scope: &Scope<'_>, body: &Value) -> Result<Value> {
     let rec = scope.record()?;
     let existing = find_milestone(&rec, &title).ok();
     let old = existing.as_ref().map(|m| m.title.clone());
+    check_mode(body, "milestone", &title, existing.is_some(), || Ok(false))?;
 
     let mut next = existing.unwrap_or(MilestoneRecord {
         title,

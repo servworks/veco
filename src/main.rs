@@ -2,6 +2,7 @@
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
+use veco::error::VecoError;
 
 #[tokio::main]
 async fn main() {
@@ -24,19 +25,35 @@ async fn main() {
         }
     }
 
-    let cli = veco::cli::Cli::parse();
+    let raw: Vec<_> = std::env::args_os().collect();
+    let wants_json = raw.iter().any(|a| a == "--json");
+    let prepared = match veco::cli::context::prepare(raw) {
+        Ok(prepared) => prepared,
+        Err(err) => fail(&err, wants_json),
+    };
+    let cli = veco::cli::Cli::parse_from(&prepared.args);
+    if prepared.jq.is_some() || !prepared.fields.is_empty() {
+        match prepared.run_filtered() {
+            Ok(code) => std::process::exit(code),
+            Err(err) => fail(&err, false),
+        }
+    }
     let json = cli.global.is_json();
     if let Err(err) = veco::cli::run(cli).await {
-        if json {
-            let payload = serde_json::json!({
-                "error": err.to_string(),
-                "code": err.code(),
-                "status": err.http_status(),
-            });
-            eprintln!("{payload}");
-        } else {
-            eprintln!("error: {err}");
-        }
-        std::process::exit(err.exit_code());
+        fail(&err, json);
     }
+}
+
+fn fail(err: &VecoError, json: bool) -> ! {
+    if json {
+        let payload = serde_json::json!({
+            "error": err.to_string(),
+            "code": err.code(),
+            "status": err.http_status(),
+        });
+        eprintln!("{payload}");
+    } else {
+        eprintln!("error: {err}");
+    }
+    std::process::exit(err.exit_code())
 }

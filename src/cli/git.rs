@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 
+use crate::cli::input::BodyArgs;
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::git::RepoManager;
@@ -330,6 +331,70 @@ pub struct SearchArgs {
     pub limit: usize,
 }
 
+/// Search command with an optional scope (`veco workspace search`).
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+pub struct SearchCmd {
+    /// What to search (code when omitted).
+    #[command(subcommand)]
+    pub scope: Option<SearchScope>,
+    /// Code search arguments.
+    #[command(flatten)]
+    pub args: Option<SearchArgs>,
+}
+
+/// Search scopes.
+#[derive(Debug, Subcommand)]
+pub enum SearchScope {
+    /// Search file contents.
+    Code(SearchArgs),
+    /// Search commit messages.
+    Commits(SearchArgs),
+    /// Search repositories by path, description, or topic.
+    Repos {
+        /// Words to look for.
+        query: Vec<String>,
+        /// List filters.
+        #[command(flatten)]
+        filter: crate::cli::forge::RepoFilterArgs,
+    },
+    /// Search issues across repositories.
+    Issues(TrackerSearchArgs),
+    /// Search patches across repositories.
+    Patches(TrackerSearchArgs),
+}
+
+/// Issue and patch search arguments.
+#[derive(Debug, Args)]
+pub struct TrackerSearchArgs {
+    /// Words to look for in titles and descriptions.
+    pub query: Vec<String>,
+    /// Restrict the search to a repository or namespace.
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// State filter (`open`, `closed`, `merged`, `all`).
+    #[arg(short, long, default_value = "open")]
+    pub state: String,
+    /// Filter by author (`@me` for yourself).
+    #[arg(long)]
+    pub author: Option<String>,
+    /// Filter issues by assignee (`@me` for yourself).
+    #[arg(short, long)]
+    pub assignee: Option<String>,
+    /// Filter patches by requested reviewer (`@me` for yourself).
+    #[arg(short, long)]
+    pub reviewer: Option<String>,
+    /// Filter by comma-separated labels.
+    #[arg(short, long)]
+    pub label: Option<String>,
+    /// Filter by milestone title.
+    #[arg(short, long)]
+    pub milestone: Option<String>,
+    /// Maximum matches to return.
+    #[arg(short = 'L', long, default_value_t = 50)]
+    pub limit: usize,
+}
+
 /// Release management command.
 #[derive(Debug, Args)]
 pub struct ReleaseCmd {
@@ -342,25 +407,43 @@ pub struct ReleaseCmd {
 #[derive(Debug, Subcommand)]
 pub enum ReleaseAction {
     /// List releases for a repository.
+    #[command(alias = "list")]
     Ls {
         /// Repository path.
         repo: String,
     },
-    /// Create a release (annotated tag).
+    /// Show a release with its notes and assets.
+    #[command(alias = "view", alias = "get")]
+    Show {
+        /// Repository path.
+        repo: String,
+        /// Release tag name (defaults to the latest release).
+        tag: Option<String>,
+    },
+    /// Create a release (annotated tag), optionally uploading asset files.
+    #[command(alias = "new")]
     Create {
         /// Repository path.
         repo: String,
         /// Release tag name.
         tag: String,
+        /// Asset files to upload.
+        files: Vec<PathBuf>,
         /// Target revision.
         #[arg(long, default_value = "HEAD")]
         target: String,
-        /// Release title.
+        /// Release title (defaults to the tag name).
+        #[arg(short, long)]
+        title: Option<String>,
+        /// Release notes.
+        #[command(flatten)]
+        body: BodyArgs,
+        /// Generate notes from the commits since the previous release.
         #[arg(long)]
-        title: String,
-        /// Release notes body.
-        #[arg(long, default_value = "")]
-        body: String,
+        generate_notes: bool,
+        /// Starting tag for generated notes (defaults to the latest release).
+        #[arg(long, value_name = "TAG", requires = "generate_notes")]
+        notes_from: Option<String>,
     },
     /// Edit a release's title and notes.
     Edit {
@@ -369,24 +452,103 @@ pub enum ReleaseAction {
         /// Release tag name.
         tag: String,
         /// New title.
-        #[arg(long)]
-        title: String,
-        /// New notes body.
-        #[arg(long, default_value = "")]
-        body: String,
+        #[arg(short, long)]
+        title: Option<String>,
+        /// New notes.
+        #[command(flatten)]
+        body: BodyArgs,
+    },
+    /// Upload, download, link, list, or remove release assets.
+    Asset {
+        /// Release asset action.
+        #[command(subcommand)]
+        action: ReleaseAssetAction,
     },
     /// Remove a release tag.
+    #[command(alias = "delete")]
     Rm {
         /// Repository path.
         repo: String,
         /// Release tag name.
         tag: String,
     },
-    /// Manage external binary/artifact links attached to a release (e.g. hosted in `bank`).
+    /// Manage external binary/artifact links attached to a release (see `release asset`).
+    #[command(hide = true)]
     Link {
         /// Release link action.
         #[command(subcommand)]
         action: ReleaseLinkAction,
+    },
+}
+
+/// Release asset actions.
+#[derive(Debug, Subcommand)]
+pub enum ReleaseAssetAction {
+    /// List the assets of a release (or of all releases).
+    #[command(alias = "list")]
+    Ls {
+        /// Repository path.
+        repo: String,
+        /// Release tag name.
+        tag: Option<String>,
+    },
+    /// Upload files to a release, replacing assets with the same name.
+    Upload {
+        /// Repository path.
+        repo: String,
+        /// Release tag name.
+        tag: String,
+        /// Files to upload.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Target platform (e.g. `x86_64-linux`).
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Download release assets and verify their checksums.
+    Download {
+        /// Repository path.
+        repo: String,
+        /// Release tag name (defaults to the latest release).
+        tag: Option<String>,
+        /// Only assets matching this glob (repeatable).
+        #[arg(short, long)]
+        pattern: Vec<String>,
+        /// Destination directory.
+        #[arg(short = 'D', long, default_value = ".")]
+        dir: PathBuf,
+        /// Overwrite existing files.
+        #[arg(long)]
+        clobber: bool,
+    },
+    /// Attach an externally hosted file to a release.
+    Link {
+        /// Repository path.
+        repo: String,
+        /// Release tag name.
+        tag: String,
+        /// Asset name.
+        #[arg(long)]
+        name: String,
+        /// External download URL.
+        #[arg(long = "asset-url", value_name = "URL")]
+        asset_url: String,
+        /// Optional hex SHA-256 digest.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Optional target platform (e.g. `x86_64-linux`).
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Remove an asset from a release.
+    #[command(alias = "delete")]
+    Rm {
+        /// Repository path.
+        repo: String,
+        /// Release tag name.
+        tag: String,
+        /// Asset name.
+        name: String,
     },
 }
 
@@ -1030,10 +1192,16 @@ pub fn handle_release(
         ReleaseAction::Create {
             repo,
             tag,
+            files,
             target,
             title,
             body,
+            generate_notes,
+            ..
         } => {
+            crate::cli::radicle::server_only(&(generate_notes || !files.is_empty()))?;
+            let title = title.unwrap_or_else(|| tag.clone());
+            let body = body.resolve("")?.unwrap_or_default();
             let disk = bare_path(cfg, &repo)?;
             let rel = create_release(&disk, &tag, &target, &title, &body, &actor_author(actor))?;
             if json {
@@ -1054,6 +1222,11 @@ pub fn handle_release(
             body,
         } => {
             let disk = bare_path(cfg, &repo)?;
+            let current = list_releases(&disk)?.into_iter().find(|r| r.tag == tag);
+            let current =
+                current.ok_or_else(|| VecoError::NotFound(format!("release not found: {tag}")))?;
+            let body = body.resolve(&current.body)?.unwrap_or(current.body);
+            let title = title.unwrap_or(current.title);
             let rel = edit_release(&disk, &tag, &title, &body, &actor_author(actor))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rel)?);
@@ -1081,6 +1254,9 @@ pub fn handle_release(
                 println!("deleted release {tag}");
             }
             Ok(())
+        }
+        ReleaseAction::Show { .. } | ReleaseAction::Asset { .. } => {
+            Err(crate::cli::radicle::needs_server())
         }
         ReleaseAction::Link { action } => match action {
             ReleaseLinkAction::Ls { repo, tag } => {
