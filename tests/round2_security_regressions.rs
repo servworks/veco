@@ -821,6 +821,7 @@ async fn h3_h4_h5_h9_m1_m2_m3_http_hardening_and_limits() {
     let oversized_upload_pack = http
         .post(format!("{base}/alice/demo.git/git-upload-pack"))
         .header("Content-Length", (33 * 1024 * 1024_u64).to_string())
+        .header("Connection", "close")
         .body(Vec::<u8>::new())
         .send()
         .await
