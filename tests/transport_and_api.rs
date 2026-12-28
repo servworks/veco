@@ -566,3 +566,312 @@ async fn git_lfs_batch_redirects_to_bank_when_configured() {
     );
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn desk_write_pat_allows_refs_desk_and_issues_only() {
+    let tmp = tempdir().unwrap();
+    let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store
+        .create_user(
+            "alice",
+            Some("Alice"),
+            Some("alice@example.com"),
+            false,
+            false,
+        )
+        .unwrap();
+    store
+        .create_org("acme", None, None, OrgVisibility::Public, Some("alice"))
+        .unwrap();
+
+    let auth = AuthService::new(store.clone());
+    let (rw_token, _) = auth
+        .create_token(
+            "alice",
+            "rw",
+            vec![TokenScope::RepoRead, TokenScope::RepoWrite],
+            None,
+        )
+        .unwrap();
+    let mut demo_grants = std::collections::BTreeMap::new();
+    demo_grants.insert(
+        "alice/demo".to_string(),
+        veco::auth::VecoRepoPerm {
+            read: true,
+            write: true,
+            admin: false,
+        },
+    );
+    let (desk_token, _) = auth
+        .create_token_with_grants(
+            "alice",
+            "desk-sync",
+            vec![TokenScope::DeskWrite],
+            None,
+            Some(false),
+            Some(demo_grants),
+        )
+        .unwrap();
+
+    let veco_bin = env!("CARGO_BIN_EXE_veco");
+    // SAFETY: integration test runs with a single bin path for hooks.
+    unsafe { std::env::set_var("VECO_HOOK_BIN", veco_bin) };
+
+    let bus = EventBus::default();
+    let state = AppState::new(cfg.clone(), store.clone(), bus.clone());
+    state
+        .repos
+        .create_repo(
+            &RepoPath::parse("alice/demo").unwrap(),
+            Some(false),
+            None,
+            None,
+        )
+        .unwrap();
+    state
+        .repos
+        .create_repo(
+            &RepoPath::parse("acme/robot").unwrap(),
+            Some(false),
+            None,
+            None,
+        )
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_task = tokio::spawn(serve_tcp(state.clone(), listener));
+
+    // Seed main branch using full rw token.
+    let wt = tmp.path().join("wt_desk");
+    let rw_url = format!("http://alice:{rw_token}@{addr}/alice/demo.git");
+    assert!(
+        Command::new("git")
+            .args(["clone", &rw_url, wt.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    configure_git_identity(&wt);
+    fs::write(wt.join("README.md"), "hello\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["commit", "-m", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&wt)
+            .args(["push", "origin", "HEAD:refs/heads/main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Create orphan desk snapshot commit and push to refs/desk/state using desk:write PAT.
+    let desk_wt = tmp.path().join("desk_state");
+    fs::create_dir_all(&desk_wt).unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&desk_wt)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    configure_git_identity(&desk_wt);
+    fs::write(
+        desk_wt.join("DESK-1.json"),
+        r#"{"title":"ship desk:write"}"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&desk_wt)
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&desk_wt)
+            .args(["commit", "-m", "desk: sync 1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let desk_demo_url = format!("http://alice:{desk_token}@{addr}/alice/demo.git");
+    let push_desk_1 = Command::new("git")
+        .current_dir(&desk_wt)
+        .args(["push", &desk_demo_url, "HEAD:refs/desk/state"])
+        .output()
+        .unwrap();
+    assert!(
+        push_desk_1.status.success(),
+        "desk:write PAT must allow creating refs/desk/state: {}",
+        String::from_utf8_lossy(&push_desk_1.stderr)
+    );
+
+    // Fast-forward update to refs/desk/state succeeds.
+    fs::write(desk_wt.join("DESK-2.json"), r#"{"title":"follow-up"}"#).unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&desk_wt)
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&desk_wt)
+            .args(["commit", "-m", "desk: sync 2"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let push_desk_2 = Command::new("git")
+        .current_dir(&desk_wt)
+        .args(["push", &desk_demo_url, "HEAD:refs/desk/state"])
+        .output()
+        .unwrap();
+    assert!(
+        push_desk_2.status.success(),
+        "desk:write PAT must allow fast-forward refs/desk/state: {}",
+        String::from_utf8_lossy(&push_desk_2.stderr)
+    );
+
+    // Pushing code branches or tags with desk:write PAT is rejected.
+    let push_branch = Command::new("git")
+        .current_dir(&desk_wt)
+        .args(["push", &desk_demo_url, "HEAD:refs/heads/hijack"])
+        .status()
+        .unwrap();
+    assert!(
+        !push_branch.success(),
+        "desk:write PAT must not push code branches"
+    );
+
+    assert!(
+        Command::new("git")
+            .current_dir(&desk_wt)
+            .args(["tag", "v9.9.9"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let push_tag = Command::new("git")
+        .current_dir(&desk_wt)
+        .args(["push", &desk_demo_url, "refs/tags/v9.9.9"])
+        .status()
+        .unwrap();
+    assert!(!push_tag.success(), "desk:write PAT must not push tags");
+
+    // Force-pushing or deleting refs/desk/state with desk:write PAT is rejected.
+    assert!(
+        Command::new("git")
+            .current_dir(&desk_wt)
+            .args(["commit", "--amend", "-m", "rewritten desk sync"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let force_desk = Command::new("git")
+        .current_dir(&desk_wt)
+        .args(["push", "--force", &desk_demo_url, "HEAD:refs/desk/state"])
+        .status()
+        .unwrap();
+    assert!(
+        !force_desk.success(),
+        "desk:write PAT must not force-push refs/desk/state"
+    );
+    let delete_desk = Command::new("git")
+        .current_dir(&desk_wt)
+        .args(["push", &desk_demo_url, ":refs/desk/state"])
+        .status()
+        .unwrap();
+    assert!(
+        !delete_desk.success(),
+        "desk:write PAT must not delete refs/desk/state"
+    );
+
+    // Pushing refs/desk/state to another repo outside repo_grants is rejected.
+    let desk_other_url = format!("http://alice:{desk_token}@{addr}/acme/robot.git");
+    let push_other = Command::new("git")
+        .current_dir(&desk_wt)
+        .args(["push", &desk_other_url, "HEAD:refs/desk/state"])
+        .status()
+        .unwrap();
+    assert!(
+        !push_other.success(),
+        "repo-scoped desk:write PAT must not push to another repo"
+    );
+
+    // API checks: Radicle issue creation allowed on alice/demo, denied on acme/robot, patches & repo creation denied.
+    let http = reqwest::Client::new();
+    let issue_ok = http
+        .post(format!("{base_url}/api/v1/repos/alice/demo/issues"))
+        .bearer_auth(&desk_token)
+        .json(&serde_json::json!({ "title": "Synced from Desk", "body": "COB mirror" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issue_ok.status(), 201);
+
+    let issue_other = http
+        .post(format!("{base_url}/api/v1/repos/acme/robot/issues"))
+        .bearer_auth(&desk_token)
+        .json(&serde_json::json!({ "title": "Out of scope", "body": "denied" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issue_other.status(), 403);
+
+    let patches_read = http
+        .get(format!("{base_url}/api/v1/veco/repo/alice/demo/-/patches"))
+        .bearer_auth(&desk_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patches_read.status(), 200);
+
+    let patch_denied = http
+        .post(format!("{base_url}/api/v1/veco/repo/alice/demo/-/patches"))
+        .bearer_auth(&desk_token)
+        .json(&serde_json::json!({
+            "title": "Blocked patch",
+            "description": "",
+            "base_branch": "main",
+            "head_branch": "main"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_denied.status(), 403);
+
+    let create_repo_denied = http
+        .post(format!("{base_url}/api/v1/user/repos"))
+        .bearer_auth(&desk_token)
+        .json(&serde_json::json!({ "name": "blocked-repo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_repo_denied.status(), 403);
+
+    server_task.abort();
+}

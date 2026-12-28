@@ -139,6 +139,7 @@ impl Policy {
                     actions: vec![
                         "repo:*".to_string(),
                         "folder:*".to_string(),
+                        "desk:*".to_string(),
                         "ref:*".to_string(),
                         "tag:*".to_string(),
                         "issue:*".to_string(),

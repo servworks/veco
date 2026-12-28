@@ -104,18 +104,17 @@ pub async fn handle_smart_git(
     };
     let principal = ctx.principal;
 
-    let action = if service == "git-receive-pack" {
-        "repo:write"
-    } else {
-        "repo:read"
-    };
-
     let policy = match Policy::load_or_default(&state.config.policy_path()) {
         Ok(p) => p,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     let acl = AclEngine::new(policy, state.store.clone());
-    let decision = match acl.evaluate(&AuthzRequest {
+    let mut action = if service == "git-receive-pack" {
+        "repo:write"
+    } else {
+        "repo:read"
+    };
+    let mut decision = match acl.evaluate(&AuthzRequest {
         principal: principal.clone(),
         action: action.to_string(),
         path: rp.clone(),
@@ -125,6 +124,22 @@ pub async fn handle_smart_git(
         Ok(d) => d,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    if !decision.allowed && service == "git-receive-pack" && !rp.is_wiki() {
+        match acl.evaluate(&AuthzRequest {
+            principal: principal.clone(),
+            action: "desk:write".to_string(),
+            path: rp.clone(),
+            ref_name: None,
+            repo: None,
+        }) {
+            Ok(desk_dec) if desk_dec.allowed => {
+                action = "desk:write";
+                decision = desk_dec;
+            }
+            Ok(_) => {}
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    }
     let _ =
         AuditLog::new(&state.config.state_dir).record(&principal.label(), action, None, &decision);
 

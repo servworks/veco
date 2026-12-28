@@ -20,6 +20,7 @@ pub const STANDARD_ACTIONS: &[&str] = &[
     "repo:restore",
     "repo:purge",
     "repo:archive",
+    "desk:write",
     "ref:push",
     "ref:force-push",
     "ref:delete",
@@ -299,8 +300,8 @@ impl AclEngine {
             }
             let permitted_by_key = match req.action.as_str() {
                 "repo:read" => true,
-                "repo:write" | "ref:push" | "ref:force-push" | "ref:delete" | "tag:create"
-                | "tag:delete" => *writable,
+                "repo:write" | "desk:write" | "ref:push" | "ref:force-push" | "ref:delete"
+                | "tag:create" | "tag:delete" => *writable,
                 _ => false,
             };
             if !permitted_by_key {
@@ -668,7 +669,13 @@ fn rule_matches(
 
     let mut action_ok = false;
     for pat in &rule.actions {
-        if compile_glob(pat)?.is_match(action) {
+        let matcher = compile_glob(pat)?;
+        if matcher.is_match(action)
+            || (action == "desk:write"
+                && rule.effect == Effect::Allow
+                && rule.refs.is_empty()
+                && (matcher.is_match("ref:push") || matcher.is_match("repo:write")))
+        {
             action_ok = true;
             break;
         }
@@ -701,6 +708,7 @@ fn is_archived_blocked_action(action: &str) -> bool {
     matches!(
         action,
         "repo:write"
+            | "desk:write"
             | "ref:push"
             | "ref:force-push"
             | "ref:delete"
@@ -723,6 +731,7 @@ fn team_permission_allows(perm: TeamPermission, action: &str) -> bool {
                 || matches!(
                     action,
                     "repo:write"
+                        | "desk:write"
                         | "ref:push"
                         | "tag:create"
                         | "issue:write"
@@ -1022,5 +1031,188 @@ require_ci = true
             .unwrap();
         assert!(!arch_dec.allowed);
         assert_eq!(arch_dec.reason, DecisionReason::ArchivedLock);
+    }
+
+    #[test]
+    fn desk_write_scope_and_legacy_policy_compat() {
+        let (_tmp, _cfg, store, mgr) = setup_fixture();
+        store
+            .create_org_team("acme", "observers", None, TeamPermission::Read)
+            .unwrap();
+        store.add_team_member("acme", "observers", "bob").unwrap();
+
+        let team_rp = RepoPath::parse("acme/robotics/arm").unwrap();
+        let priv_rp = RepoPath::parse("bresilla/private/secret").unwrap();
+        mgr.create_repo(&team_rp, Some(false), None, None).unwrap();
+        mgr.create_repo(&priv_rp, Some(true), None, None).unwrap();
+
+        // Legacy policy without `desk:*` in owner-own-namespace.
+        let legacy_policy: Policy = toml::from_str(
+            r#"
+[[rules]]
+id = "owner-legacy"
+principals = ["$OWNER"]
+paths = ["**"]
+actions = ["repo:*", "ref:*", "issue:*", "patch:*"]
+effect = "allow"
+
+[[rules]]
+id = "bot-desk-only"
+principals = ["user:bob"]
+paths = ["bresilla/**"]
+actions = ["desk:write", "repo:read"]
+effect = "allow"
+
+[[rules]]
+id = "bot-no-code-push"
+principals = ["user:bob"]
+paths = ["bresilla/**"]
+actions = ["ref:push"]
+effect = "deny"
+"#,
+        )
+        .unwrap();
+        let engine = AclEngine::new(legacy_policy, store);
+
+        let mut grants = BTreeMap::new();
+        grants.insert(
+            "bresilla/private/*".to_string(),
+            crate::auth::VecoRepoPerm {
+                read: true,
+                write: true,
+                admin: false,
+            },
+        );
+        let owner_desk = Principal::User {
+            username: "bresilla".into(),
+            is_admin: false,
+            token_scopes: Some(vec![TokenScope::DeskWrite]),
+            repo_grants: Some(grants),
+        };
+
+        assert!(
+            engine
+                .evaluate(&AuthzRequest {
+                    principal: owner_desk.clone(),
+                    action: "desk:write".into(),
+                    path: priv_rp.clone(),
+                    ref_name: Some("refs/desk/state".into()),
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            engine
+                .evaluate(&AuthzRequest {
+                    principal: owner_desk.clone(),
+                    action: "issue:write".into(),
+                    path: priv_rp.clone(),
+                    ref_name: None,
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+        for blocked in [
+            "repo:write",
+            "repo:create",
+            "ref:push",
+            "ref:force-push",
+            "ref:delete",
+            "tag:create",
+            "patch:write",
+        ] {
+            let dec = engine
+                .evaluate(&AuthzRequest {
+                    principal: owner_desk.clone(),
+                    action: blocked.into(),
+                    path: priv_rp.clone(),
+                    ref_name: Some("refs/heads/main".into()),
+                    repo: None,
+                })
+                .unwrap();
+            assert!(!dec.allowed, "desk:write token must deny {blocked}");
+            assert_eq!(dec.reason, DecisionReason::TokenScopeDenied);
+        }
+
+        // Scoped repo_grants blocks repos outside the granted folder.
+        let other_dec = engine
+            .evaluate(&AuthzRequest {
+                principal: owner_desk.clone(),
+                action: "desk:write".into(),
+                path: team_rp.clone(),
+                ref_name: Some("refs/desk/state".into()),
+                repo: None,
+            })
+            .unwrap();
+        assert!(!other_dec.allowed);
+        assert_eq!(other_dec.reason, DecisionReason::TokenScopeDenied);
+
+        // Team writer allowed, team reader denied.
+        let alice_desk = Principal::User {
+            username: "alice".into(),
+            is_admin: false,
+            token_scopes: Some(vec![TokenScope::DeskWrite]),
+            repo_grants: None,
+        };
+        assert!(
+            engine
+                .evaluate(&AuthzRequest {
+                    principal: alice_desk,
+                    action: "desk:write".into(),
+                    path: team_rp.clone(),
+                    ref_name: Some("refs/desk/state".into()),
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+        let bob_desk = Principal::User {
+            username: "bob".into(),
+            is_admin: false,
+            token_scopes: Some(vec![TokenScope::DeskWrite]),
+            repo_grants: None,
+        };
+        assert!(
+            !engine
+                .evaluate(&AuthzRequest {
+                    principal: bob_desk.clone(),
+                    action: "desk:write".into(),
+                    path: team_rp,
+                    ref_name: Some("refs/desk/state".into()),
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+
+        // Explicit RuleDeny on ref:push does not override explicit RuleAllow on desk:write.
+        assert!(
+            engine
+                .evaluate(&AuthzRequest {
+                    principal: bob_desk,
+                    action: "desk:write".into(),
+                    path: priv_rp.clone(),
+                    ref_name: Some("refs/desk/state".into()),
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+
+        // Archived repository blocks desk:write.
+        mgr.set_archived(&priv_rp, true).unwrap();
+        let arch = engine
+            .evaluate(&AuthzRequest {
+                principal: owner_desk,
+                action: "desk:write".into(),
+                path: priv_rp,
+                ref_name: Some("refs/desk/state".into()),
+                repo: None,
+            })
+            .unwrap();
+        assert!(!arch.allowed);
+        assert_eq!(arch.reason, DecisionReason::ArchivedLock);
     }
 }

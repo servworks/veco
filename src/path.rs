@@ -345,6 +345,13 @@ pub fn is_internal_ref(ref_name: &str) -> bool {
         || ref_name.starts_with("refs/pull/")
 }
 
+/// Checks whether a Git reference name targets the Desk state namespace (`refs/desk/*`).
+pub fn is_desk_ref(ref_name: &str) -> bool {
+    ref_name
+        .strip_prefix("refs/desk/")
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +397,10 @@ mod tests {
         assert!(is_internal_ref("refs/pull/1/head"));
         assert!(!is_internal_ref("refs/heads/main"));
         assert!(!is_internal_ref("refs/tags/v1.0.0"));
+        assert!(is_desk_ref("refs/desk/state"));
+        assert!(is_desk_ref("refs/desk/proj/state"));
+        assert!(!is_desk_ref("refs/desk"));
+        assert!(!is_desk_ref("refs/desk/"));
+        assert!(!is_desk_ref("refs/heads/main"));
     }
 }

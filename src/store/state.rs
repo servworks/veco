@@ -232,6 +232,8 @@ pub enum TokenScope {
     RepoRead,
     /// Write repositories, push refs, edit files.
     RepoWrite,
+    /// Sync Desk orphan refs (`refs/desk/*`), read repo metadata, and manage Radicle issues.
+    DeskWrite,
     /// Create and edit issues.
     IssueWrite,
     /// Create, review, and merge patches.
@@ -255,6 +257,7 @@ impl TokenScope {
             "admin" | "*" => Ok(Self::Admin),
             "repo:read" | "repo_read" => Ok(Self::RepoRead),
             "repo:write" | "repo_write" => Ok(Self::RepoWrite),
+            "desk:write" | "desk_write" => Ok(Self::DeskWrite),
             "issue:write" | "issue_write" => Ok(Self::IssueWrite),
             "patch:write" | "patch_write" => Ok(Self::PatchWrite),
             "org:admin" | "org_admin" => Ok(Self::OrgAdmin),
@@ -296,6 +299,7 @@ impl TokenScope {
                     | "repo:create"
                     | "folder:read"
                     | "folder:create"
+                    | "desk:write"
                     | "ref:push"
                     | "tag:create"
                     | "release:read"
@@ -310,6 +314,16 @@ impl TokenScope {
                     | "ci:read"
                     | "ci:trigger"
                     | "ci:write"
+            ),
+            Self::DeskWrite => matches!(
+                action,
+                "desk:write"
+                    | "repo:read"
+                    | "folder:read"
+                    | "issue:read"
+                    | "issue:write"
+                    | "patch:read"
+                    | "release:read"
             ),
             Self::IssueWrite => action.starts_with("issue:") || action == "repo:read",
             Self::PatchWrite => action.starts_with("patch:") || action == "repo:read",
