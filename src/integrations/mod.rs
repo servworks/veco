@@ -593,6 +593,60 @@ impl CastIntegration {
         Ok(())
     }
 
+    /// Lists recent Cast runs of a repository, newest first.
+    pub async fn list_runs(
+        cfg: &VecoConfig,
+        repo: &RepoPath,
+        branch: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CastRunInfo>> {
+        let canonical = repo.parent_repo().canonical();
+        let mut query = vec![("repo", canonical.clone()), ("limit", limit.to_string())];
+        query.extend(branch.map(|b| ("branch", b.to_string())));
+        query.extend(status.map(|s| ("status", s.to_string())));
+        let query = query
+            .iter()
+            .map(|(k, v)| format!("{k}={}", crate::cli::client::url_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let path = format!("/api/v1/runs?{query}");
+        let (base, payload) = cast_request(cfg, reqwest::Method::GET, &path).await?;
+        let runs = payload
+            .as_array()
+            .or_else(|| payload.get("runs").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default();
+        Ok(runs
+            .iter()
+            .map(|run| parse_run_info(run, &base, &canonical))
+            .collect())
+    }
+
+    /// Fetches one Cast run with its jobs after verifying that it belongs to `repo`.
+    pub async fn get_run(cfg: &VecoConfig, repo: &RepoPath, run_id: &str) -> Result<CastRunInfo> {
+        let id = validate_path_id("Cast run", run_id)?;
+        Self::verify_run(cfg, repo, &id, None).await?;
+        let path = format!("/api/v1/runs/{id}");
+        let (base, run) = cast_request(cfg, reqwest::Method::GET, &path).await?;
+        let mut info = parse_run_info(&run, &base, &repo.parent_repo().canonical());
+        if info.jobs.is_empty() {
+            let token = resolve_cast_token(cfg)?;
+            info.jobs =
+                fetch_cast_run_jobs(&build_http_client(), &base, token.as_deref(), &id).await;
+        }
+        Ok(info)
+    }
+
+    /// Cancels a queued or running Cast run after verifying that it belongs to `repo`.
+    pub async fn cancel_run(cfg: &VecoConfig, repo: &RepoPath, run_id: &str) -> Result<()> {
+        let id = validate_path_id("Cast run", run_id)?;
+        Self::verify_run(cfg, repo, &id, None).await?;
+        let path = format!("/api/v1/runs/{id}/cancel");
+        cast_request(cfg, reqwest::Method::POST, &path).await?;
+        Ok(())
+    }
+
     /// Proxies inline plain-text build log output from Cast (`GET /api/v1/jobs/{id}/log`).
     pub async fn fetch_job_log(cfg: &VecoConfig, job_id: &str) -> Result<CastJobLogReport> {
         let clean_id = validate_path_id("job_id", job_id)?;
@@ -910,6 +964,77 @@ fn extract_run_repo_path(val: &Value) -> Option<String> {
         return Some(format!("{owner}/{name}"));
     }
     None
+}
+
+async fn cast_request(
+    cfg: &VecoConfig,
+    method: reqwest::Method,
+    path: &str,
+) -> Result<(String, Value)> {
+    let base = cfg
+        .ci
+        .effective_url()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| VecoError::ServiceUnavailable("Cast is not configured".into()))?
+        .trim_end_matches('/')
+        .to_string();
+    let mut req = build_http_client().request(method, format!("{base}{path}"));
+    if let Some(tok) = resolve_cast_token(cfg)? {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| VecoError::ServiceUnavailable(format!("Cast unreachable: {e}")))?;
+    let status = resp.status();
+    match status.as_u16() {
+        200..=299 => {}
+        404 => return Err(VecoError::NotFound("not found on Cast".into())),
+        409 => return Err(VecoError::Conflict("Cast run is not active".into())),
+        code => {
+            return Err(VecoError::ServiceUnavailable(format!(
+                "Cast request failed: HTTP {code}"
+            )));
+        }
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| VecoError::ServiceUnavailable(format!("Cast response failed: {e}")))?;
+    let value = if text.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&text)?
+    };
+    Ok((base, value))
+}
+
+fn parse_run_info(run: &Value, base: &str, repo_path: &str) -> CastRunInfo {
+    let text = |key: &str| {
+        run.get(key)
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    };
+    let id = text("id").or_else(|| text("run_id")).unwrap_or_default();
+    let jobs = parse_cast_jobs_from_value(run.get("jobs"));
+    CastRunInfo {
+        repo_path: repo_path.to_string(),
+        branch: text("branch").or_else(|| text("ref")).unwrap_or_default(),
+        commit_oid: extract_run_commit(run).unwrap_or_default().to_string(),
+        status: text("status").unwrap_or_else(|| "unknown".into()),
+        url: text("url").or_else(|| Some(format!("{base}/runs/{id}"))),
+        error: text("error"),
+        created_at: parse_json_timestamp(run.get("created_at")),
+        started_at: parse_json_timestamp(run.get("started_at")),
+        finished_at: parse_json_timestamp(run.get("finished_at")),
+        test_failures: jobs
+            .iter()
+            .flat_map(|j| j.test_failures.iter().cloned())
+            .collect(),
+        jobs,
+        id,
+    }
 }
 
 async fn fetch_cast_repo_map(

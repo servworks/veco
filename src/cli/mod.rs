@@ -3,9 +3,19 @@
 pub mod acl;
 pub mod client;
 pub mod config;
+pub mod context;
+pub mod extension;
+pub mod filter;
+pub mod forge;
 pub mod git;
+pub mod input;
 pub mod ops;
 pub mod radicle;
+pub mod settings;
+pub mod system;
+pub mod tracker;
+pub mod view;
+pub mod workdir;
 pub mod workspace;
 
 use std::collections::BTreeMap;
@@ -63,6 +73,18 @@ pub struct Cli {
     #[arg(long = "as", global = true)]
     pub acting_user: Option<String>,
 
+    /// Repository to work on (defaults to `$VECO_REPO` or the current checkout).
+    #[arg(short = 'R', long, global = true, value_name = "REPO")]
+    pub repository: Option<String>,
+
+    /// Filter the JSON output with a jq program.
+    #[arg(long, global = true, value_name = "EXPR")]
+    pub jq: Option<String>,
+
+    /// Print JSON with only these comma-separated fields.
+    #[arg(long, global = true, value_name = "FIELDS")]
+    pub fields: Option<String>,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Command,
@@ -82,12 +104,13 @@ pub enum Command {
     /// Manage native Radicle issues (`xyz.radicle.issue`).
     Issue(radicle::IssueCmd),
     /// Manage native Radicle patches, code reviews, stacks, and merge queue.
+    #[command(alias = "pr")]
     Patch(radicle::PatchCmd),
     /// Manage users, SSH/GPG keys, and Gitolite-grade ACL policies.
     User(UserCmd),
     /// Personal workspace, organizations, feed, inbox, search, snippets, social coding, and repository intelligence.
     Workspace(workspace::WorkspaceCmd),
-    /// System health, remote maintenance, live events, languages, OpenAPI schema, and completions.
+    /// API requests, aliases, extensions, settings, health, maintenance, events, and completions.
     System(SystemCmd),
 
     // Hidden compatibility aliases for scripts, NixOS modules, and Git/SSH hooks.
@@ -190,6 +213,12 @@ pub enum AuthAction {
     SshKey(AuthSshKeyCmd),
     /// Manage JWT tokens (`/api/v1/tokens`) or personal access tokens (`--pat`).
     Token(AuthTokenCmd),
+    /// Use veco credentials for Git over HTTPS (`setup`, `credential`).
+    Git {
+        /// Git credential action.
+        #[command(subcommand)]
+        action: system::AuthGitAction,
+    },
     /// Migrate legacy plaintext tokens out of `~/.config/` into `$XDG_STATE_HOME/oath/tokens.toml`.
     MigrateSecrets,
 }
@@ -251,6 +280,8 @@ pub struct AuthTokenCmd {
 /// Remote token actions (`/api/v1/tokens*` by default, or `/api/v1/veco/tokens*` with `--pat`).
 #[derive(Debug, Subcommand)]
 pub enum AuthTokenAction {
+    /// Print the token used for the selected server.
+    Print,
     /// List tokens (JWT ledger entries by default, or PATs with `--pat`).
     #[command(alias = "list")]
     Ls {
@@ -421,6 +452,26 @@ pub struct SystemCmd {
 /// System subcommands.
 #[derive(Debug, Subcommand)]
 pub enum SystemAction {
+    /// Send an authenticated request to the server API.
+    Api(system::ApiArgs),
+    /// Manage command aliases.
+    Alias {
+        /// Alias action.
+        #[command(subcommand)]
+        action: system::AliasAction,
+    },
+    /// Manage extensions that add `veco <name>` commands.
+    Extension {
+        /// Extension action.
+        #[command(subcommand)]
+        action: extension::ExtensionAction,
+    },
+    /// Manage CLI settings such as the editor, pager, and browser.
+    Config {
+        /// Settings action.
+        #[command(subcommand)]
+        action: system::ConfigAction,
+    },
     /// Check server health and Radicle node reachability.
     Health,
     /// Run server diagnostics (`GET /api/v1/veco/doctor`).
@@ -800,12 +851,18 @@ pub enum RepoAction {
     Ls {
         /// Optional namespace prefix (`owner` or `owner/folder`).
         namespace: Option<String>,
+        /// List filters.
+        #[command(flatten)]
+        filter: forge::RepoFilterArgs,
     },
     /// Show repository metadata.
-    #[command(alias = "info", alias = "get")]
+    #[command(alias = "info", alias = "get", alias = "view")]
     Show {
         /// Repository path.
         path: String,
+        /// Print the README.
+        #[arg(long)]
+        readme: bool,
     },
     /// Show aggregated repository summary (branches, tags, languages, README, issues/patches, CI).
     Summary {
@@ -832,6 +889,9 @@ pub enum RepoAction {
         /// Optional template repository path to copy `HEAD` tree into a fresh single commit.
         #[arg(long)]
         template: Option<String>,
+        /// Local checkout steps.
+        #[command(flatten)]
+        local: forge::RepoCreateArgs,
     },
     /// Update repository settings (`description`, visibility, `default_branch`, `topics`).
     #[command(alias = "settings", alias = "set")]
@@ -853,6 +913,9 @@ pub enum RepoAction {
         /// Comma-separated repository topics.
         #[arg(long)]
         topics: Option<String>,
+        /// Incremental changes.
+        #[command(flatten)]
+        extra: forge::RepoEditArgs,
     },
     /// Move or rename a repository.
     Mv {
@@ -898,11 +961,14 @@ pub enum RepoAction {
     Fork {
         /// Source repository path.
         src: String,
-        /// Destination repository path.
-        dst: String,
+        /// Destination repository path (defaults to your namespace).
+        dst: Option<String>,
         /// Mark forked repository as private.
         #[arg(long)]
         private: bool,
+        /// Local checkout steps.
+        #[command(flatten)]
+        local: forge::RepoForkArgs,
     },
     /// Synchronize a forked repository's default branch with its upstream parent.
     SyncFork {
@@ -915,6 +981,32 @@ pub enum RepoAction {
         path: String,
         /// Optional destination directory.
         dest: Option<PathBuf>,
+        /// Transport and extra Git arguments.
+        #[command(flatten)]
+        extra: forge::RepoCloneArgs,
+    },
+    /// Open a repository or file in the browser.
+    Browse {
+        /// Repository path.
+        path: String,
+        /// Repository-relative file, optionally with `:LINE` or `:START-END`.
+        #[arg(long)]
+        file: Option<String>,
+        /// Branch, tag, or commit (defaults to the default branch).
+        #[arg(long)]
+        rev: Option<String>,
+        /// Print the URL instead of opening it.
+        #[arg(short, long)]
+        no_browser: bool,
+    },
+    /// Show, set, or clear the default repository of the current checkout.
+    Default {
+        /// Repository path to set.
+        #[arg(value_name = "REPO")]
+        target: Option<String>,
+        /// Clear the default.
+        #[arg(long, conflicts_with = "target")]
+        unset: bool,
     },
     /// Compare metadata, refs, COBs, and CI across multiple repositories.
     Compare {
@@ -956,6 +1048,18 @@ pub enum RepoAction {
     Branch(git::BranchCmd),
     /// Manage repository tags.
     Tag(git::TagCmd),
+    /// Manage issue and patch labels.
+    Label {
+        /// Label action.
+        #[command(subcommand)]
+        action: forge::LabelAction,
+    },
+    /// Manage issue and patch milestones.
+    Milestone {
+        /// Milestone action.
+        #[command(subcommand)]
+        action: forge::MilestoneAction,
+    },
     /// Manage releases backed by annotated Git tags.
     Release(git::ReleaseCmd),
     /// Manage repository wiki pages.
@@ -970,7 +1074,7 @@ pub enum RepoAction {
     Mirror(ops::MirrorCmd),
     /// Manage repository webhooks, HMAC delivery logs, and replay.
     Webhook(ops::WebhookCmd),
-    /// Manage `cast` CI triggers, statuses, job logs, and rebuilds.
+    /// Manage `cast` CI runs, logs, triggers, and statuses.
     Ci(ops::CiCmd),
     /// Manage Radicle P2P publication, sync, seeds, and delegates.
     Rad(radicle::RadCmd),
@@ -1149,6 +1253,40 @@ pub async fn run(cli: Cli) -> Result<()> {
                 .await
                 .map_err(config::from_oath_error);
         }
+        Command::System(SystemCmd {
+            action: SystemAction::Alias { action },
+        }) => return emit_view(&cli.command, &system::alias(action)?, &global),
+        Command::System(SystemCmd {
+            action: SystemAction::Config { action },
+        }) => return emit_view(&cli.command, &system::config(action)?, &global),
+        Command::System(SystemCmd {
+            action: SystemAction::Extension { action },
+        }) => {
+            let val = extension::handle(action, &global).await?;
+            return emit_remote_value(&val, &global);
+        }
+        Command::Repo(RepoCmd {
+            action: RepoAction::Default { target, unset },
+        }) => {
+            let val = forge::default_repo(target.as_deref(), *unset)?;
+            return emit_remote_value(&val, &global);
+        }
+        Command::Auth(AuthCmd {
+            action: AuthAction::Git { action },
+        }) => return system::auth_git(action, &global).await,
+        Command::Auth(AuthCmd {
+            action:
+                AuthAction::Token(AuthTokenCmd {
+                    action: AuthTokenAction::Print,
+                }),
+        }) => {
+            let rc = connect(&global).await?;
+            let token = rc
+                .token()
+                .ok_or_else(|| VecoError::Unauthorized("no token stored for this server".into()))?;
+            println!("{token}");
+            return Ok(());
+        }
         Command::Auth(AuthCmd {
             action: AuthAction::MigrateSecrets,
         }) => {
@@ -1171,11 +1309,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         cli.local || (!explicit_remote && (cli.repos_dir.is_some() || cli.state_dir.is_some()));
 
     if !is_local_only_command(&cli.command) && !local_storage_override {
-        let api = global
-            .api_client(config::VECO_APP, "veco")
-            .await
-            .map_err(config::from_oath_error)?;
-        let rc = client::RemoteClient::new(api.base_url.as_str(), api.token);
+        let rc = connect(&global).await?;
 
         if let Command::System(SystemCmd {
             action: SystemAction::Events(ref cmd),
@@ -1183,6 +1317,13 @@ pub async fn run(cli: Cli) -> Result<()> {
         {
             return ops::handle_events_remote(rc.base_url(), rc.token(), cmd, global.is_json())
                 .await;
+        }
+
+        if let Command::System(SystemCmd {
+            action: SystemAction::Api(ref args),
+        }) = cli.command
+        {
+            return system::api(&rc, args, cli.repository.as_deref(), &global).await;
         }
 
         let val = rc.execute_remote(&cli.command).await?;
@@ -1196,7 +1337,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             return oath::cli::emit_output(&global, &val, |fmt| print_whoami_human(&val, fmt))
                 .map_err(config::from_oath_error);
         }
-        return emit_remote_value(&val, &global);
+        emit_view(&cli.command, &val, &global)?;
+        match view::exit_code(&cli.command, &val) {
+            0 => return Ok(()),
+            code => std::process::exit(code),
+        }
     }
 
     // 3. Explicit local / server / admin mode.
@@ -1260,6 +1405,10 @@ pub async fn run(cli: Cli) -> Result<()> {
                 print_completions::<Cli>("veco", shell);
                 Ok(())
             }
+            SystemAction::Api(_)
+            | SystemAction::Alias { .. }
+            | SystemAction::Extension { .. }
+            | SystemAction::Config { .. } => Err(radicle::needs_server()),
         },
         Command::SshKeys { veco_bin } => {
             let bin = veco_bin.unwrap_or_else(|| {
@@ -1296,6 +1445,15 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// Connects to the selected server.
+pub(crate) async fn connect(global: &GlobalArgs) -> Result<client::RemoteClient> {
+    let api = global
+        .api_client(config::VECO_APP, "veco")
+        .await
+        .map_err(config::from_oath_error)?;
+    Ok(client::RemoteClient::new(api.base_url.as_str(), api.token))
+}
+
 fn is_local_only_command(cmd: &Command) -> bool {
     matches!(
         cmd,
@@ -1316,6 +1474,14 @@ fn is_local_only_command(cmd: &Command) -> bool {
 // -----------------------------------------------------------------------------
 // Output Formatting (`oath::cli::Table` / `print_kv` / deterministic JSON)
 // -----------------------------------------------------------------------------
+
+/// Prints a command result through its dedicated view, or generically without one.
+fn emit_view(command: &Command, val: &Value, global: &GlobalArgs) -> Result<()> {
+    if global.is_json() || global.quiet || !view::render(command, val, global)? {
+        emit_remote_value(val, global)?;
+    }
+    Ok(())
+}
 
 /// Renders a JSON response as deterministic pretty JSON when `--json` is set, or aligned human tables / KV otherwise.
 pub fn emit_remote_value(val: &Value, global: &GlobalArgs) -> Result<()> {
@@ -1805,6 +1971,7 @@ fn handle_local_auth_token(
 ) -> Result<()> {
     let json = global.is_json();
     match cmd.action {
+        AuthTokenAction::Print => Err(radicle::needs_server()),
         AuthTokenAction::Ls { user, .. } => {
             let tokens: Vec<_> = store
                 .list_tokens()?
@@ -1828,6 +1995,7 @@ fn handle_local_auth_token(
             sub,
             name,
             scopes,
+            repos,
             expires_days,
             ..
         } => {
@@ -1845,8 +2013,30 @@ fn handle_local_auth_token(
             if parsed_scopes.is_empty() {
                 parsed_scopes.push(TokenScope::Read);
             }
+            let mut repo_map = std::collections::BTreeMap::new();
+            for spec in repos {
+                let (pattern, perm) = parse_repo_grant_spec(&spec)?;
+                repo_map
+                    .entry(pattern)
+                    .and_modify(|existing: &mut crate::auth::VecoRepoPerm| {
+                        existing.merge_or(&perm);
+                    })
+                    .or_insert(perm);
+            }
+            let grants = if repo_map.is_empty() {
+                None
+            } else {
+                Some(repo_map)
+            };
             let expires_at = expires_days.map(|d| Utc::now() + Duration::days(d));
-            let (raw, record) = auth.create_token(&user, &name, parsed_scopes, expires_at)?;
+            let (raw, record) = auth.create_token_with_grants(
+                &user,
+                &name,
+                parsed_scopes,
+                expires_at,
+                None,
+                grants,
+            )?;
             if json {
                 return emit_json(&CreatedTokenOutput { token: raw, record });
             }
@@ -2146,11 +2336,13 @@ async fn handle_repo(
 ) -> Result<()> {
     let auth = AuthService::new(store.clone());
     match cmd.action {
-        RepoAction::Ls { namespace } => {
+        RepoAction::Ls { namespace, filter } => {
             let list = match namespace {
                 Some(ns) => store.list_repos_under(&NamespacePath::parse(&ns)?)?,
                 None => store.list_repos()?,
             };
+            let kept = filter.apply(serde_json::to_value(list)?);
+            let list: Vec<crate::store::RepoRecord> = serde_json::from_value(kept)?;
             if json {
                 return emit_json(&list);
             }
@@ -2173,7 +2365,9 @@ async fn handle_repo(
             description,
             default_branch,
             template,
+            local,
         } => {
+            radicle::server_only(&local)?;
             let rp = RepoPath::parse(&path)?;
             let priv_opt = if private {
                 Some(true)
@@ -2209,7 +2403,8 @@ async fn handle_repo(
             println!("created repo {} ({})", rec.path, rec.uuid);
             Ok(())
         }
-        RepoAction::Show { path } => {
+        RepoAction::Show { path, readme } => {
+            radicle::server_only(&readme)?;
             let rp = RepoPath::parse(&path)?;
             let rec = store
                 .get_repo_by_path(&rp)?
@@ -2273,7 +2468,9 @@ async fn handle_repo(
             public,
             default_branch,
             topics,
+            extra,
         } => {
+            radicle::server_only(&extra)?;
             let rp = RepoPath::parse(&path)?;
             let rec = store
                 .get_repo_by_path(&rp)?
@@ -2386,7 +2583,16 @@ async fn handle_repo(
             println!("repo {} watchers={}", rec.path, rec.watchers.len());
             Ok(())
         }
-        RepoAction::Fork { src, dst, private } => {
+        RepoAction::Fork {
+            src,
+            dst,
+            private,
+            local,
+        } => {
+            radicle::server_only(&local)?;
+            let dst = dst.ok_or_else(|| {
+                VecoError::InvalidInput("destination repository path is required".into())
+            })?;
             let priv_opt = if private { Some(true) } else { None };
             let rec =
                 repos.fork_repo(&RepoPath::parse(&src)?, &RepoPath::parse(&dst)?, priv_opt)?;
@@ -2407,7 +2613,8 @@ async fn handle_repo(
             );
             Ok(())
         }
-        RepoAction::Clone { path, dest } => {
+        RepoAction::Clone { path, dest, extra } => {
+            radicle::server_only(&extra)?;
             let rp = RepoPath::parse(&path)?;
             let src_disk = rp.bare_disk_path(repos.repos_dir());
             if !src_disk.exists() {
@@ -2526,6 +2733,10 @@ async fn handle_repo(
                 Ok(())
             }
         },
+        RepoAction::Browse { .. }
+        | RepoAction::Default { .. }
+        | RepoAction::Label { .. }
+        | RepoAction::Milestone { .. } => Err(radicle::needs_server()),
         RepoAction::DeployKey(dcmd) => handle_deploy_key(dcmd, store, &auth, json),
         RepoAction::Mirror(mcmd) => ops::handle_mirror(mcmd, cfg, store, json).await,
         RepoAction::Webhook(wcmd) => ops::handle_webhook(wcmd, cfg, store, json).await,

@@ -28,6 +28,38 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn issues_created_in_a_burst_keep_their_numbers() {
+        let tmp = tempdir().unwrap();
+        let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+        let store = StateStore::open(&cfg.state_dir).unwrap();
+        store
+            .create_user("bresilla", None, None, true, false)
+            .unwrap();
+        let mgr = RepoManager::new(cfg.clone(), store, EventBus::default());
+        let rp = RepoPath::parse("bresilla/burst").unwrap();
+        mgr.create_repo(&rp, None, None, None).unwrap();
+        let bare = rp.bare_disk_path(&cfg.repos_dir);
+        let alice = CommitAuthor {
+            name: "alice".into(),
+            email: "alice@example.com".into(),
+        };
+
+        let create = || CobStore::create_issue(&bare, "Same", "", vec![], vec![], &alice).unwrap();
+        let ids: Vec<String> = (1..=6)
+            .map(|number| {
+                let issue = create();
+                assert_eq!(issue.number, number);
+                issue.id
+            })
+            .collect();
+        CobStore::delete_issue(&bare, "2", &alice).unwrap();
+        let left = CobStore::list_issues(&bare, None).unwrap();
+        let numbers: Vec<u64> = left.iter().map(|i| i.number).collect();
+        assert_eq!(numbers, [1, 3, 4, 5, 6]);
+        assert_eq!(left[1].id, ids[2]);
+    }
+
+    #[test]
     fn native_issue_and_patch_cobs_work_on_private_and_published_repos() {
         let tmp = tempdir().unwrap();
         let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));

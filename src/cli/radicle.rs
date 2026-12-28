@@ -4,6 +4,8 @@ use clap::{Args, Subcommand};
 
 use crate::acl::{AclEngine, AuthzRequest, Policy};
 use crate::auth::Principal;
+use crate::cli::filter::TrackerFilter;
+use crate::cli::input::BodyArgs;
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::events::{EventBus, VecoEvent};
@@ -32,26 +34,37 @@ pub enum IssueAction {
         /// Repository path.
         repo: String,
         /// Optional state filter (`open`, `closed`, `all`).
-        #[arg(long, default_value = "open")]
+        #[arg(short, long, default_value = "open")]
         state: String,
+        /// List filters.
+        #[command(flatten)]
+        filter: IssueFilterArgs,
+    },
+    /// Show open issues assigned to you or opened by you.
+    Status {
+        /// Repository path.
+        repo: String,
     },
     /// Create a new issue.
     #[command(alias = "new")]
     Create {
         /// Repository path.
         repo: String,
-        /// Issue title.
-        #[arg(long)]
-        title: String,
-        /// Issue description markdown.
-        #[arg(long, default_value = "")]
-        body: String,
+        /// Issue title (prompted for on a terminal).
+        #[arg(short, long)]
+        title: Option<String>,
+        /// Issue description.
+        #[command(flatten)]
+        body: BodyArgs,
         /// Comma-separated labels.
-        #[arg(long)]
+        #[arg(short, long, alias = "label")]
         labels: Option<String>,
-        /// Comma-separated assignees.
-        #[arg(long)]
+        /// Comma-separated assignees (`@me` for yourself).
+        #[arg(short, long, alias = "assignee")]
         assignees: Option<String>,
+        /// Milestone title.
+        #[arg(short, long)]
+        milestone: Option<String>,
     },
     /// View an issue and its comments.
     #[command(alias = "view", alias = "get")]
@@ -61,29 +74,40 @@ pub enum IssueAction {
         /// Issue number (`#1`/`1`) or COB OID/prefix.
         id: String,
     },
-    /// Edit an issue's title or description.
+    /// Edit an issue's text, labels, assignees, milestone, pin, or lock.
     Edit {
         /// Repository path.
         repo: String,
         /// Issue number or COB OID.
         id: String,
         /// New title.
-        #[arg(long)]
+        #[arg(short, long)]
         title: Option<String>,
         /// New description.
-        #[arg(long)]
-        body: Option<String>,
+        #[command(flatten)]
+        body: BodyArgs,
+        /// Metadata changes.
+        #[command(flatten)]
+        meta: IssueMetaArgs,
     },
-    /// Add a comment to an issue.
+    /// Add, edit, or delete a comment on an issue.
     Comment {
         /// Repository path.
         repo: String,
         /// Issue number or COB OID.
         id: String,
         /// Comment markdown body.
-        body: String,
+        #[arg(value_name = "BODY", conflicts_with_all = ["body", "body_file"])]
+        text: Option<String>,
+        /// Comment body from a file or editor.
+        #[command(flatten)]
+        body: BodyArgs,
+        /// Existing comment to change.
+        #[command(flatten)]
+        target: CommentTargetArgs,
     },
-    /// Add or remove labels on an issue.
+    /// Add or remove labels on an issue (see `issue edit`).
+    #[command(hide = true)]
     Label {
         /// Repository path.
         repo: String,
@@ -96,7 +120,8 @@ pub enum IssueAction {
         #[arg(long)]
         remove: Option<String>,
     },
-    /// Add or remove assignees on an issue.
+    /// Add or remove assignees on an issue (see `issue edit`).
+    #[command(hide = true)]
     Assign {
         /// Repository path.
         repo: String,
@@ -115,6 +140,9 @@ pub enum IssueAction {
         repo: String,
         /// Issue number or COB OID.
         id: String,
+        /// Closing details.
+        #[command(flatten)]
+        extra: IssueCloseArgs,
     },
     /// Reopen a closed issue.
     Reopen {
@@ -122,7 +150,126 @@ pub enum IssueAction {
         repo: String,
         /// Issue number or COB OID.
         id: String,
+        /// Comment to add when reopening.
+        #[arg(short, long)]
+        comment: Option<String>,
     },
+    /// Delete an issue permanently from listings.
+    #[command(alias = "delete")]
+    Rm {
+        /// Repository path.
+        repo: String,
+        /// Issue number or COB OID.
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Move an issue to another repository.
+    Transfer {
+        /// Repository path.
+        repo: String,
+        /// Issue number or COB OID.
+        id: String,
+        /// Destination repository path.
+        dst: String,
+    },
+    /// Create a branch for working on an issue.
+    Develop {
+        /// Repository path.
+        repo: String,
+        /// Issue number or COB OID.
+        id: String,
+        /// Branch name (defaults to one derived from the issue).
+        #[arg(short, long)]
+        name: Option<String>,
+        /// Branch or revision to start from (defaults to the default branch).
+        #[arg(short = 'B', long)]
+        base: Option<String>,
+        /// Check the branch out in the current checkout.
+        #[arg(short, long)]
+        checkout: bool,
+    },
+}
+
+/// Issue list filters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct IssueFilterArgs {
+    /// Filter by author (`@me` for yourself).
+    #[arg(long)]
+    pub author: Option<String>,
+    /// Filter by assignee (`@me` for yourself).
+    #[arg(short, long)]
+    pub assignee: Option<String>,
+    /// Filter by comma-separated labels.
+    #[arg(short, long, alias = "labels")]
+    pub label: Option<String>,
+    /// Filter by milestone title.
+    #[arg(short, long)]
+    pub milestone: Option<String>,
+    /// Filter by words in the title or description.
+    #[arg(short = 'S', long)]
+    pub search: Option<String>,
+    /// Show only the newest matches.
+    #[arg(short = 'L', long)]
+    pub limit: Option<usize>,
+}
+
+/// Issue metadata changes accepted by `issue edit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct IssueMetaArgs {
+    /// Comma-separated labels to add.
+    #[arg(long)]
+    pub add_label: Option<String>,
+    /// Comma-separated labels to remove.
+    #[arg(long)]
+    pub remove_label: Option<String>,
+    /// Comma-separated assignees to add.
+    #[arg(long)]
+    pub add_assignee: Option<String>,
+    /// Comma-separated assignees to remove.
+    #[arg(long)]
+    pub remove_assignee: Option<String>,
+    /// Set the milestone.
+    #[arg(short, long)]
+    pub milestone: Option<String>,
+    /// Clear the milestone.
+    #[arg(long, conflicts_with = "milestone")]
+    pub remove_milestone: bool,
+    /// Pin the issue.
+    #[arg(long)]
+    pub pin: bool,
+    /// Unpin the issue.
+    #[arg(long, conflicts_with = "pin")]
+    pub unpin: bool,
+    /// Restrict commenting to repository writers.
+    #[arg(long)]
+    pub lock: bool,
+    /// Lift the commenting restriction.
+    #[arg(long, conflicts_with = "lock")]
+    pub unlock: bool,
+}
+
+/// Selects an existing comment instead of adding a new one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct CommentTargetArgs {
+    /// Replace the body of a comment (ID, unique prefix, or `last` for your latest).
+    #[arg(long, value_name = "COMMENT")]
+    pub edit: Option<String>,
+    /// Delete a comment (ID, unique prefix, or `last` for your latest).
+    #[arg(long, value_name = "COMMENT", conflicts_with = "edit")]
+    pub delete: Option<String>,
+}
+
+/// Closing details accepted by `issue close`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct IssueCloseArgs {
+    /// Closing reason.
+    #[arg(short, long, value_parser = ["completed", "not-planned", "duplicate"])]
+    pub reason: Option<String>,
+    /// Comment to add when closing.
+    #[arg(short, long)]
+    pub comment: Option<String>,
 }
 
 /// Patch COB management command (`xyz.radicle.patch`).
@@ -142,31 +289,98 @@ pub enum PatchAction {
         /// Repository path.
         repo: String,
         /// State filter (`open`, `draft`, `merged`, `archived`, `all`).
-        #[arg(long, default_value = "open")]
+        #[arg(short, long, default_value = "open")]
         state: String,
+        /// List filters.
+        #[command(flatten)]
+        filter: PatchFilterArgs,
+    },
+    /// Show the current branch's patch, your patches, and requested reviews.
+    Status {
+        /// Repository path.
+        repo: String,
     },
     /// Create a new patch proposal.
     #[command(alias = "new")]
     Create {
         /// Repository path.
         repo: String,
-        /// Patch title.
-        #[arg(long)]
-        title: String,
-        /// Patch description markdown.
-        #[arg(long, default_value = "")]
-        body: String,
+        /// Patch title (prompted for on a terminal).
+        #[arg(short, long)]
+        title: Option<String>,
+        /// Patch description.
+        #[command(flatten)]
+        body: BodyArgs,
         /// Target base branch (defaults to repository default branch).
-        #[arg(long)]
+        #[arg(short = 'B', long)]
         base: Option<String>,
-        /// Source head branch or commit SHA.
-        #[arg(long)]
-        head: String,
+        /// Source head branch or commit SHA (defaults to the current branch, which is pushed).
+        #[arg(short = 'H', long)]
+        head: Option<String>,
         /// Comma-separated labels.
-        #[arg(long)]
+        #[arg(short, long, alias = "label")]
         labels: Option<String>,
         /// Open as a draft patch.
-        #[arg(long)]
+        #[arg(short, long)]
+        draft: bool,
+        /// Additional patch options.
+        #[command(flatten)]
+        extra: PatchCreateArgs,
+    },
+    /// Check out a patch in the current checkout.
+    #[command(alias = "co")]
+    Checkout {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Local branch name (defaults to the patch's head branch).
+        #[arg(short, long)]
+        branch: Option<String>,
+    },
+    /// Show CI checks for a patch.
+    Checks {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Wait until all checks finish.
+        #[arg(short, long)]
+        watch: bool,
+        /// Seconds between refreshes.
+        #[arg(short, long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
+        interval: u64,
+    },
+    /// Edit a patch's text, base, labels, reviewers, milestone, state, or lock.
+    Edit {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// New title.
+        #[arg(short, long)]
+        title: Option<String>,
+        /// New description.
+        #[command(flatten)]
+        body: BodyArgs,
+        /// New target branch.
+        #[arg(short = 'B', long)]
+        base: Option<String>,
+        /// Metadata changes.
+        #[command(flatten)]
+        meta: PatchMetaArgs,
+    },
+    /// Propose a patch that reverts a merged patch.
+    Revert {
+        /// Repository path.
+        repo: String,
+        /// Patch number or COB OID.
+        id: String,
+        /// Title of the reverting patch.
+        #[arg(short, long)]
+        title: Option<String>,
+        /// Open as a draft patch.
+        #[arg(short, long)]
         draft: bool,
     },
     /// View a patch, revisions, reviews, and comments.
@@ -183,6 +397,12 @@ pub enum PatchAction {
         repo: String,
         /// Patch number or COB OID.
         id: String,
+        /// Show only changed file names.
+        #[arg(long)]
+        name_only: bool,
+        /// Show only per-file line counts.
+        #[arg(long, conflicts_with = "name_only")]
+        stat: bool,
     },
     /// Check whether a patch merges cleanly into its base branch without conflicts.
     Mergeable {
@@ -203,15 +423,28 @@ pub enum PatchAction {
         /// Revision description.
         #[arg(long, default_value = "updated revision")]
         description: String,
+        /// Bring the head branch up to date with its base instead.
+        #[arg(long, conflicts_with = "head")]
+        sync_base: bool,
+        /// Rebase instead of merging the base branch.
+        #[arg(long, requires = "sync_base")]
+        rebase: bool,
     },
-    /// Add a general or inline code-review comment to a patch.
+    /// Add, edit, or delete a general or inline code-review comment on a patch.
     Comment {
         /// Repository path.
         repo: String,
         /// Patch number or COB OID.
         id: String,
         /// Comment markdown body.
-        body: String,
+        #[arg(value_name = "BODY", conflicts_with_all = ["body", "body_file"])]
+        text: Option<String>,
+        /// Comment body from a file or editor.
+        #[command(flatten)]
+        body: BodyArgs,
+        /// Existing comment to change.
+        #[command(flatten)]
+        target: CommentTargetArgs,
         /// Optional file path for an inline diff comment.
         #[arg(long)]
         file: Option<String>,
@@ -237,8 +470,11 @@ pub enum PatchAction {
         #[arg(long, default_value = "merge")]
         strategy: String,
         /// Delete the head branch after a successful merge.
-        #[arg(long)]
+        #[arg(short, long)]
         delete_branch: bool,
+        /// Merge automatically once all requirements are met.
+        #[arg(long, conflicts_with = "delete_branch")]
+        auto: bool,
     },
     /// Close (archive) a patch without merging.
     Close {
@@ -246,6 +482,9 @@ pub enum PatchAction {
         repo: String,
         /// Patch number or COB OID.
         id: String,
+        /// Closing details.
+        #[command(flatten)]
+        extra: PatchCloseArgs,
     },
     /// Reopen a closed or draft patch.
     Reopen {
@@ -253,11 +492,106 @@ pub enum PatchAction {
         repo: String,
         /// Patch number or COB OID.
         id: String,
+        /// Comment to add when reopening.
+        #[arg(short, long)]
+        comment: Option<String>,
     },
     /// Inspect or attach stacked patch metadata.
     Stack(PatchStackCmd),
     /// Manage the merge queue for patches.
     Queue(PatchQueueCmd),
+}
+
+/// Patch list filters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct PatchFilterArgs {
+    /// Filter by author (`@me` for yourself).
+    #[arg(long)]
+    pub author: Option<String>,
+    /// Filter by requested reviewer (`@me` for yourself).
+    #[arg(short, long)]
+    pub reviewer: Option<String>,
+    /// Filter by comma-separated labels.
+    #[arg(short, long, alias = "labels")]
+    pub label: Option<String>,
+    /// Filter by milestone title.
+    #[arg(short, long)]
+    pub milestone: Option<String>,
+    /// Filter by target branch.
+    #[arg(short = 'B', long)]
+    pub base: Option<String>,
+    /// Filter by source branch.
+    #[arg(short = 'H', long)]
+    pub head: Option<String>,
+    /// Filter by words in the title or description.
+    #[arg(short = 'S', long)]
+    pub search: Option<String>,
+    /// Show only the newest matches.
+    #[arg(short = 'L', long)]
+    pub limit: Option<usize>,
+}
+
+/// Additional options accepted by `patch create`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct PatchCreateArgs {
+    /// Take the title and description from the commits.
+    #[arg(long)]
+    pub fill: bool,
+    /// Comma-separated reviewers to request.
+    #[arg(short, long, alias = "reviewer")]
+    pub reviewers: Option<String>,
+    /// Milestone title.
+    #[arg(short, long)]
+    pub milestone: Option<String>,
+    /// Do not push the current branch first.
+    #[arg(long)]
+    pub no_push: bool,
+}
+
+/// Patch metadata changes accepted by `patch edit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct PatchMetaArgs {
+    /// Comma-separated labels to add.
+    #[arg(long)]
+    pub add_label: Option<String>,
+    /// Comma-separated labels to remove.
+    #[arg(long)]
+    pub remove_label: Option<String>,
+    /// Comma-separated reviewers to request.
+    #[arg(long)]
+    pub add_reviewer: Option<String>,
+    /// Comma-separated reviewers to remove.
+    #[arg(long)]
+    pub remove_reviewer: Option<String>,
+    /// Set the milestone.
+    #[arg(short, long)]
+    pub milestone: Option<String>,
+    /// Clear the milestone.
+    #[arg(long, conflicts_with = "milestone")]
+    pub remove_milestone: bool,
+    /// Mark a draft as ready for review.
+    #[arg(long)]
+    pub ready: bool,
+    /// Convert to a draft.
+    #[arg(long, conflicts_with = "ready")]
+    pub draft: bool,
+    /// Restrict commenting to repository writers.
+    #[arg(long)]
+    pub lock: bool,
+    /// Lift the commenting restriction.
+    #[arg(long, conflicts_with = "lock")]
+    pub unlock: bool,
+}
+
+/// Closing details accepted by `patch close`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct PatchCloseArgs {
+    /// Comment to add when closing.
+    #[arg(short, long)]
+    pub comment: Option<String>,
+    /// Delete the head branch.
+    #[arg(short, long)]
+    pub delete_branch: bool,
 }
 
 /// Patch code review command (`veco patch review`).
@@ -596,6 +930,65 @@ fn split_csv(raw: Option<String>) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// Error for commands and options that only work against a server.
+pub(crate) fn needs_server() -> VecoError {
+    VecoError::InvalidInput("this command or option needs a server; remove `--local`".into())
+}
+
+/// Rejects options that local storage mode does not support.
+pub(crate) fn server_only<T: Default + PartialEq>(options: &T) -> Result<()> {
+    if *options == T::default() {
+        Ok(())
+    } else {
+        Err(needs_server())
+    }
+}
+
+fn required_title(title: Option<String>) -> Result<String> {
+    title.ok_or_else(|| VecoError::InvalidInput("--title is required".into()))
+}
+
+impl IssueFilterArgs {
+    /// Builds a list filter, resolving `@me` to `me`.
+    pub fn build<'a>(&'a self, me: Option<&'a str>) -> TrackerFilter<'a> {
+        TrackerFilter {
+            equals: vec![
+                ("author", resolve_me(&self.author, me)),
+                ("milestone", self.milestone.as_deref()),
+            ],
+            contains: vec![("assignees", resolve_me(&self.assignee, me))],
+            labels: self.label.as_deref(),
+            search: self.search.as_deref(),
+            limit: self.limit,
+        }
+    }
+}
+
+impl PatchFilterArgs {
+    /// Builds a list filter, resolving `@me` to `me`.
+    pub fn build<'a>(&'a self, me: Option<&'a str>) -> TrackerFilter<'a> {
+        TrackerFilter {
+            equals: vec![
+                ("author", resolve_me(&self.author, me)),
+                ("milestone", self.milestone.as_deref()),
+                ("base_branch", self.base.as_deref()),
+                ("head_branch", self.head.as_deref()),
+            ],
+            contains: vec![("requested_reviewers", resolve_me(&self.reviewer, me))],
+            labels: self.label.as_deref(),
+            search: self.search.as_deref(),
+            limit: self.limit,
+        }
+    }
+}
+
+fn resolve_me<'a>(value: &'a Option<String>, me: Option<&'a str>) -> Option<&'a str> {
+    match value.as_deref() {
+        Some("@me") => me,
+        other => other,
+    }
+}
+
 fn author_for(actor: &str) -> CommitAuthor {
     CommitAuthor {
         name: actor.to_string(),
@@ -627,7 +1020,11 @@ pub fn handle_issue(
 ) -> Result<()> {
     let author = author_for(actor);
     match cmd.action {
-        IssueAction::Ls { repo, state } => {
+        IssueAction::Ls {
+            repo,
+            state,
+            filter: wanted,
+        } => {
             let rp = RepoPath::parse(&repo)?;
             let filter = match state.to_ascii_lowercase().as_str() {
                 "open" => Some(IssueState::Open),
@@ -640,6 +1037,10 @@ pub fn handle_issue(
                 }
             };
             let issues = CobStore::list_issues(&rp.bare_disk_path(&cfg.repos_dir), filter)?;
+            let kept = wanted
+                .build(Some(actor))
+                .apply(serde_json::to_value(issues)?);
+            let issues: Vec<crate::radicle::Issue> = serde_json::from_value(kept)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&issues)?);
                 return Ok(());
@@ -662,7 +1063,11 @@ pub fn handle_issue(
             body,
             labels,
             assignees,
+            milestone,
         } => {
+            server_only(&milestone)?;
+            let title = required_title(title)?;
+            let body = body.resolve("")?.unwrap_or_default();
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let issue = CobStore::create_issue(
@@ -720,7 +1125,10 @@ pub fn handle_issue(
             id,
             title,
             body,
+            meta,
         } => {
+            server_only(&meta)?;
+            let body = body.resolve("")?;
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let issue = CobStore::edit_issue(
@@ -744,7 +1152,15 @@ pub fn handle_issue(
             }
             Ok(())
         }
-        IssueAction::Comment { repo, id, body } => {
+        IssueAction::Comment {
+            repo,
+            id,
+            text,
+            body,
+            target,
+        } => {
+            server_only(&target)?;
+            let body = body.require(text.as_deref())?;
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let issue = CobStore::comment_issue(
@@ -830,7 +1246,8 @@ pub fn handle_issue(
             }
             Ok(())
         }
-        IssueAction::Close { repo, id } => {
+        IssueAction::Close { repo, id, extra } => {
+            server_only(&extra)?;
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let issue = CobStore::set_issue_state(
@@ -853,7 +1270,8 @@ pub fn handle_issue(
             }
             Ok(())
         }
-        IssueAction::Reopen { repo, id } => {
+        IssueAction::Reopen { repo, id, comment } => {
+            server_only(&comment)?;
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let issue = CobStore::set_issue_state(
@@ -876,6 +1294,10 @@ pub fn handle_issue(
             }
             Ok(())
         }
+        IssueAction::Status { .. }
+        | IssueAction::Rm { .. }
+        | IssueAction::Transfer { .. }
+        | IssueAction::Develop { .. } => Err(needs_server()),
     }
 }
 
@@ -890,7 +1312,11 @@ pub fn handle_patch(
 ) -> Result<()> {
     let author = author_for(actor);
     match cmd.action {
-        PatchAction::Ls { repo, state } => {
+        PatchAction::Ls {
+            repo,
+            state,
+            filter: wanted,
+        } => {
             let rp = RepoPath::parse(&repo)?;
             let filter = match state.to_ascii_lowercase().as_str() {
                 "open" => Some(PatchState::Open),
@@ -905,6 +1331,10 @@ pub fn handle_patch(
                 }
             };
             let patches = CobStore::list_patches(&rp.bare_disk_path(&cfg.repos_dir), filter)?;
+            let kept = wanted
+                .build(Some(actor))
+                .apply(serde_json::to_value(patches)?);
+            let patches: Vec<crate::radicle::Patch> = serde_json::from_value(kept)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&patches)?);
                 return Ok(());
@@ -930,7 +1360,12 @@ pub fn handle_patch(
             head,
             labels,
             draft,
+            extra,
         } => {
+            server_only(&extra)?;
+            let title = required_title(title)?;
+            let body = body.resolve("")?.unwrap_or_default();
+            let head = head.ok_or_else(|| VecoError::InvalidInput("--head is required".into()))?;
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let base_branch = base.unwrap_or_else(|| rec.default_branch.clone());
@@ -985,7 +1420,13 @@ pub fn handle_patch(
             }
             Ok(())
         }
-        PatchAction::Diff { repo, id } => {
+        PatchAction::Diff {
+            repo,
+            id,
+            name_only,
+            stat,
+        } => {
+            server_only(&(name_only || stat))?;
             let rp = RepoPath::parse(&repo)?;
             let diff = CobStore::diff_patch(&rp.bare_disk_path(&cfg.repos_dir), &id)?;
             if json {
@@ -1015,7 +1456,10 @@ pub fn handle_patch(
             id,
             head,
             description,
+            sync_base,
+            ..
         } => {
+            server_only(&sync_base)?;
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let bare = rp.bare_disk_path(&cfg.repos_dir);
@@ -1043,12 +1487,16 @@ pub fn handle_patch(
         PatchAction::Comment {
             repo,
             id,
+            text,
             body,
+            target,
             file,
             line,
             side,
             commit,
         } => {
+            server_only(&target)?;
+            let body = body.require(text.as_deref())?;
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let location = match (file, line) {
@@ -1154,7 +1602,9 @@ pub fn handle_patch(
             id,
             strategy,
             delete_branch,
+            auto,
         } => {
+            server_only(&auto)?;
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let strat = MergeStrategy::parse(&strategy)?;
@@ -1213,7 +1663,8 @@ pub fn handle_patch(
             }
             Ok(())
         }
-        PatchAction::Close { repo, id } => {
+        PatchAction::Close { repo, id, extra } => {
+            server_only(&extra)?;
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let patch = CobStore::set_patch_state(
@@ -1236,7 +1687,8 @@ pub fn handle_patch(
             }
             Ok(())
         }
-        PatchAction::Reopen { repo, id } => {
+        PatchAction::Reopen { repo, id, comment } => {
+            server_only(&comment)?;
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let patch = CobStore::set_patch_state(
@@ -1259,6 +1711,11 @@ pub fn handle_patch(
             }
             Ok(())
         }
+        PatchAction::Status { .. }
+        | PatchAction::Checkout { .. }
+        | PatchAction::Checks { .. }
+        | PatchAction::Edit { .. }
+        | PatchAction::Revert { .. } => Err(needs_server()),
     }
 }
 

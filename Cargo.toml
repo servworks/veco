@@ -1,6 +1,6 @@
 [package]
 name = "veco"
-version = "0.4.7"
+version = "0.5.0"
 edition = "2024"
 description = "Unified Git, Radicle & Forge Engine"
 license = "MIT"
@@ -33,6 +33,9 @@ hmac = "0.13"
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 ipnet = "2"
+jaq-core = "3.1"
+jaq-json = "2.0"
+jaq-std = "3.0"
 libloading = "0.8"
 memchr = "2"
 oath = { git = "https://github.com/servworks/gate.git", tag = "v0.4.4", features = ["full"] }
@@ -46,6 +49,7 @@ russh = { version = "0.66", default-features = false, features = ["ring", "flate
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+shell-words = "1"
 ssh-key = { version = "0.6", features = ["crypto", "ed25519", "ecdsa", "rsa", "alloc"] }
 subtle = "2"
 tar = "0.4"

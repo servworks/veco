@@ -327,7 +327,7 @@ impl AuthService {
         scopes: Vec<TokenScope>,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<(String, TokenRecord)> {
-        self.create_token_with_cap(username, name, scopes, expires_at, None)
+        self.create_token_with_grants(username, name, scopes, expires_at, None, None)
     }
 
     /// Creates a new personal access token with an optional `admin_cap`.
@@ -339,6 +339,19 @@ impl AuthService {
         expires_at: Option<DateTime<Utc>>,
         admin_cap: Option<bool>,
     ) -> Result<(String, TokenRecord)> {
+        self.create_token_with_grants(username, name, scopes, expires_at, admin_cap, None)
+    }
+
+    /// Creates a new personal access token with optional `admin_cap` and repo/folder/org `repo_grants`.
+    pub fn create_token_with_grants(
+        &self,
+        username: &str,
+        name: &str,
+        scopes: Vec<TokenScope>,
+        expires_at: Option<DateTime<Utc>>,
+        admin_cap: Option<bool>,
+        repo_grants: Option<BTreeMap<String, VecoRepoPerm>>,
+    ) -> Result<(String, TokenRecord)> {
         let user = self
             .store
             .get_user(username)?
@@ -348,6 +361,22 @@ impl AuthService {
                 "token must specify at least one scope".to_string(),
             ));
         }
+
+        let normalized_grants = repo_grants.and_then(|map| {
+            let clean: BTreeMap<String, VecoRepoPerm> = map
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let pat = k.trim().trim_matches('/').to_string();
+                    if pat.is_empty() { None } else { Some((pat, v)) }
+                })
+                .collect();
+            if clean.is_empty() { None } else { Some(clean) }
+        });
+        let effective_admin_cap = if normalized_grants.is_some() {
+            Some(false)
+        } else {
+            admin_cap
+        };
 
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
@@ -365,7 +394,8 @@ impl AuthService {
             expires_at,
             created_at: Utc::now(),
             last_used: None,
-            admin_cap,
+            admin_cap: effective_admin_cap,
+            repo_grants: normalized_grants,
         };
         let saved = self.store.insert_token(record)?;
         Ok((raw, saved))
@@ -405,12 +435,13 @@ impl AuthService {
         let _ = self.store.touch_token(record.id);
 
         let exp_ts = record.expires_at.map(|dt| dt.timestamp());
+        let has_grants = record.repo_grants.as_ref().is_some_and(|g| !g.is_empty());
         Ok((
             Principal::User {
                 username: user.username,
-                is_admin: user.is_admin && record.admin_cap.unwrap_or(true),
+                is_admin: user.is_admin && !has_grants && record.admin_cap.unwrap_or(true),
                 token_scopes: Some(record.scopes),
-                repo_grants: None,
+                repo_grants: record.repo_grants,
             },
             exp_ts,
         ))
@@ -464,6 +495,52 @@ mod tests {
 
         store.revoke_token(&rec.id.to_string()).unwrap();
         assert!(auth.authenticate_token(&raw).is_err());
+    }
+
+    #[test]
+    fn scoped_pat_enforces_repo_folder_and_org_grants() {
+        let tmp = tempdir().unwrap();
+        let store = StateStore::open(tmp.path()).unwrap();
+        store.create_user("alice", None, None, true, false).unwrap();
+        let auth = AuthService::new(store);
+
+        let mut grants = BTreeMap::new();
+        grants.insert(
+            "servworks/infra/*".to_string(),
+            VecoRepoPerm {
+                read: true,
+                write: true,
+                admin: false,
+            },
+        );
+        let (raw, rec) = auth
+            .create_token_with_grants(
+                "alice",
+                "infra-folder",
+                vec![TokenScope::RepoRead, TokenScope::RepoWrite],
+                None,
+                Some(true),
+                Some(grants),
+            )
+            .unwrap();
+        assert_eq!(rec.admin_cap, Some(false));
+        let principal = auth.authenticate_token(&raw).unwrap();
+        match principal {
+            Principal::User {
+                is_admin,
+                repo_grants: Some(g),
+                ..
+            } => {
+                assert!(!is_admin);
+                let p_direct = crate::auth::jwt::eval_repo_grants(&g, "servworks/infra/nix");
+                assert!(p_direct.read && p_direct.write && !p_direct.admin);
+                let p_nested = crate::auth::jwt::eval_repo_grants(&g, "servworks/infra/sub/deep");
+                assert!(p_nested.read && p_nested.write);
+                let p_other = crate::auth::jwt::eval_repo_grants(&g, "servworks/desk");
+                assert!(!p_other.read && !p_other.write);
+            }
+            _ => panic!("expected scoped user principal"),
+        }
     }
 
     #[test]

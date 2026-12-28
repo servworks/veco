@@ -2,6 +2,7 @@
 
 pub mod api_auth;
 pub mod api_compat;
+mod api_tracker;
 pub mod api_veco;
 pub mod api_workspace;
 pub mod metrics;
@@ -396,6 +397,7 @@ pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
         .route("/api/v1/schema", get(schema_handler))
         .merge(api_auth::router())
         .merge(api_veco::router())
+        .merge(api_tracker::router())
         .layer(middleware::from_fn(api_timeout_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024));
 

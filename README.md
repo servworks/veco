@@ -18,11 +18,11 @@ Standalone, headless Rust Git, Radicle & Forge engine and CLI (Edition 2024).
 export VECO_REPOS_DIR=/tmp/veco-repos
 export VECO_STATE_DIR=/tmp/veco-state
 
-veco user add alice --admin
+veco user create alice --admin
 veco repo create alice/tools/demo --description "Demo repo"
-veco acl explain alice ref:force-push alice/tools/demo --ref refs/heads/main
-veco issue new alice/tools/demo --title "First issue" --json
-veco doctor --json
+veco user acl explain alice ref:force-push alice/tools/demo --ref refs/heads/main
+veco issue create alice/tools/demo --title "First issue" --json
+veco admin doctor --json
 
 # Run the unified server (SSH + Smart HTTP + JSON API + Unix socket + workers)
 veco serve
@@ -30,6 +30,47 @@ veco serve
 # SSH quick commands & Git clone/push advertise `veco@` and accept both `veco@` and `git@`
 ssh veco@git.bresilla.com whoami
 git clone veco@git.bresilla.com:alice/tools/demo.git
+```
+
+## Command Line
+
+Commands work on the repository of the current checkout. Use `-R OWNER/REPO`, `$VECO_REPO`, or `veco repo default` to pick another one.
+
+```sh
+veco auth login main https://git.example.com --web
+veco auth git setup                              # let Git use veco credentials
+
+veco repo create alice/demo --source . --push    # publish the current checkout
+veco repo clone alice/demo
+veco repo fork alice/demo --clone
+
+veco issue create -t "Login broken" -l bug -a @me
+veco issue develop 1 --checkout                  # branch for an issue
+veco patch create --fill -r bob                  # push and propose the branch
+veco patch checks --watch
+veco patch merge --delete-branch
+
+veco repo label create bug -c ff0000
+veco repo milestone create v1 --due 2027-01-31
+veco repo release create v1.0 dist/* --generate-notes
+veco repo ci run ls
+veco repo ci run log RUN_ID --failed
+```
+
+| Area | Commands |
+| --- | --- |
+| `issue` | `ls`, `status`, `create`, `show`, `edit`, `comment`, `close`, `reopen`, `rm`, `transfer`, `develop` |
+| `patch` (`pr`) | `ls`, `status`, `create`, `checkout`, `checks`, `show`, `diff`, `edit`, `comment`, `review`, `update`, `merge`, `revert`, `stack`, `queue` |
+| `repo` | `label`, `milestone`, `release asset`, `ci run`, `branch`, `tag`, `webhook`, `mirror`, `deploy-key`, `browse`, `default` |
+| `workspace` | `dashboard`, `inbox`, `snippet`, `search repos`, `search issues`, `search patches` |
+| `system` | `api`, `alias`, `extension`, `config`, `completions` |
+
+Every command accepts `--json`, `--fields number,title`, and `--jq '.[].title'`. `veco patch checks` exits with 1 for failed checks and 8 for pending ones.
+
+```sh
+veco system api 'veco/repo/{repo}/-/issues' --jq length
+veco system alias set bugs 'issue ls -l bug'
+veco system extension install alice/veco-stats   # adds `veco stats`
 ```
 
 ## NixOS Module

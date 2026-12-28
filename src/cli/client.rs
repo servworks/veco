@@ -3,21 +3,16 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
 
 use chrono::{Duration, Utc};
 use reqwest::Client;
 use serde_json::{Value, json};
 
 use crate::cli::acl::{AclAction, PolicyFileAction};
-use crate::cli::git::{
-    BranchAction, ReleaseAction, ReleaseLinkAction, RepoFileAction, RepoGitAction, TagAction,
-    WikiAction,
-};
+use crate::cli::git::{BranchAction, RepoFileAction, RepoGitAction, TagAction, WikiAction};
 use crate::cli::ops::{CiAction, MaintAction, MirrorAction, WebhookAction};
 use crate::cli::radicle::{
-    IssueAction, PatchAction, PatchQueueAction, PatchReviewAction, PatchStackAction,
-    PendingReviewAction, RadAction, parse_conflict_resolutions,
+    PatchReviewAction, PendingReviewAction, RadAction, parse_conflict_resolutions,
 };
 use crate::cli::{
     AuthAction, AuthSshKeyAction, AuthTokenAction, Command, DeployKeyAction, FolderAction,
@@ -25,6 +20,7 @@ use crate::cli::{
     SystemAction, UserAction, UserGpgAction, UserKeyAction, parse_duration_secs,
     parse_repo_grant_spec, read_key_material,
 };
+use crate::cli::{forge, tracker};
 use crate::error::{Result, VecoError};
 
 /// Typed HTTP client talking to a remote `veco` server's `/api/v1/*` endpoints.
@@ -174,6 +170,54 @@ impl RemoteClient {
         parse_response(resp).await
     }
 
+    /// Uploads one file as `multipart/form-data` and returns JSON.
+    pub async fn post_file(&self, path: &str, name: &str, bytes: &[u8]) -> Result<Value> {
+        let boundary = format!("veco-{}", uuid::Uuid::new_v4().simple());
+        let safe_name = name.replace(['"', '\r', '\n'], "_");
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; \
+             filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .apply_auth(self.http.post(&url))
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| VecoError::Internal(format!("HTTP POST {url} failed: {e}")))?;
+        parse_response(resp).await
+    }
+
+    /// Downloads a file, following a redirect to an external host without credentials.
+    pub async fn download(&self, path: &str) -> Result<Vec<u8>> {
+        let url = format!("{}{path}", self.base_url);
+        let failed = |e: reqwest::Error| VecoError::Internal(format!("download failed: {e}"));
+        let mut resp = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .map_err(failed)?;
+        let location = resp.headers().get(reqwest::header::LOCATION);
+        if resp.status().is_redirection()
+            && let Some(target) = location.and_then(|l| l.to_str().ok())
+        {
+            resp = Client::new().get(target).send().await.map_err(failed)?;
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(match parse_response(resp).await {
+                Err(err) => err,
+                Ok(_) => VecoError::Internal(format!("download failed: HTTP {status}")),
+            });
+        }
+        Ok(resp.bytes().await.map_err(failed)?.to_vec())
+    }
+
     /// Lists repositories from the remote server.
     pub async fn list_repos(&self, namespace: Option<&str>) -> Result<Value> {
         let path = match namespace {
@@ -248,8 +292,8 @@ impl RemoteClient {
             Command::Whoami => self.get_json("/api/v1/auth/whoami").await,
             Command::SshKey(sk) => self.exec_auth_ssh_key(&sk.action).await,
             Command::Repo(cmd) => self.exec_repo(&cmd.action).await,
-            Command::Issue(cmd) => self.exec_issue(&cmd.action).await,
-            Command::Patch(cmd) => self.exec_patch(&cmd.action).await,
+            Command::Issue(cmd) => tracker::issue(self, &cmd.action).await,
+            Command::Patch(cmd) => tracker::patch(self, &cmd.action).await,
             Command::User(cmd) => self.exec_user(&cmd.action).await,
             Command::Workspace(cmd) => {
                 crate::cli::workspace::remote_workspace(self, &cmd.action).await
@@ -350,6 +394,9 @@ impl RemoteClient {
                     self.get_json("/api/v1/tokens").await
                 }
             }
+            AuthTokenAction::Print => Err(VecoError::InvalidInput(
+                "subcommand handled before execute_remote".into(),
+            )),
             AuthTokenAction::Show { jti } => {
                 self.get_json(&format!("/api/v1/tokens/{}", url_encode(jti)))
                     .await
@@ -373,6 +420,16 @@ impl RemoteClient {
                         flat_scopes.push(item.to_string());
                     }
                 }
+                let mut repo_map = BTreeMap::new();
+                for spec in repos {
+                    let (pattern, perm) = parse_repo_grant_spec(spec)?;
+                    repo_map
+                        .entry(pattern)
+                        .and_modify(|existing: &mut crate::auth::VecoRepoPerm| {
+                            existing.merge_or(&perm);
+                        })
+                        .or_insert(perm);
+                }
                 if *pat {
                     if flat_scopes.is_empty() {
                         flat_scopes.push("read".to_string());
@@ -384,6 +441,7 @@ impl RemoteClient {
                             &json!({
                                 "name": name,
                                 "scopes": flat_scopes,
+                                "repos": repo_map,
                                 "expires_at": exp,
                             }),
                         )
@@ -394,16 +452,6 @@ impl RemoteClient {
                 } else {
                     parse_duration_secs(validity)?
                 };
-                let mut repo_map = BTreeMap::new();
-                for spec in repos {
-                    let (pattern, perm) = parse_repo_grant_spec(spec)?;
-                    repo_map
-                        .entry(pattern)
-                        .and_modify(|existing: &mut crate::auth::VecoRepoPerm| {
-                            existing.merge_or(&perm);
-                        })
-                        .or_insert(perm);
-                }
                 self.post_json(
                     "/api/v1/tokens",
                     &json!({
@@ -452,9 +500,14 @@ impl RemoteClient {
                     "lang detect/highlight runs locally".into(),
                 )),
             },
-            SystemAction::Events(_) | SystemAction::Completions { .. } => Err(
-                VecoError::InvalidInput("subcommand handled before execute_remote".into()),
-            ),
+            SystemAction::Events(_)
+            | SystemAction::Completions { .. }
+            | SystemAction::Api(_)
+            | SystemAction::Alias { .. }
+            | SystemAction::Extension { .. }
+            | SystemAction::Config { .. } => Err(VecoError::InvalidInput(
+                "subcommand handled before execute_remote".into(),
+            )),
         }
     }
 
@@ -748,7 +801,9 @@ impl RemoteClient {
 
     async fn exec_repo(&self, action: &RepoAction) -> Result<Value> {
         match action {
-            RepoAction::Ls { namespace } => self.list_repos(namespace.as_deref()).await,
+            RepoAction::Ls { namespace, filter } => {
+                Ok(filter.apply(self.list_repos(namespace.as_deref()).await?))
+            }
             RepoAction::Create {
                 path,
                 private,
@@ -756,6 +811,7 @@ impl RemoteClient {
                 description,
                 default_branch,
                 template,
+                local,
             } => {
                 let priv_opt = if *private {
                     Some(true)
@@ -764,19 +820,32 @@ impl RemoteClient {
                 } else {
                     None
                 };
-                self.post_json(
-                    "/api/v1/veco/repos",
-                    &json!({
-                        "path": path,
-                        "private": priv_opt,
-                        "description": description,
-                        "default_branch": default_branch,
-                        "template": template,
-                    }),
-                )
-                .await
+                local.validate()?;
+                let created = self
+                    .post_json(
+                        "/api/v1/veco/repos",
+                        &json!({
+                            "path": path,
+                            "private": priv_opt,
+                            "description": description,
+                            "default_branch": default_branch,
+                            "template": template,
+                        }),
+                    )
+                    .await?;
+                forge::after_create(self, path, local).await?;
+                Ok(created)
             }
-            RepoAction::Show { path } => self.repo_info(path).await,
+            RepoAction::Show { path, readme } => {
+                if *readme {
+                    let summary = self.repo_summary(path).await?;
+                    return Ok(json!({
+                        "path": summary["readme_path"],
+                        "content": summary["readme_content"],
+                    }));
+                }
+                self.repo_info(path).await
+            }
             RepoAction::Summary { path } => self.repo_summary(path).await,
             RepoAction::Edit {
                 path,
@@ -785,8 +854,10 @@ impl RemoteClient {
                 public,
                 default_branch,
                 topics,
+                extra,
             } => {
                 let mut payload = serde_json::Map::new();
+                forge::edit_payload(self, path, extra, &mut payload).await?;
                 if let Some(d) = description {
                     payload.insert("description".into(), json!(d));
                 }
@@ -856,54 +927,30 @@ impl RemoteClient {
                     .await
                 }
             }
-            RepoAction::Fork { src, dst, private } => {
-                let priv_opt = if *private { Some(true) } else { None };
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{src}/-/fork"),
-                    &json!({ "dst": dst, "private": priv_opt }),
-                )
-                .await
-            }
+            RepoAction::Fork {
+                src,
+                dst,
+                private,
+                local,
+            } => forge::fork(self, src, dst.as_deref(), *private, local).await,
             RepoAction::SyncFork { path } => {
                 self.post_json(&format!("/api/v1/veco/repo/{path}/-/sync-fork"), &json!({}))
                     .await
             }
-            RepoAction::Clone { path, dest } => {
-                let rp = crate::path::RepoPath::parse(path)?;
-                let remote_url = format!("{}/{}.git", self.base_url, rp.canonical());
-                let target_dir = dest
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(rp.name().as_str()));
-                let mut cmd = std::process::Command::new("git");
-                if let Some(ref tok) = self.token {
-                    let idx = std::env::var("GIT_CONFIG_COUNT")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(0);
-                    cmd.env("GIT_CONFIG_COUNT", (idx + 1).to_string())
-                        .env(format!("GIT_CONFIG_KEY_{idx}"), "http.extraHeader")
-                        .env(
-                            format!("GIT_CONFIG_VALUE_{idx}"),
-                            format!("Authorization: Bearer {tok}"),
-                        );
-                }
-                let out = cmd
-                    .arg("clone")
-                    .arg(&remote_url)
-                    .arg(&target_dir)
-                    .output()?;
-                if !out.status.success() {
-                    return Err(VecoError::Git(format!(
-                        "git clone failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    )));
-                }
-                Ok(json!({
-                    "repo": rp.canonical(),
-                    "remote": remote_url,
-                    "dest": target_dir,
-                }))
+            RepoAction::Clone { path, dest, extra } => {
+                forge::clone(self, path, dest.as_deref(), extra).await
             }
+            RepoAction::Browse {
+                path,
+                file,
+                rev,
+                no_browser,
+            } => forge::browse(self, path, file.as_deref(), rev.as_deref(), *no_browser).await,
+            RepoAction::Label { action } => forge::label(self, action).await,
+            RepoAction::Milestone { action } => forge::milestone(self, action).await,
+            RepoAction::Default { .. } => Err(VecoError::InvalidInput(
+                "subcommand handled before execute_remote".into(),
+            )),
             RepoAction::Compare { repos } => {
                 self.post_json("/api/v1/veco/repos/compare", &json!({ "repos": repos }))
                     .await
@@ -982,85 +1029,7 @@ impl RemoteClient {
                     .await
                 }
             },
-            RepoAction::Release(cmd) => match &cmd.action {
-                ReleaseAction::Ls { repo } => {
-                    self.get_json(&format!("/api/v1/veco/repo/{repo}/-/releases"))
-                        .await
-                }
-                ReleaseAction::Create {
-                    repo,
-                    tag,
-                    target,
-                    title,
-                    body,
-                } => {
-                    self.post_json(
-                        &format!("/api/v1/veco/repo/{repo}/-/release"),
-                        &json!({ "tag": tag, "target": target, "title": title, "body": body }),
-                    )
-                    .await
-                }
-                ReleaseAction::Edit {
-                    repo,
-                    tag,
-                    title,
-                    body,
-                } => {
-                    self.post_json(
-                        &format!("/api/v1/veco/repo/{repo}/-/release/edit"),
-                        &json!({ "tag": tag, "title": title, "body": body }),
-                    )
-                    .await
-                }
-                ReleaseAction::Rm { repo, tag } => {
-                    self.delete_json(&format!(
-                        "/api/v1/veco/repo/{repo}/-/release?rev={}",
-                        url_encode(tag)
-                    ))
-                    .await
-                }
-                ReleaseAction::Link { action } => match action {
-                    ReleaseLinkAction::Ls { repo, tag } => {
-                        let mut qs = format!("/api/v1/veco/repo/{repo}/-/releases/links");
-                        if let Some(t) = tag {
-                            qs.push_str(&format!("?tag={}", url_encode(t)));
-                        }
-                        self.get_json(&qs).await
-                    }
-                    ReleaseLinkAction::Add {
-                        repo,
-                        tag,
-                        name,
-                        asset_url,
-                        sha256,
-                        size,
-                        content_type,
-                        platform,
-                    } => {
-                        self.post_json(
-                            &format!("/api/v1/veco/repo/{repo}/-/releases/links"),
-                            &json!({
-                                "tag": tag,
-                                "name": name,
-                                "url": asset_url,
-                                "sha256": sha256,
-                                "size": size,
-                                "content_type": content_type,
-                                "platform": platform,
-                            }),
-                        )
-                        .await
-                    }
-                    ReleaseLinkAction::Rm { repo, tag, name } => {
-                        self.delete_json(&format!(
-                            "/api/v1/veco/repo/{repo}/-/releases/links?tag={}&name={}",
-                            url_encode(tag),
-                            url_encode(name)
-                        ))
-                        .await
-                    }
-                },
-            },
+            RepoAction::Release(cmd) => forge::release(self, &cmd.action).await,
             RepoAction::Wiki(cmd) => match &cmd.action {
                 WikiAction::Ls { repo } => {
                     self.get_json(&format!("/api/v1/veco/repo/{repo}/-/wiki"))
@@ -1494,271 +1463,7 @@ impl RemoteClient {
         }
     }
 
-    async fn exec_issue(&self, action: &IssueAction) -> Result<Value> {
-        match action {
-            IssueAction::Ls { repo, state } => {
-                self.get_json(&format!(
-                    "/api/v1/veco/repo/{repo}/-/issues?state={}",
-                    url_encode(state)
-                ))
-                .await
-            }
-            IssueAction::Create {
-                repo,
-                title,
-                body,
-                labels,
-                assignees,
-            } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/issues"),
-                    &json!({
-                        "title": title,
-                        "body": body,
-                        "labels": csv_vec(labels),
-                        "assignees": csv_vec(assignees),
-                    }),
-                )
-                .await
-            }
-            IssueAction::Show { repo, id } => {
-                self.get_json(&format!(
-                    "/api/v1/veco/repo/{repo}/-/issues?id={}",
-                    url_encode(id)
-                ))
-                .await
-            }
-            IssueAction::Edit {
-                repo,
-                id,
-                title,
-                body,
-            } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/issues/edit"),
-                    &json!({ "id": id, "title": title, "body": body }),
-                )
-                .await
-            }
-            IssueAction::Comment { repo, id, body } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/issues/comment"),
-                    &json!({ "id": id, "body": body }),
-                )
-                .await
-            }
-            IssueAction::Label {
-                repo,
-                id,
-                add,
-                remove,
-            } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/issues/label"),
-                    &json!({ "id": id, "add": csv_vec(add), "remove": csv_vec(remove) }),
-                )
-                .await
-            }
-            IssueAction::Assign {
-                repo,
-                id,
-                add,
-                remove,
-            } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/issues/assign"),
-                    &json!({ "id": id, "add": csv_vec(add), "remove": csv_vec(remove) }),
-                )
-                .await
-            }
-            IssueAction::Close { repo, id } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/issues/state"),
-                    &json!({ "id": id, "state": "closed" }),
-                )
-                .await
-            }
-            IssueAction::Reopen { repo, id } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/issues/state"),
-                    &json!({ "id": id, "state": "open" }),
-                )
-                .await
-            }
-        }
-    }
-
-    async fn exec_patch(&self, action: &PatchAction) -> Result<Value> {
-        match action {
-            PatchAction::Ls { repo, state } => {
-                self.get_json(&format!(
-                    "/api/v1/veco/repo/{repo}/-/patches?state={}",
-                    url_encode(state)
-                ))
-                .await
-            }
-            PatchAction::Create {
-                repo,
-                title,
-                body,
-                base,
-                head,
-                labels,
-                draft,
-            } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/patches"),
-                    &json!({
-                        "title": title,
-                        "body": body,
-                        "base": base,
-                        "head": head,
-                        "labels": csv_vec(labels),
-                        "draft": draft,
-                    }),
-                )
-                .await
-            }
-            PatchAction::Show { repo, id } => {
-                self.get_json(&format!(
-                    "/api/v1/veco/repo/{repo}/-/patches?id={}",
-                    url_encode(id)
-                ))
-                .await
-            }
-            PatchAction::Diff { repo, id } => {
-                self.get_json(&format!(
-                    "/api/v1/veco/repo/{repo}/-/patches/diff?id={}",
-                    url_encode(id)
-                ))
-                .await
-            }
-            PatchAction::Mergeable { repo, id } => {
-                self.get_json(&format!(
-                    "/api/v1/veco/repo/{repo}/-/patches/mergeable?id={}",
-                    url_encode(id)
-                ))
-                .await
-            }
-            PatchAction::Update {
-                repo,
-                id,
-                head,
-                description,
-            } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/patches/update"),
-                    &json!({ "id": id, "head": head, "description": description }),
-                )
-                .await
-            }
-            PatchAction::Comment {
-                repo,
-                id,
-                body,
-                file,
-                line,
-                side,
-                commit,
-            } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/patches/comment"),
-                    &json!({
-                        "id": id,
-                        "body": body,
-                        "file_path": file,
-                        "line": line,
-                        "side": side,
-                        "commit_oid": commit,
-                    }),
-                )
-                .await
-            }
-            PatchAction::Review(cmd) => self.exec_patch_review(&cmd.action).await,
-            PatchAction::Stack(cmd) => match &cmd.action {
-                PatchStackAction::Show { repo, id } => {
-                    let mut qs = format!("/api/v1/veco/repo/{repo}/-/patches/stack");
-                    if let Some(pid) = id {
-                        qs.push_str(&format!("?id={}", url_encode(pid)));
-                    }
-                    self.get_json(&qs).await
-                }
-                PatchStackAction::Create {
-                    repo,
-                    id,
-                    change_id,
-                    stack_id,
-                    parent_change_id,
-                } => {
-                    self.post_json(
-                        &format!("/api/v1/veco/repo/{repo}/-/patches/stack"),
-                        &json!({
-                            "id": id,
-                            "change_id": change_id,
-                            "stack_id": stack_id,
-                            "stack_parent_change_id": parent_change_id,
-                        }),
-                    )
-                    .await
-                }
-            },
-            PatchAction::Queue(cmd) => match &cmd.action {
-                PatchQueueAction::Add { repo, id, strategy } => {
-                    self.post_json(
-                        &format!("/api/v1/veco/repo/{repo}/-/patches/queue"),
-                        &json!({ "id": id, "strategy": strategy }),
-                    )
-                    .await
-                }
-                PatchQueueAction::Process { repo, id } => {
-                    self.post_json(
-                        &format!("/api/v1/veco/repo/{repo}/-/patches/queue/process"),
-                        &json!({ "id": id }),
-                    )
-                    .await
-                }
-                PatchQueueAction::Rm { repo, id } => {
-                    self.post_json(
-                        &format!("/api/v1/veco/repo/{repo}/-/patches/queue/dequeue"),
-                        &json!({ "id": id }),
-                    )
-                    .await
-                }
-            },
-            PatchAction::Merge {
-                repo,
-                id,
-                strategy,
-                delete_branch,
-            } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/patches/merge"),
-                    &json!({
-                        "id": id,
-                        "strategy": strategy,
-                        "delete_branch": delete_branch,
-                    }),
-                )
-                .await
-            }
-            PatchAction::Close { repo, id } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/patches/state"),
-                    &json!({ "id": id, "state": "archived" }),
-                )
-                .await
-            }
-            PatchAction::Reopen { repo, id } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/patches/state"),
-                    &json!({ "id": id, "state": "open" }),
-                )
-                .await
-            }
-        }
-    }
-
-    async fn exec_patch_review(&self, action: &PatchReviewAction) -> Result<Value> {
+    pub(crate) async fn exec_patch_review(&self, action: &PatchReviewAction) -> Result<Value> {
         match action {
             PatchReviewAction::Submit {
                 repo,
@@ -2114,13 +1819,7 @@ impl RemoteClient {
                 repo,
                 commit,
                 ref_name,
-            } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/ci/trigger"),
-                    &json!({ "commit": commit, "ref_name": ref_name }),
-                )
-                .await
-            }
+            } => forge::ci_trigger(self, repo, commit.as_deref(), ref_name.as_deref()).await,
             CiAction::Set {
                 repo,
                 commit,
@@ -2141,18 +1840,22 @@ impl RemoteClient {
                 )
                 .await
             }
-            CiAction::JobLog { id } => {
-                let text = self
-                    .get_text(&format!("/api/v1/veco/cast/jobs/{}/log", url_encode(id)))
-                    .await?;
-                Ok(json!({ "id": id, "log": text }))
+            CiAction::Run { action } => forge::ci_run(self, action).await,
+            CiAction::JobLog { id, repo, run } => {
+                let (Some(repo), Some(run)) = (repo, run) else {
+                    return Err(VecoError::InvalidInput(
+                        "--repo and --run are required; see `veco repo ci run log`".into(),
+                    ));
+                };
+                forge::job_log(self, repo, run, id).await
             }
-            CiAction::Rebuild { id } => {
-                self.post_json(
-                    &format!("/api/v1/veco/cast/runs/{}/rebuild", url_encode(id)),
-                    &json!({}),
-                )
-                .await
+            CiAction::Rebuild { id, repo } => {
+                let repo = repo.as_deref().ok_or_else(|| {
+                    VecoError::InvalidInput(
+                        "--repo is required; see `veco repo ci run rerun`".into(),
+                    )
+                })?;
+                forge::rerun(self, repo, id).await
             }
         }
     }
@@ -2192,6 +1895,22 @@ async fn parse_response(resp: reqwest::Response) -> Result<Value> {
                 .map(ToString::to_string)
         })
         .unwrap_or(text);
+    let class = [
+        "invalid input: ",
+        "unauthorized: ",
+        "forbidden: ",
+        "not found: ",
+    ];
+    let class = class.into_iter().chain([
+        "conflict: ",
+        "locked: ",
+        "too many requests: ",
+        "service unavailable: ",
+    ]);
+    let msg = class
+        .filter_map(|prefix| msg.strip_prefix(prefix))
+        .next()
+        .map_or_else(|| msg.clone(), ToString::to_string);
     Err(match status.as_u16() {
         400 => VecoError::InvalidInput(msg),
         401 => VecoError::Unauthorized(msg),
@@ -2199,6 +1918,8 @@ async fn parse_response(resp: reqwest::Response) -> Result<Value> {
         404 => VecoError::NotFound(msg),
         409 => VecoError::Conflict(msg),
         423 => VecoError::Locked(msg),
+        429 => VecoError::TooManyRequests(msg),
+        503 => VecoError::ServiceUnavailable(msg),
         _ => VecoError::Internal(format!("HTTP {status}: {msg}")),
     })
 }

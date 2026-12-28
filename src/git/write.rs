@@ -317,6 +317,18 @@ pub fn create_tag(
     message: Option<&str>,
     author: &CommitAuthor,
 ) -> Result<String> {
+    write_tag(bare_dir, tag_name, target_rev, message, author, ZERO_OID)
+}
+
+/// Writes a tag whose ref must currently hold `expected_old_oid`.
+fn write_tag(
+    bare_dir: &Path,
+    tag_name: &str,
+    target_rev: &str,
+    message: Option<&str>,
+    author: &CommitAuthor,
+    expected_old_oid: &str,
+) -> Result<String> {
     validate_ref_short_name(tag_name)?;
     let repo = open_gix(bare_dir)?;
     let target_oid = resolve_commit_oid(&repo, Some(target_rev))?
@@ -352,17 +364,25 @@ pub fn create_tag(
         target_oid.to_string()
     };
 
-    update_ref_cas(bare_dir, &full_ref, &ref_oid, ZERO_OID)?;
+    update_ref_cas(bare_dir, &full_ref, &ref_oid, expected_old_oid)?;
     Ok(ref_oid)
+}
+
+/// Returns the object a tag ref points at, without peeling annotated tags.
+fn tag_ref_oid(bare_dir: &Path, tag_name: &str) -> Result<String> {
+    validate_ref_short_name(tag_name)?;
+    let repo = open_gix(bare_dir)?;
+    let reference = repo
+        .try_find_reference(&format!("refs/tags/{tag_name}"))
+        .map_err(|e| VecoError::Git(format!("ref lookup failed: {e}")))?
+        .ok_or_else(|| VecoError::NotFound(format!("tag not found: {tag_name}")))?;
+    Ok(reference.id().to_string())
 }
 
 /// Deletes an existing Git tag.
 pub fn delete_tag(bare_dir: &Path, tag_name: &str) -> Result<()> {
-    validate_ref_short_name(tag_name)?;
     let full_ref = format!("refs/tags/{tag_name}");
-    let repo = open_gix(bare_dir)?;
-    let old = resolve_exact_ref(&repo, &full_ref)?
-        .ok_or_else(|| VecoError::NotFound(format!("tag not found: {tag_name}")))?;
+    let old = tag_ref_oid(bare_dir, tag_name)?;
     let out = Command::new("git")
         .arg("--git-dir")
         .arg(bare_dir)
@@ -453,19 +473,32 @@ pub fn create_release(
     body: &str,
     author: &CommitAuthor,
 ) -> Result<ReleaseInfo> {
+    write_release(bare_dir, tag, target_rev, title, body, author, ZERO_OID)
+}
+
+fn write_release(
+    bare_dir: &Path,
+    tag: &str,
+    target_rev: &str,
+    title: &str,
+    body: &str,
+    author: &CommitAuthor,
+    expected_old_oid: &str,
+) -> Result<ReleaseInfo> {
     let msg = if body.trim().is_empty() {
         title.trim().to_string()
     } else {
         format!("{}\n\n{}", title.trim(), body.trim())
     };
-    create_tag(bare_dir, tag, target_rev, Some(&msg), author)?;
+    let msg = Some(msg.as_str());
+    write_tag(bare_dir, tag, target_rev, msg, author, expected_old_oid)?;
     list_releases(bare_dir)?
         .into_iter()
         .find(|r| r.tag == tag)
         .ok_or_else(|| VecoError::Internal("created release tag not found".into()))
 }
 
-/// Updates an existing release's title/body by recreating its annotated tag atomically.
+/// Updates an existing release's title/body by replacing its annotated tag atomically.
 pub fn edit_release(
     bare_dir: &Path,
     tag: &str,
@@ -477,15 +510,9 @@ pub fn edit_release(
         .into_iter()
         .find(|r| r.tag == tag)
         .ok_or_else(|| VecoError::NotFound(format!("release not found: {tag}")))?;
-    delete_tag(bare_dir, tag)?;
-    create_release(
-        bare_dir,
-        tag,
-        &existing.target_commit_oid,
-        title,
-        body,
-        author,
-    )
+    let old = tag_ref_oid(bare_dir, tag)?;
+    let target = &existing.target_commit_oid;
+    write_release(bare_dir, tag, target, title, body, author, &old)
 }
 
 /// Removes a release tag.

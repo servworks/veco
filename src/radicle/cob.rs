@@ -110,6 +110,9 @@ pub struct CobComment {
     pub resolved_by: Option<String>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
+    /// Last edit timestamp, absent when the comment was never edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<DateTime<Utc>>,
 }
 
 /// Issue lifecycle state.
@@ -134,6 +137,8 @@ enum IssueOp {
         labels: Vec<String>,
         #[serde(default)]
         assignees: Vec<String>,
+        #[serde(default)]
+        created_at: Option<DateTime<Utc>>,
     },
     Edit {
         title: Option<String>,
@@ -158,7 +163,25 @@ enum IssueOp {
     },
     Lifecycle {
         state: IssueState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
+    Milestone {
+        #[serde(default)]
+        milestone: Option<String>,
+    },
+    Pin {
+        pinned: bool,
+    },
+    Lock {
+        locked: bool,
+    },
+    EditComment {
+        comment_id: String,
+        #[serde(default)]
+        body: Option<String>,
+    },
+    Delete,
 }
 
 /// Materialized Radicle issue (`xyz.radicle.issue`).
@@ -182,6 +205,21 @@ pub struct Issue {
     pub labels: Vec<String>,
     /// Sorted unique assignees.
     pub assignees: Vec<String>,
+    /// Milestone title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    /// Reason recorded when the issue was closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_reason: Option<String>,
+    /// Whether the issue is pinned.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Whether commenting is restricted to repository writers.
+    #[serde(default)]
+    pub locked: bool,
+    /// Tombstone marker; deleted issues keep their number but are never listed.
+    #[serde(skip)]
+    pub deleted: bool,
     /// Ordered thread comments.
     pub comments: Vec<CobComment>,
     /// Creation timestamp.
@@ -333,6 +371,8 @@ enum PatchOp {
         draft: bool,
         #[serde(default)]
         change_id: Option<String>,
+        #[serde(default)]
+        created_at: Option<DateTime<Utc>>,
     },
     Revision {
         base_oid: String,
@@ -381,6 +421,32 @@ enum PatchOp {
     },
     SetMergeQueue {
         entry: Option<MergeQueueEntry>,
+    },
+    Edit {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        base_branch: Option<String>,
+    },
+    Label {
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
+    Milestone {
+        #[serde(default)]
+        milestone: Option<String>,
+    },
+    Lock {
+        locked: bool,
+    },
+    EditComment {
+        comment_id: String,
+        #[serde(default)]
+        body: Option<String>,
     },
 }
 
@@ -434,6 +500,12 @@ pub struct Patch {
     /// Parent patch's Jujutsu change ID when stacked on another patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_parent_change_id: Option<String>,
+    /// Milestone title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    /// Whether commenting is restricted to repository writers.
+    #[serde(default)]
+    pub locked: bool,
     /// Requested reviewer usernames.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_reviewers: Vec<String>,
@@ -511,6 +583,7 @@ impl CobStore {
             description: description.to_string(),
             labels: normalize_tags(labels),
             assignees: normalize_tags(assignees),
+            created_at: Some(Utc::now()),
         };
         let root_oid = write_cob_commit(bare_dir, ISSUE_TYPE_NAME, None, &op, author)?;
         let full_ref = format!("refs/cobs/{ISSUE_TYPE_NAME}/{root_oid}");
@@ -651,9 +724,101 @@ impl CobStore {
             bare_dir,
             ISSUE_TYPE_NAME,
             &issue.id,
-            &IssueOp::Lifecycle { state },
+            &IssueOp::Lifecycle {
+                state,
+                reason: None,
+            },
             author,
         )?;
+        Self::get_issue(bare_dir, &issue.id)
+    }
+
+    /// Closes an issue COB with an optional reason such as `completed` or `not_planned`.
+    pub fn close_issue(
+        bare_dir: &Path,
+        id_or_num: &str,
+        reason: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        let op = IssueOp::Lifecycle {
+            state: IssueState::Closed,
+            reason,
+        };
+        Self::append_issue(bare_dir, id_or_num, &op, author)
+    }
+
+    /// Sets or clears the milestone of an issue COB.
+    pub fn set_issue_milestone(
+        bare_dir: &Path,
+        id_or_num: &str,
+        milestone: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        Self::append_issue(
+            bare_dir,
+            id_or_num,
+            &IssueOp::Milestone { milestone },
+            author,
+        )
+    }
+
+    /// Pins or unpins an issue COB.
+    pub fn set_issue_pinned(
+        bare_dir: &Path,
+        id_or_num: &str,
+        pinned: bool,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        Self::append_issue(bare_dir, id_or_num, &IssueOp::Pin { pinned }, author)
+    }
+
+    /// Locks or unlocks the conversation of an issue COB.
+    pub fn set_issue_locked(
+        bare_dir: &Path,
+        id_or_num: &str,
+        locked: bool,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        Self::append_issue(bare_dir, id_or_num, &IssueOp::Lock { locked }, author)
+    }
+
+    /// Replaces the body of an issue comment, or removes the comment when `body` is `None`.
+    pub fn edit_issue_comment(
+        bare_dir: &Path,
+        id_or_num: &str,
+        comment: &str,
+        body: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        let issue = Self::get_issue(bare_dir, id_or_num)?;
+        let op = IssueOp::EditComment {
+            comment_id: find_comment(&issue.comments, comment)?.id.clone(),
+            body: validate_comment_body(body)?,
+        };
+        Self::append_issue(bare_dir, &issue.id, &op, author)
+    }
+
+    /// Tombstones an issue so it is no longer listed while other issue numbers stay stable.
+    pub fn delete_issue(bare_dir: &Path, id_or_num: &str, author: &CommitAuthor) -> Result<Issue> {
+        let issue = Self::get_issue(bare_dir, id_or_num)?;
+        append_cob_op(
+            bare_dir,
+            ISSUE_TYPE_NAME,
+            &issue.id,
+            &IssueOp::Delete,
+            author,
+        )?;
+        Ok(issue)
+    }
+
+    fn append_issue(
+        bare_dir: &Path,
+        id_or_num: &str,
+        op: &IssueOp,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        let issue = Self::get_issue(bare_dir, id_or_num)?;
+        append_cob_op(bare_dir, ISSUE_TYPE_NAME, &issue.id, op, author)?;
         Self::get_issue(bare_dir, &issue.id)
     }
 
@@ -691,6 +856,7 @@ impl CobStore {
             labels: normalize_tags(req.labels.clone()),
             draft: req.draft,
             change_id,
+            created_at: Some(Utc::now()),
         };
         let root_oid = write_cob_commit(bare_dir, PATCH_TYPE_NAME, None, &op, &req.author)?;
         let full_ref = format!("refs/cobs/{PATCH_TYPE_NAME}/{root_oid}");
@@ -712,7 +878,10 @@ impl CobStore {
     /// Resolves a patch by full OID, short OID prefix, or ordinal `#number` / `number`.
     pub fn get_patch(bare_dir: &Path, id_or_num: &str) -> Result<Patch> {
         let all = load_all_patches(bare_dir)?;
-        let needle = id_or_num.trim().trim_start_matches('#');
+        let needle = id_or_num.trim().trim_start_matches(['#', '!']);
+        if let Some(branch) = needle.strip_prefix('@') {
+            return find_patch_by_branch(all, branch);
+        }
         if let Ok(num) = needle.parse::<u64>()
             && let Some(found) = all.iter().find(|p| p.number == num)
         {
@@ -1004,6 +1173,117 @@ impl CobStore {
         Ok((updated, merge_res))
     }
 
+    /// Edits a patch title, description, or target branch; retargeting records a new revision.
+    pub fn edit_patch(
+        bare_dir: &Path,
+        id_or_num: &str,
+        title: Option<String>,
+        description: Option<String>,
+        base_branch: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            return Err(VecoError::InvalidInput(
+                "patch title must not be empty".into(),
+            ));
+        }
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        let retarget = base_branch.filter(|b| *b != patch.base_branch);
+        if let Some(base) = &retarget {
+            if matches!(patch.state, PatchState::Merged | PatchState::Archived) {
+                return Err(VecoError::Conflict(
+                    "cannot retarget a merged or archived patch".into(),
+                ));
+            }
+            let repo = open_gix(bare_dir)?;
+            resolve_exact_ref(&repo, &format!("refs/heads/{base}"))?
+                .ok_or_else(|| VecoError::NotFound(format!("base branch not found: {base}")))?;
+        }
+        let op = PatchOp::Edit {
+            title: title.map(|t| t.trim().to_string()),
+            description,
+            base_branch: retarget.clone(),
+        };
+        append_cob_op(bare_dir, PATCH_TYPE_NAME, &patch.id, &op, author)?;
+        match retarget {
+            Some(base) => Self::add_patch_revision(
+                bare_dir,
+                &patch.id,
+                &patch.head_oid,
+                &format!("retargeted to {base}"),
+                author,
+            ),
+            None => Self::get_patch(bare_dir, &patch.id),
+        }
+    }
+
+    /// Adds or removes labels on a patch COB.
+    pub fn label_patch(
+        bare_dir: &Path,
+        id_or_num: &str,
+        add: Vec<String>,
+        remove: Vec<String>,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let op = PatchOp::Label {
+            add: normalize_tags(add),
+            remove: normalize_tags(remove),
+        };
+        Self::append_patch(bare_dir, id_or_num, &op, author)
+    }
+
+    /// Sets or clears the milestone of a patch COB.
+    pub fn set_patch_milestone(
+        bare_dir: &Path,
+        id_or_num: &str,
+        milestone: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        Self::append_patch(
+            bare_dir,
+            id_or_num,
+            &PatchOp::Milestone { milestone },
+            author,
+        )
+    }
+
+    /// Locks or unlocks the conversation of a patch COB.
+    pub fn set_patch_locked(
+        bare_dir: &Path,
+        id_or_num: &str,
+        locked: bool,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        Self::append_patch(bare_dir, id_or_num, &PatchOp::Lock { locked }, author)
+    }
+
+    /// Replaces the body of a patch comment, or removes the comment when `body` is `None`.
+    pub fn edit_patch_comment(
+        bare_dir: &Path,
+        id_or_num: &str,
+        comment: &str,
+        body: Option<String>,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        let op = PatchOp::EditComment {
+            comment_id: find_comment(&patch.comments, comment)?.id.clone(),
+            body: validate_comment_body(body)?,
+        };
+        Self::append_patch(bare_dir, &patch.id, &op, author)
+    }
+
+    fn append_patch(
+        bare_dir: &Path,
+        id_or_num: &str,
+        op: &PatchOp,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        append_cob_op(bare_dir, PATCH_TYPE_NAME, &patch.id, op, author)?;
+        Self::get_patch(bare_dir, &patch.id)
+    }
+
     /// Transitions a patch lifecycle state (`open`, `draft`, `archived`).
     pub fn set_patch_state(
         bare_dir: &Path,
@@ -1230,6 +1510,64 @@ impl CobStore {
 // Git COB DAG materialization & atomic ref appends
 // -----------------------------------------------------------------------------
 
+/// Resolves a comment by full ID or unique prefix.
+pub fn find_comment<'a>(comments: &'a [CobComment], needle: &str) -> Result<&'a CobComment> {
+    let needle = needle.trim();
+    let mut hits = comments
+        .iter()
+        .filter(|c| !needle.is_empty() && c.id.starts_with(needle));
+    match (hits.next(), hits.next()) {
+        (Some(only), None) => Ok(only),
+        (None, _) => Err(VecoError::NotFound(format!("comment not found: {needle}"))),
+        _ => Err(VecoError::Conflict(format!(
+            "ambiguous comment id prefix: {needle}"
+        ))),
+    }
+}
+
+fn validate_comment_body(body: Option<String>) -> Result<Option<String>> {
+    if body.as_deref().is_some_and(|b| b.trim().is_empty()) {
+        return Err(VecoError::InvalidInput(
+            "comment body must not be empty".into(),
+        ));
+    }
+    Ok(body)
+}
+
+fn apply_comment_edit(
+    comments: &mut Vec<CobComment>,
+    comment_id: &str,
+    body: Option<String>,
+    at: DateTime<Utc>,
+) {
+    match body {
+        Some(body) => {
+            if let Some(c) = comments.iter_mut().find(|c| c.id == comment_id) {
+                c.body = body;
+                c.edited_at = Some(at);
+            }
+        }
+        None => comments.retain(|c| c.id != comment_id),
+    }
+}
+
+/// Picks the live patch for a head branch, falling back to its most recent closed one.
+fn find_patch_by_branch(all: Vec<Patch>, branch: &str) -> Result<Patch> {
+    let mut hits: Vec<Patch> = all
+        .into_iter()
+        .filter(|p| p.head_branch == branch)
+        .collect();
+    let live = hits
+        .iter()
+        .rposition(|p| matches!(p.state, PatchState::Open | PatchState::Draft));
+    match live {
+        Some(idx) => Ok(hits.swap_remove(idx)),
+        None => hits
+            .pop()
+            .ok_or_else(|| VecoError::NotFound(format!("no patch for branch '{branch}'"))),
+    }
+}
+
 fn normalize_tags(items: Vec<String>) -> Vec<String> {
     let set: BTreeSet<String> = items
         .into_iter()
@@ -1269,6 +1607,7 @@ fn load_all_issues(bare_dir: &Path) -> Result<Vec<Issue>> {
     for (idx, issue) in issues.iter_mut().enumerate() {
         issue.number = (idx + 1) as u64;
     }
+    issues.retain(|i| !i.deleted);
     Ok(issues)
 }
 
@@ -1373,8 +1712,14 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
     let mut state = IssueState::Open;
     let mut labels = BTreeSet::new();
     let mut assignees = BTreeSet::new();
+    let mut milestone = None;
+    let mut close_reason = None;
+    let (mut pinned, mut locked, mut deleted) = (false, false, false);
     let mut comments = Vec::new();
-    let created_at = first.timestamp;
+    let created_at = match first.op {
+        IssueOp::Create { created_at, .. } => created_at.unwrap_or(first.timestamp),
+        _ => first.timestamp,
+    };
     let author = first.author.clone();
     let mut updated_at = created_at;
 
@@ -1386,6 +1731,7 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 description: d,
                 labels: ls,
                 assignees: asg,
+                ..
             } => {
                 title = t;
                 description = d;
@@ -1413,6 +1759,7 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     resolved: false,
                     resolved_by: None,
                     created_at: ev.timestamp,
+                    edited_at: None,
                 });
             }
             IssueOp::Label { add, remove } => {
@@ -1431,9 +1778,17 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     assignees.remove(&a);
                 }
             }
-            IssueOp::Lifecycle { state: st } => {
+            IssueOp::Lifecycle { state: st, reason } => {
                 state = st;
+                close_reason = reason;
             }
+            IssueOp::Milestone { milestone: m } => milestone = m,
+            IssueOp::Pin { pinned: p } => pinned = p,
+            IssueOp::Lock { locked: l } => locked = l,
+            IssueOp::EditComment { comment_id, body } => {
+                apply_comment_edit(&mut comments, &comment_id, body, ev.timestamp);
+            }
+            IssueOp::Delete => deleted = true,
         }
     }
 
@@ -1447,6 +1802,11 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
         author,
         labels: labels.into_iter().collect(),
         assignees: assignees.into_iter().collect(),
+        milestone,
+        close_reason,
+        pinned,
+        locked,
+        deleted,
         comments,
         created_at,
         updated_at,
@@ -1475,10 +1835,15 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
     let mut change_id: Option<String> = None;
     let mut stack_id: Option<String> = None;
     let mut stack_parent_change_id: Option<String> = None;
+    let mut milestone = None;
+    let mut locked = false;
     let mut requested_reviewers = BTreeSet::new();
     let mut auto_merge: Option<AutoMergeConfig> = None;
     let mut merge_queue: Option<MergeQueueEntry> = None;
-    let created_at = first.timestamp;
+    let created_at = match first.op {
+        PatchOp::Create { created_at, .. } => created_at.unwrap_or(first.timestamp),
+        _ => first.timestamp,
+    };
     let author = first.author.clone();
     let mut updated_at = created_at;
 
@@ -1495,6 +1860,7 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 labels: ls,
                 draft,
                 change_id: cid,
+                ..
             } => {
                 title = t;
                 description = d.clone();
@@ -1559,6 +1925,7 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     resolved: false,
                     resolved_by: None,
                     created_at: ev.timestamp,
+                    edited_at: None,
                 });
             }
             PatchOp::Review {
@@ -1617,6 +1984,26 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 }
                 merge_queue = entry;
             }
+            PatchOp::Edit {
+                title: t,
+                description: d,
+                base_branch: b,
+            } => {
+                title = t.unwrap_or(title);
+                description = d.unwrap_or(description);
+                base_branch = b.unwrap_or(base_branch);
+            }
+            PatchOp::Label { add, remove } => {
+                labels.extend(add);
+                for l in remove {
+                    labels.remove(&l);
+                }
+            }
+            PatchOp::Milestone { milestone: m } => milestone = m,
+            PatchOp::Lock { locked: l } => locked = l,
+            PatchOp::EditComment { comment_id, body } => {
+                apply_comment_edit(&mut comments, &comment_id, body, ev.timestamp);
+            }
         }
     }
 
@@ -1650,6 +2037,8 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
         change_id,
         stack_id,
         stack_parent_change_id,
+        milestone,
+        locked,
         requested_reviewers: requested_reviewers.into_iter().collect(),
         auto_merge,
         merge_queue,
@@ -1750,4 +2139,24 @@ fn hash_blob(bare_dir: &Path, bytes: &[u8]) -> Result<String> {
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_operations_without_a_timestamp_still_load() {
+        let issue = r#"{"type":"create","title":"t","description":"d"}"#;
+        let IssueOp::Create { created_at, .. } = serde_json::from_str(issue).unwrap() else {
+            panic!("not a create operation");
+        };
+        assert!(created_at.is_none());
+        let patch = r#"{"type":"create","title":"t","description":"d","base_branch":"main",
+            "head_branch":"x","base_oid":"a","head_oid":"b"}"#;
+        let PatchOp::Create { created_at, .. } = serde_json::from_str(patch).unwrap() else {
+            panic!("not a create operation");
+        };
+        assert!(created_at.is_none());
+    }
 }
