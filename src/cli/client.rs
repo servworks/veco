@@ -420,6 +420,16 @@ impl RemoteClient {
                         flat_scopes.push(item.to_string());
                     }
                 }
+                let mut repo_map = BTreeMap::new();
+                for spec in repos {
+                    let (pattern, perm) = parse_repo_grant_spec(spec)?;
+                    repo_map
+                        .entry(pattern)
+                        .and_modify(|existing: &mut crate::auth::VecoRepoPerm| {
+                            existing.merge_or(&perm);
+                        })
+                        .or_insert(perm);
+                }
                 if *pat {
                     if flat_scopes.is_empty() {
                         flat_scopes.push("read".to_string());
@@ -431,6 +441,7 @@ impl RemoteClient {
                             &json!({
                                 "name": name,
                                 "scopes": flat_scopes,
+                                "repos": repo_map,
                                 "expires_at": exp,
                             }),
                         )
@@ -441,16 +452,6 @@ impl RemoteClient {
                 } else {
                     parse_duration_secs(validity)?
                 };
-                let mut repo_map = BTreeMap::new();
-                for spec in repos {
-                    let (pattern, perm) = parse_repo_grant_spec(spec)?;
-                    repo_map
-                        .entry(pattern)
-                        .and_modify(|existing: &mut crate::auth::VecoRepoPerm| {
-                            existing.merge_or(&perm);
-                        })
-                        .or_insert(perm);
-                }
                 self.post_json(
                     "/api/v1/tokens",
                     &json!({

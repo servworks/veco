@@ -1995,6 +1995,7 @@ fn handle_local_auth_token(
             sub,
             name,
             scopes,
+            repos,
             expires_days,
             ..
         } => {
@@ -2012,8 +2013,30 @@ fn handle_local_auth_token(
             if parsed_scopes.is_empty() {
                 parsed_scopes.push(TokenScope::Read);
             }
+            let mut repo_map = std::collections::BTreeMap::new();
+            for spec in repos {
+                let (pattern, perm) = parse_repo_grant_spec(&spec)?;
+                repo_map
+                    .entry(pattern)
+                    .and_modify(|existing: &mut crate::auth::VecoRepoPerm| {
+                        existing.merge_or(&perm);
+                    })
+                    .or_insert(perm);
+            }
+            let grants = if repo_map.is_empty() {
+                None
+            } else {
+                Some(repo_map)
+            };
             let expires_at = expires_days.map(|d| Utc::now() + Duration::days(d));
-            let (raw, record) = auth.create_token(&user, &name, parsed_scopes, expires_at)?;
+            let (raw, record) = auth.create_token_with_grants(
+                &user,
+                &name,
+                parsed_scopes,
+                expires_at,
+                None,
+                grants,
+            )?;
             if json {
                 return emit_json(&CreatedTokenOutput { token: raw, record });
             }

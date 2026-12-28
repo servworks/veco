@@ -351,6 +351,9 @@ pub struct TokenRecord {
     /// Optional admin cap inherited from the caller that created this token (`Some(false)` caps to non-admin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_cap: Option<bool>,
+    /// Optional repository/folder/org glob grants restricting where this token is valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_grants: Option<std::collections::BTreeMap<String, crate::auth::VecoRepoPerm>>,
 }
 
 /// Direction of a Git mirror link.
