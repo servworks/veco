@@ -251,7 +251,7 @@ pub enum AuthSshKeyAction {
         /// Optional JSON `ServworksClaims` cap restricting tokens minted via this key.
         #[arg(long)]
         claims_json: Option<String>,
-        /// Optional veco scope cap (repeatable, e.g. `--scope repo:read`).
+        /// Optional veco scope cap (repeatable, e.g. `--scope repo:read`, `--scope desk:write`).
         #[arg(long = "scope")]
         scopes: Vec<String>,
         /// Optional repository glob grant cap (repeatable, e.g. `--repo servworks/*:rw`).
@@ -414,7 +414,7 @@ pub enum AdminTokenAction {
         /// Grant global administrator privileges (`admin: true`).
         #[arg(long)]
         admin: bool,
-        /// Veco scope restriction (repeatable, e.g. `--scope repo:read`).
+        /// Veco scope restriction (repeatable, e.g. `--scope repo:read`, `--scope desk:write`).
         #[arg(long = "scope")]
         scopes: Vec<String>,
         /// Repository glob grant (repeatable, e.g. `--repo servworks/*:rw`).

@@ -9,7 +9,7 @@ use crate::auth::Principal;
 use crate::config::VecoConfig;
 use crate::error::{Result, VecoError};
 use crate::events::RefUpdate;
-use crate::path::{RepoPath, is_internal_ref};
+use crate::path::{RepoPath, is_desk_ref, is_internal_ref};
 use crate::store::{StateStore, TokenScope};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -263,7 +263,11 @@ pub fn classify_ref_action(bare_dir: &Path, upd: &RefUpdate) -> &'static str {
     } else if upd.new_oid == ZERO_OID {
         "ref:delete"
     } else if upd.old_oid == ZERO_OID || is_ancestor(bare_dir, &upd.old_oid, &upd.new_oid) {
-        "ref:push"
+        if is_desk_ref(&upd.ref_name) {
+            "desk:write"
+        } else {
+            "ref:push"
+        }
     } else {
         "ref:force-push"
     }

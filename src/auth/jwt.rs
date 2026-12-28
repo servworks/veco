@@ -56,6 +56,7 @@ impl VecoRepoPermExt for VecoRepoPerm {
                 "repo:write"
                     | "repo:create"
                     | "folder:create"
+                    | "desk:write"
                     | "ref:push"
                     | "tag:create"
                     | "issue:write"

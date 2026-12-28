@@ -217,6 +217,7 @@ fn scope_to_string(scope: TokenScope) -> String {
         TokenScope::Admin => "admin".to_string(),
         TokenScope::RepoRead => "repo:read".to_string(),
         TokenScope::RepoWrite => "repo:write".to_string(),
+        TokenScope::DeskWrite => "desk:write".to_string(),
         TokenScope::IssueWrite => "issue:write".to_string(),
         TokenScope::PatchWrite => "patch:write".to_string(),
         TokenScope::OrgAdmin => "org:admin".to_string(),

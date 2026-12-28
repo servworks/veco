@@ -98,14 +98,28 @@ pub fn prepare_git_command(
     let acl = AclEngine::new(policy, store.clone());
     let audit = AuditLog::new(&cfg.state_dir);
 
-    let dec = acl.evaluate(&AuthzRequest {
+    let mut action = cmd.acl_action();
+    let mut dec = acl.evaluate(&AuthzRequest {
         principal: principal.clone(),
-        action: cmd.acl_action().to_string(),
+        action: action.to_string(),
         path: rp.clone(),
         ref_name: None,
         repo: None,
     })?;
-    let _ = audit.record(&principal.label(), cmd.acl_action(), None, &dec);
+    if !dec.allowed && matches!(cmd, GitSshCommand::ReceivePack(_)) && !rp.is_wiki() {
+        let desk_dec = acl.evaluate(&AuthzRequest {
+            principal: principal.clone(),
+            action: "desk:write".to_string(),
+            path: rp.clone(),
+            ref_name: None,
+            repo: None,
+        })?;
+        if desk_dec.allowed {
+            action = "desk:write";
+            dec = desk_dec;
+        }
+    }
+    let _ = audit.record(&principal.label(), action, None, &dec);
 
     if !dec.allowed {
         return Err(VecoError::Forbidden(format!(

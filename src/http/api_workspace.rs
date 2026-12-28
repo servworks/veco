@@ -153,9 +153,12 @@ fn require_writable_user(principal: &Principal) -> Result<String> {
         } => {
             if let Some(scopes) = token_scopes
                 && !scopes.is_empty()
-                && scopes
-                    .iter()
-                    .all(|s| matches!(s, TokenScope::Read | TokenScope::RepoRead))
+                && scopes.iter().all(|s| {
+                    matches!(
+                        s,
+                        TokenScope::Read | TokenScope::RepoRead | TokenScope::DeskWrite
+                    )
+                })
             {
                 return Err(VecoError::Forbidden(
                     "read-only tokens cannot perform this mutation".into(),
