@@ -1681,6 +1681,54 @@ impl RemoteClient {
                 )
                 .await
             }
+            RadAction::Peers => self.get_json("/api/v1/veco/rad/sessions").await,
+            RadAction::Connect { addr } => {
+                self.post_json("/api/v1/veco/rad/connect", &json!({ "addr": addr }))
+                    .await
+            }
+            RadAction::Disconnect { nid } => {
+                self.post_json("/api/v1/veco/rad/disconnect", &json!({ "nid": nid }))
+                    .await
+            }
+            RadAction::Seeded => self.get_json("/api/v1/veco/rad/repos").await,
+            RadAction::Seed { rid, scope, fetch } => {
+                self.post_json(
+                    "/api/v1/veco/rad/seed",
+                    &json!({ "rid": rid, "scope": scope, "fetch": fetch }),
+                )
+                .await
+            }
+            RadAction::Unseed { rid } => {
+                self.delete_json(&format!("/api/v1/veco/rad/seed/{rid}"))
+                    .await
+            }
+            RadAction::Fetch { rid, from } => {
+                self.post_json(
+                    "/api/v1/veco/rad/fetch",
+                    &json!({ "rid": rid, "from": from }),
+                )
+                .await
+            }
+            RadAction::Following => self.get_json("/api/v1/veco/rad/following").await,
+            RadAction::Follow { nid, alias } => {
+                self.post_json(
+                    "/api/v1/veco/rad/follow",
+                    &json!({ "nid": nid, "alias": alias }),
+                )
+                .await
+            }
+            RadAction::Unfollow { nid } => {
+                self.delete_json(&format!("/api/v1/veco/rad/follow/{nid}"))
+                    .await
+            }
+            RadAction::Block { nid } => {
+                self.post_json("/api/v1/veco/rad/block", &json!({ "nid": nid }))
+                    .await
+            }
+            RadAction::Inventory => {
+                self.post_json("/api/v1/veco/rad/inventory", &json!({}))
+                    .await
+            }
         }
     }
 

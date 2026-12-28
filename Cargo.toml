@@ -39,8 +39,8 @@ jaq-std = "3.0"
 libloading = "0.8"
 memchr = "2"
 oath = { git = "https://github.com/servworks/gate.git", tag = "v0.4.4", features = ["full"] }
-radicle = "0.25.1"
-radicle-node = "0.21.1"
+radicle = { version = "0.26.0", features = ["tor", "i2p"] }
+radicle-node = "0.22.0"
 rand = "0.9"
 rayon = "1"
 regex = "1"

@@ -146,6 +146,18 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/veco/rad/status", get(rad_status))
         .route("/api/v1/veco/rad/seeds", get(rad_seeds))
         .route("/api/v1/veco/rad/nid", get(rad_nid))
+        .route("/api/v1/veco/rad/sessions", get(rad_sessions))
+        .route("/api/v1/veco/rad/connect", post(rad_connect))
+        .route("/api/v1/veco/rad/disconnect", post(rad_disconnect))
+        .route("/api/v1/veco/rad/repos", get(rad_repos))
+        .route("/api/v1/veco/rad/seed", post(rad_seed_external))
+        .route("/api/v1/veco/rad/seed/{rid}", delete(rad_unseed_external))
+        .route("/api/v1/veco/rad/fetch", post(rad_fetch_rid))
+        .route("/api/v1/veco/rad/following", get(rad_following))
+        .route("/api/v1/veco/rad/follow", post(rad_follow_peer))
+        .route("/api/v1/veco/rad/follow/{nid}", delete(rad_unfollow_peer))
+        .route("/api/v1/veco/rad/block", post(rad_block_peer))
+        .route("/api/v1/veco/rad/inventory", post(rad_announce_inventory))
         .route("/api/v1/veco/mirrors", get(list_all_mirrors))
         .route("/api/v1/veco/mirrors/probe", post(probe_mirror_url))
         .route("/api/v1/veco/webhooks/replay", post(replay_webhook_global))
@@ -1985,8 +1997,264 @@ async fn rad_status(
             "nid": status.nid,
             "node_online": status.node_online,
             "seeds": status.seeds,
+            "seeding_policy": status.seeding_policy,
+            "seeding_scope": status.seeding_scope,
+            "external_addresses": status.external_addresses,
+            "relay": status.relay,
+            "onion_mode": status.onion_mode,
+            "i2p_mode": status.i2p_mode,
+            "connected_peers": status.connected_peers,
+            "inbound_peers": status.inbound_peers,
+            "outbound_peers": status.outbound_peers,
+            "seeded_repos": status.seeded_repos,
+            "external_seeded_repos": status.external_seeded_repos,
+            "followed_peers": status.followed_peers,
         })))
     }
+}
+
+fn require_radicle_node_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+    via_unix: bool,
+    peer_ip: Option<IpAddr>,
+) -> Result<Principal> {
+    let p = extract_principal_with_peer(headers, via_unix, peer_ip, state)?;
+    if matches!(p, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()));
+    }
+    if p.is_admin() {
+        return Ok(p);
+    }
+    if let Principal::User {
+        token_scopes: Some(ref scopes),
+        repo_grants: None,
+        ..
+    } = p
+        && scopes.contains(&TokenScope::RadicleAdmin)
+    {
+        return Ok(p);
+    }
+    Err(VecoError::Forbidden(
+        "radicle node administration requires admin or radicle:admin scope".into(),
+    ))
+}
+
+fn parse_rad_scope(raw: Option<&str>) -> Result<Option<radicle::node::policy::Scope>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some("all") => Ok(Some(radicle::node::policy::Scope::All)),
+        Some("followed") => Ok(Some(radicle::node::policy::Scope::Followed)),
+        Some(other) => Err(VecoError::InvalidInput(format!(
+            "invalid radicle scope '{other}' (expected 'followed' or 'all')"
+        ))),
+    }
+}
+
+async fn rad_sessions(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    if matches!(caller, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    }
+    let sessions = state.radicle.list_sessions()?;
+    Ok(Json(serde_json::to_value(sessions)?))
+}
+
+#[derive(Deserialize)]
+struct RadConnectReq {
+    addr: String,
+}
+
+async fn rad_connect(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadConnectReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let addr = req.addr;
+    let sess = tokio::task::spawn_blocking(move || rad.connect_peer(&addr))
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle connect join error: {e}")))??;
+    Ok(Json(serde_json::to_value(sess)?))
+}
+
+#[derive(Deserialize)]
+struct RadDisconnectReq {
+    nid: String,
+}
+
+async fn rad_disconnect(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadDisconnectReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    state.radicle.disconnect_peer(&req.nid)?;
+    Ok(Json(json!({ "disconnected": req.nid })))
+}
+
+async fn rad_repos(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    if matches!(caller, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    }
+    let repos = state.radicle.list_seeded_repos()?;
+    Ok(Json(serde_json::to_value(repos)?))
+}
+
+#[derive(Deserialize)]
+struct RadSeedReq {
+    rid: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    fetch: bool,
+}
+
+async fn rad_seed_external(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadSeedReq>,
+) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let scope = parse_rad_scope(req.scope.as_deref())?;
+    let rad = state.radicle.clone();
+    let rid = req.rid;
+    let fetch = req.fetch;
+    let (repo, fetch_report) =
+        tokio::task::spawn_blocking(move || rad.seed_external(&rid, scope, fetch))
+            .await
+            .map_err(|e| VecoError::Internal(format!("radicle seed join error: {e}")))??;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "repo": repo, "fetch": fetch_report })),
+    ))
+}
+
+async fn rad_unseed_external(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(rid): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let removed = state.radicle.unseed_external(&rid)?;
+    Ok(Json(json!({ "rid": rid, "unseeded": removed })))
+}
+
+#[derive(Deserialize)]
+struct RadFetchReq {
+    rid: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+async fn rad_fetch_rid(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadFetchReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let rid = req.rid;
+    let from = req.from;
+    let report = tokio::task::spawn_blocking(move || rad.fetch_rid(&rid, from.as_deref()))
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle fetch join error: {e}")))??;
+    Ok(Json(serde_json::to_value(report)?))
+}
+
+async fn rad_following(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    if matches!(caller, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    }
+    let list = state.radicle.list_followed_peers()?;
+    Ok(Json(serde_json::to_value(list)?))
+}
+
+#[derive(Deserialize)]
+struct RadFollowReq {
+    nid: String,
+    #[serde(default)]
+    alias: Option<String>,
+}
+
+async fn rad_follow_peer(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadFollowReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let entry = state.radicle.follow_peer(&req.nid, req.alias.as_deref())?;
+    Ok(Json(serde_json::to_value(entry)?))
+}
+
+async fn rad_unfollow_peer(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(nid): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let removed = state.radicle.unfollow_peer(&nid)?;
+    Ok(Json(json!({ "nid": nid, "unfollowed": removed })))
+}
+
+#[derive(Deserialize)]
+struct RadBlockReq {
+    nid: String,
+}
+
+async fn rad_block_peer(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadBlockReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let entry = state.radicle.block_peer(&req.nid)?;
+    Ok(Json(serde_json::to_value(entry)?))
+}
+
+async fn rad_announce_inventory(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let announced = state.radicle.announce_inventory()?;
+    Ok(Json(json!({ "announced": announced })))
 }
 
 async fn rad_seeds(

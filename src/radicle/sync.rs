@@ -1,18 +1,25 @@
 //! Embedded Radicle storage sync, publishing, signed delegate updates, and in-process node IPC.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
+use std::time::Duration;
 
 use chrono::Utc;
 use radicle::cob::Title;
 use radicle::cob::identity::Identity;
 use radicle::crypto::Signer as _;
-use radicle::git::BranchName;
+use radicle::git::{BranchName, ObjectFormat};
+use radicle::identity::doc::GetPayload as _;
 use radicle::identity::project::{Project, ProjectName};
 use radicle::identity::{Did, Doc, RepoId, Visibility};
-use radicle::node::policy::Scope;
-use radicle::node::{Handle as _, Node};
+use radicle::node::events::Event as NodeEvent;
+use radicle::node::policy::{Policy as RadPolicy, Scope, SeedingPolicy};
+use radicle::node::{
+    Address, Alias, ConnectOptions, ConnectResult, FetchResult, Handle as _, Link, Node, NodeId,
+    PeerAddr, State as SessionState,
+};
 use radicle::storage::git::Repository as RadRepository;
 use radicle::storage::{
     ReadRepository as _, ReadStorage as _, SignRepository as _, WriteRepository as _,
@@ -20,7 +27,9 @@ use radicle::storage::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::VecoConfig;
+use crate::config::{
+    RadicleAddressMode, RadicleRelayMode, RadicleSeedingPolicy, RadicleSeedingScope, VecoConfig,
+};
 use crate::error::{Result, VecoError};
 use crate::events::{EventBus, VecoEvent};
 use crate::path::RepoPath;
@@ -43,6 +52,139 @@ pub struct RadicleStatus {
     /// Optional per-repo details when queried with a repository path.
     #[serde(default)]
     pub repo: Option<RadicleRepoStatus>,
+    /// Active default seeding policy (`block` or `allow`).
+    #[serde(default)]
+    pub seeding_policy: String,
+    /// Active default seeding scope (`followed` or `all`).
+    #[serde(default)]
+    pub seeding_scope: String,
+    /// Configured external addresses advertised to peers.
+    #[serde(default)]
+    pub external_addresses: Vec<String>,
+    /// Gossip relay mode (`auto`, `always`, or `never`).
+    #[serde(default)]
+    pub relay: String,
+    /// Tor `.onion` routing mode (`drop`, `forward`, or `proxy`).
+    #[serde(default)]
+    pub onion_mode: String,
+    /// I2P `.b32.i2p` routing mode (`drop`, `forward`, or `proxy`).
+    #[serde(default)]
+    pub i2p_mode: String,
+    /// Optional global SOCKS5 proxy address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Count of currently connected peer sessions.
+    #[serde(default)]
+    pub connected_peers: usize,
+    /// Count of currently connected inbound peer sessions.
+    #[serde(default)]
+    pub inbound_peers: usize,
+    /// Count of currently connected outbound peer sessions.
+    #[serde(default)]
+    pub outbound_peers: usize,
+    /// Total repositories seeded or present in Radicle storage.
+    #[serde(default)]
+    pub seeded_repos: usize,
+    /// Count of externally seeded community repositories.
+    #[serde(default)]
+    pub external_seeded_repos: usize,
+    /// Count of followed peer policies.
+    #[serde(default)]
+    pub followed_peers: usize,
+    /// Disk usage of `RAD_HOME/storage` in bytes.
+    #[serde(default)]
+    pub storage_bytes: u64,
+    /// Optional configured soft storage cap in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_storage_bytes: Option<u64>,
+}
+
+/// Live peer connection session reported by the embedded `radicle-node`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadiclePeerSession {
+    /// Peer Node ID (`z6Mk...`).
+    pub nid: String,
+    /// Peer transport address.
+    pub addr: String,
+    /// Connection direction (`inbound` or `outbound`).
+    pub link: String,
+    /// Connection state (`connected`, `attempting`, `disconnected`, `initial`).
+    pub state: String,
+    /// Whether the session is currently connected.
+    pub connected: bool,
+    /// Unix timestamp (seconds) when the peer connected, if connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_secs: Option<u64>,
+}
+
+/// Repository seeded or stored in `RAD_HOME/storage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadicleSeededRepo {
+    /// Radicle repository ID (`rad:z...`).
+    pub rid: String,
+    /// Classification (`local_hosted` or `external_seeded`).
+    pub kind: String,
+    /// Local Veco repository path when hosted locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub veco_path: Option<String>,
+    /// Project name from the Radicle identity document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Project description from the Radicle identity document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Default branch from the Radicle identity document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// Canonical HEAD commit OID when present in storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Delegate DIDs declared in the identity document.
+    #[serde(default)]
+    pub delegates: Vec<String>,
+    /// Seeding policy (`allow` or `block`).
+    pub policy: String,
+    /// Seeding scope (`all` or `followed`).
+    pub scope: String,
+    /// Number of peer namespaces present in storage.
+    pub remotes_count: usize,
+    /// Disk usage of this repository in `RAD_HOME/storage` (bytes).
+    pub disk_bytes: u64,
+    /// Whether the repository is physically present in `RAD_HOME/storage`.
+    pub in_storage: bool,
+}
+
+/// Peer follow/block policy entry in the Radicle policy store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadicleFollowEntry {
+    /// Peer Node ID (`z6Mk...`).
+    pub nid: String,
+    /// Optional human-readable alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Policy (`allow` or `block`).
+    pub policy: String,
+}
+
+/// Result of fetching a Radicle repository from a remote peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadicleFetchReport {
+    /// Target Radicle repository ID.
+    pub rid: String,
+    /// Peer Node ID that served the fetch, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// Whether the fetch succeeded.
+    pub ok: bool,
+    /// Count of updated references.
+    pub updated_refs: usize,
+    /// Count of namespaces synced.
+    pub namespaces: usize,
+    /// Whether this fetch performed an initial clone.
+    pub cloned: bool,
+    /// Failure detail when `ok` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Per-repository Radicle publication status.
@@ -146,6 +288,40 @@ impl RadicleEngine {
             None => None,
         };
 
+        let sessions = self.list_sessions().unwrap_or_default();
+        let connected_peers = sessions.iter().filter(|s| s.connected).count();
+        let inbound_peers = sessions
+            .iter()
+            .filter(|s| s.connected && s.link == "inbound")
+            .count();
+        let outbound_peers = sessions
+            .iter()
+            .filter(|s| s.connected && s.link == "outbound")
+            .count();
+        let seeded = if self.config.radicle.enabled {
+            self.list_seeded_repos().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let seeded_repos = seeded.len();
+        let external_seeded_repos = seeded
+            .iter()
+            .filter(|r| r.kind == "external_seeded")
+            .count();
+        let followed_peers = if self.config.radicle.enabled {
+            self.list_followed_peers()
+                .map(|v| v.iter().filter(|f| f.policy == "allow").count())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let storage_bytes = self.storage_usage_bytes();
+        let max_storage_bytes = self
+            .config
+            .radicle
+            .max_storage_mb
+            .map(|mb| mb.saturating_mul(1024 * 1024));
+
         Ok(RadicleStatus {
             enabled: self.config.radicle.enabled,
             rad_home: self.config.radicle.rad_home.clone(),
@@ -153,7 +329,557 @@ impl RadicleEngine {
             node_online: self.node_online(),
             seeds: self.config.radicle.default_seeds.clone(),
             repo,
+            seeding_policy: match self.config.radicle.seeding_policy {
+                RadicleSeedingPolicy::Block => "block".to_string(),
+                RadicleSeedingPolicy::Allow => "allow".to_string(),
+            },
+            seeding_scope: match self.config.radicle.seeding_scope {
+                RadicleSeedingScope::Followed => "followed".to_string(),
+                RadicleSeedingScope::All => "all".to_string(),
+            },
+            external_addresses: self.config.radicle.external_addresses.clone(),
+            relay: match self.config.radicle.relay {
+                RadicleRelayMode::Auto => "auto".to_string(),
+                RadicleRelayMode::Always => "always".to_string(),
+                RadicleRelayMode::Never => "never".to_string(),
+            },
+            onion_mode: address_mode_label(self.config.radicle.onion.mode).to_string(),
+            i2p_mode: address_mode_label(self.config.radicle.i2p.mode).to_string(),
+            proxy: self.config.radicle.proxy.clone(),
+            connected_peers,
+            inbound_peers,
+            outbound_peers,
+            seeded_repos,
+            external_seeded_repos,
+            followed_peers,
+            storage_bytes,
+            max_storage_bytes,
         })
+    }
+
+    /// Computes total disk usage of `RAD_HOME/storage` in bytes.
+    pub fn storage_usage_bytes(&self) -> u64 {
+        dir_size_bytes(&self.config.radicle.rad_home.join("storage"))
+    }
+
+    /// Lists live peer sessions from the embedded `radicle-node`.
+    pub fn list_sessions(&self) -> Result<Vec<RadiclePeerSession>> {
+        if !self.config.radicle.enabled {
+            return Ok(Vec::new());
+        }
+        let sock = self.control_socket_path();
+        if !sock.exists() {
+            return Ok(Vec::new());
+        }
+        let node = Node::new(sock);
+        if !node.is_running() {
+            return Ok(Vec::new());
+        }
+        let raw = node
+            .sessions()
+            .map_err(|e| VecoError::Radicle(format!("failed to query radicle sessions: {e}")))?;
+        let mut out: Vec<RadiclePeerSession> = raw.into_iter().map(session_to_view).collect();
+        out.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| a.nid.cmp(&b.nid))
+        });
+        Ok(out)
+    }
+
+    /// Connects the embedded `radicle-node` to a peer (`<nid>@<host>:<port>`).
+    pub fn connect_peer(&self, peer_addr: &str) -> Result<RadiclePeerSession> {
+        let mut node = self.require_online_node()?;
+        let parsed = PeerAddr::<NodeId, Address>::from_str(peer_addr.trim()).map_err(|e| {
+            VecoError::InvalidInput(format!("invalid peer address '{peer_addr}': {e}"))
+        })?;
+        let timeout = Duration::from_secs(
+            self.config
+                .radicle
+                .limits
+                .fetch_timeout_secs
+                .unwrap_or(15)
+                .min(60),
+        );
+        let opts = ConnectOptions {
+            persistent: false,
+            timeout,
+        };
+        match node
+            .connect(parsed.id, parsed.addr.clone(), opts)
+            .map_err(|e| VecoError::Radicle(format!("failed to connect to {peer_addr}: {e}")))?
+        {
+            ConnectResult::Connected => {
+                if let Ok(Some(sess)) = node.session(parsed.id) {
+                    return Ok(session_to_view(sess));
+                }
+                Ok(RadiclePeerSession {
+                    nid: parsed.id.to_string(),
+                    addr: parsed.addr.to_string(),
+                    link: "outbound".to_string(),
+                    state: "connected".to_string(),
+                    connected: true,
+                    since_secs: None,
+                })
+            }
+            ConnectResult::Disconnected { reason } => Err(VecoError::Radicle(format!(
+                "peer {peer_addr} disconnected: {reason}"
+            ))),
+        }
+    }
+
+    /// Disconnects the embedded `radicle-node` from a peer by Node ID.
+    pub fn disconnect_peer(&self, nid_raw: &str) -> Result<()> {
+        let mut node = self.require_online_node()?;
+        let nid = parse_node_id(nid_raw)?;
+        node.disconnect(nid)
+            .map_err(|e| VecoError::Radicle(format!("failed to disconnect {nid}: {e}")))
+    }
+
+    /// Lists all repositories seeded by policy or physically stored in `RAD_HOME/storage`.
+    pub fn list_seeded_repos(&self) -> Result<Vec<RadicleSeededRepo>> {
+        if !self.config.radicle.enabled {
+            return Ok(Vec::new());
+        }
+        let profile = ensure_profile(&self.config)?;
+        let local_by_rid: BTreeMap<String, RepoRecord> = self
+            .store
+            .list_repos()?
+            .into_iter()
+            .filter_map(|r| {
+                let rid = r.rid.clone().or_else(|| r.radicle.rid.clone())?;
+                Some((rid, r))
+            })
+            .collect();
+
+        let mut policies_by_rid: BTreeMap<RepoId, SeedingPolicy> = BTreeMap::new();
+        if let Ok(store) = profile.policies()
+            && let Ok(iter) = store.seed_policies()
+        {
+            for entry in iter.flatten() {
+                policies_by_rid.insert(entry.rid, entry.policy);
+            }
+        }
+
+        let mut stored_by_rid = BTreeMap::new();
+        if let Ok(infos) = profile.storage.repositories() {
+            for info in infos {
+                stored_by_rid.insert(info.rid, info);
+            }
+        }
+
+        let mut all_rids: BTreeSet<RepoId> = BTreeSet::new();
+        all_rids.extend(policies_by_rid.keys().copied());
+        all_rids.extend(stored_by_rid.keys().copied());
+
+        let default_policy = match self.config.radicle.seeding_policy {
+            RadicleSeedingPolicy::Block => SeedingPolicy::Block,
+            RadicleSeedingPolicy::Allow => SeedingPolicy::Allow {
+                scope: self.config.radicle.seeding_scope.into(),
+            },
+        };
+
+        let mut out = Vec::with_capacity(all_rids.len());
+        for rid in all_rids {
+            let rid_str = rid.to_string();
+            let local = local_by_rid.get(&rid_str);
+            let policy = policies_by_rid.get(&rid).copied().unwrap_or(default_policy);
+            let (policy_lbl, scope_lbl) = match policy {
+                SeedingPolicy::Block => ("block".to_string(), "followed".to_string()),
+                SeedingPolicy::Allow { scope } => ("allow".to_string(), scope.to_string()),
+            };
+
+            let info = stored_by_rid.get(&rid);
+            let repo_path = profile.storage.path_of(&rid);
+            let in_storage = repo_path.exists();
+            let disk_bytes = if in_storage {
+                dir_size_bytes(&repo_path)
+            } else {
+                0
+            };
+            let remotes_count = if in_storage {
+                profile
+                    .storage
+                    .repository(rid)
+                    .ok()
+                    .map(|r| r.remote_ids().map(Iterator::count).unwrap_or(0))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
+            let (name, description, default_branch, delegates) = match info {
+                Some(i) => {
+                    let proj = i.doc.project().and_then(std::result::Result::ok);
+                    let delegates = i
+                        .doc
+                        .delegates()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>();
+                    (
+                        proj.as_ref().map(|p| p.name().to_string()),
+                        proj.as_ref().map(|p| p.description().to_string()),
+                        proj.as_ref().map(|p| p.default_branch().to_string()),
+                        delegates,
+                    )
+                }
+                None => (
+                    local.map(|l| l.path.rsplit('/').next().unwrap_or(&l.path).to_string()),
+                    local.map(|l| l.description.clone()),
+                    local.map(|l| l.default_branch.clone()),
+                    local
+                        .map(|l| l.radicle.delegates.clone())
+                        .unwrap_or_default(),
+                ),
+            };
+
+            out.push(RadicleSeededRepo {
+                rid: rid_str,
+                kind: if local.is_some() {
+                    "local_hosted".to_string()
+                } else {
+                    "external_seeded".to_string()
+                },
+                veco_path: local.map(|l| l.path.clone()),
+                name,
+                description,
+                default_branch,
+                head: info.and_then(|i| i.head.map(|h| h.to_string())),
+                delegates,
+                policy: policy_lbl,
+                scope: scope_lbl,
+                remotes_count,
+                disk_bytes,
+                in_storage,
+            });
+        }
+
+        out.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.rid.cmp(&b.rid)));
+        Ok(out)
+    }
+
+    /// Seeds an external Radicle repository by RID, optionally fetching it immediately.
+    pub fn seed_external(
+        &self,
+        rid_raw: &str,
+        scope: Option<Scope>,
+        fetch_now: bool,
+    ) -> Result<(RadicleSeededRepo, Option<RadicleFetchReport>)> {
+        if !self.config.radicle.enabled {
+            return Err(VecoError::InvalidInput(
+                "radicle integration is disabled".into(),
+            ));
+        }
+        let rid = RepoId::from_str(rid_raw.trim()).map_err(|e| {
+            VecoError::InvalidInput(format!("invalid Radicle RID '{rid_raw}': {e}"))
+        })?;
+
+        let profile = ensure_profile(&self.config)?;
+        let already_in_storage = profile.storage.path_of(&rid).exists();
+        if !already_in_storage && let Some(max_mb) = self.config.radicle.max_storage_mb {
+            let cap = max_mb.saturating_mul(1024 * 1024);
+            let used = self.storage_usage_bytes();
+            if used >= cap {
+                return Err(VecoError::InvalidInput(format!(
+                    "radicle storage cap reached ({used} / {cap} bytes); increase radicle.max_storage_mb or unseed repositories"
+                )));
+            }
+        }
+
+        let eff_scope = scope.unwrap_or_else(|| self.config.radicle.seeding_scope.into());
+        let mut node = Node::new(self.control_socket_path());
+        profile
+            .seed(rid, eff_scope, &mut node)
+            .map_err(|e| VecoError::Radicle(format!("failed to seed {rid}: {e}")))?;
+
+        let fetch_report = if fetch_now && node.is_running() {
+            Some(self.fetch_rid(&rid.to_string(), None)?)
+        } else {
+            None
+        };
+        if node.is_running() && profile.storage.path_of(&rid).exists() {
+            let _ = profile.add_inventory(rid, &mut node);
+        }
+
+        let rid_str = rid.to_string();
+        let view = self
+            .list_seeded_repos()?
+            .into_iter()
+            .find(|r| r.rid == rid_str)
+            .unwrap_or(RadicleSeededRepo {
+                rid: rid_str,
+                kind: "external_seeded".to_string(),
+                veco_path: None,
+                name: None,
+                description: None,
+                default_branch: None,
+                head: None,
+                delegates: Vec::new(),
+                policy: "allow".to_string(),
+                scope: eff_scope.to_string(),
+                remotes_count: 0,
+                disk_bytes: 0,
+                in_storage: profile.storage.path_of(&rid).exists(),
+            });
+        Ok((view, fetch_report))
+    }
+
+    /// Unseeds an external Radicle repository by RID and removes it from Radicle storage.
+    pub fn unseed_external(&self, rid_raw: &str) -> Result<bool> {
+        if !self.config.radicle.enabled {
+            return Err(VecoError::InvalidInput(
+                "radicle integration is disabled".into(),
+            ));
+        }
+        let rid = RepoId::from_str(rid_raw.trim()).map_err(|e| {
+            VecoError::InvalidInput(format!("invalid Radicle RID '{rid_raw}': {e}"))
+        })?;
+        let rid_str = rid.to_string();
+        if self.store.list_repos()?.into_iter().any(|r| {
+            r.radicle.published
+                && (r.rid.as_deref() == Some(rid_str.as_str())
+                    || r.radicle.rid.as_deref() == Some(rid_str.as_str()))
+        }) {
+            return Err(VecoError::InvalidInput(format!(
+                "{rid_str} is a published local Veco repository; unpublish it via repo rad unpublish first"
+            )));
+        }
+
+        let profile = ensure_profile(&self.config)?;
+        let mut node = Node::new(self.control_socket_path());
+        let changed = profile
+            .unseed(rid, &mut node)
+            .map_err(|e| VecoError::Radicle(format!("failed to unseed {rid}: {e}")))?;
+        let storage_dir = profile.storage.path_of(&rid);
+        if storage_dir.exists() {
+            let _ = std::fs::remove_dir_all(&storage_dir);
+        }
+        Ok(changed)
+    }
+
+    /// Fetches a Radicle repository from a specific peer or any connected peer advertising it.
+    pub fn fetch_rid(&self, rid_raw: &str, from_nid: Option<&str>) -> Result<RadicleFetchReport> {
+        let mut node = self.require_online_node()?;
+        let rid = RepoId::from_str(rid_raw.trim()).map_err(|e| {
+            VecoError::InvalidInput(format!("invalid Radicle RID '{rid_raw}': {e}"))
+        })?;
+        let timeout =
+            Duration::from_secs(self.config.radicle.limits.fetch_timeout_secs.unwrap_or(30));
+
+        let candidates: Vec<NodeId> = if let Some(raw) = from_nid.filter(|s| !s.trim().is_empty()) {
+            vec![parse_node_id(raw)?]
+        } else {
+            let mut peers = Vec::new();
+            let mut seen = BTreeSet::new();
+            if let Ok(local_nid) = node.nid()
+                && let Ok(seeds) = node.seeds_for(rid, [local_nid])
+            {
+                for seed in seeds.connected() {
+                    if seen.insert(seed.nid) {
+                        peers.push(seed.nid);
+                    }
+                }
+            }
+            if let Ok(sessions) = node.sessions() {
+                for sess in sessions {
+                    if sess.is_connected() && seen.insert(sess.nid) {
+                        peers.push(sess.nid);
+                    }
+                }
+            }
+            peers
+        };
+
+        if candidates.is_empty() {
+            return Ok(RadicleFetchReport {
+                rid: rid.to_string(),
+                peer: None,
+                ok: false,
+                updated_refs: 0,
+                namespaces: 0,
+                cloned: false,
+                error: Some("no connected peers available to fetch from".to_string()),
+            });
+        }
+
+        let mut last_err = None;
+        for peer in candidates {
+            match node.fetch(rid, peer, timeout, None) {
+                Ok(FetchResult::Success {
+                    updated,
+                    namespaces,
+                    clone,
+                }) => {
+                    let _ = node.add_inventory(rid);
+                    return Ok(RadicleFetchReport {
+                        rid: rid.to_string(),
+                        peer: Some(peer.to_string()),
+                        ok: true,
+                        updated_refs: updated.len(),
+                        namespaces: namespaces.len(),
+                        cloned: clone,
+                        error: None,
+                    });
+                }
+                Ok(FetchResult::Failed { reason }) => {
+                    last_err = Some(format!("{peer}: {reason}"));
+                }
+                Err(err) => {
+                    last_err = Some(format!("{peer}: {err}"));
+                }
+            }
+        }
+
+        Ok(RadicleFetchReport {
+            rid: rid.to_string(),
+            peer: None,
+            ok: false,
+            updated_refs: 0,
+            namespaces: 0,
+            cloned: false,
+            error: last_err,
+        })
+    }
+
+    /// Follows a Radicle peer Node ID with an optional alias.
+    pub fn follow_peer(
+        &self,
+        nid_raw: &str,
+        alias_raw: Option<&str>,
+    ) -> Result<RadicleFollowEntry> {
+        if !self.config.radicle.enabled {
+            return Err(VecoError::InvalidInput(
+                "radicle integration is disabled".into(),
+            ));
+        }
+        let nid = parse_node_id(nid_raw)?;
+        let alias = match alias_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(a) => Some(Alias::from_str(a).map_err(|e| {
+                VecoError::InvalidInput(format!("invalid Radicle alias '{a}': {e}"))
+            })?),
+            None => None,
+        };
+        let profile = ensure_profile(&self.config)?;
+        let mut node = Node::new(self.control_socket_path());
+        if node.is_running() {
+            node.follow(nid, alias.clone())
+                .map_err(|e| VecoError::Radicle(format!("failed to follow {nid}: {e}")))?;
+        } else {
+            let mut policies = profile
+                .policies_mut()
+                .map_err(|e| VecoError::Radicle(format!("failed to open policy db: {e}")))?;
+            policies
+                .follow(&nid, alias.as_ref())
+                .map_err(|e| VecoError::Radicle(format!("failed to follow {nid}: {e}")))?;
+        }
+        Ok(RadicleFollowEntry {
+            nid: nid.to_string(),
+            alias: alias.map(|a| a.to_string()),
+            policy: "allow".to_string(),
+        })
+    }
+
+    /// Removes a peer from the follow policy table.
+    pub fn unfollow_peer(&self, nid_raw: &str) -> Result<bool> {
+        if !self.config.radicle.enabled {
+            return Err(VecoError::InvalidInput(
+                "radicle integration is disabled".into(),
+            ));
+        }
+        let nid = parse_node_id(nid_raw)?;
+        let profile = ensure_profile(&self.config)?;
+        let mut node = Node::new(self.control_socket_path());
+        if node.is_running() {
+            node.unfollow(nid)
+                .map_err(|e| VecoError::Radicle(format!("failed to unfollow {nid}: {e}")))
+        } else {
+            let mut policies = profile
+                .policies_mut()
+                .map_err(|e| VecoError::Radicle(format!("failed to open policy db: {e}")))?;
+            policies
+                .unfollow(&nid)
+                .map_err(|e| VecoError::Radicle(format!("failed to unfollow {nid}: {e}")))
+        }
+    }
+
+    /// Sets a peer's policy to `block`.
+    pub fn block_peer(&self, nid_raw: &str) -> Result<RadicleFollowEntry> {
+        if !self.config.radicle.enabled {
+            return Err(VecoError::InvalidInput(
+                "radicle integration is disabled".into(),
+            ));
+        }
+        let nid = parse_node_id(nid_raw)?;
+        let profile = ensure_profile(&self.config)?;
+        let mut node = Node::new(self.control_socket_path());
+        if node.is_running() {
+            node.block(nid)
+                .map_err(|e| VecoError::Radicle(format!("failed to block {nid}: {e}")))?;
+        } else {
+            let mut policies = profile
+                .policies_mut()
+                .map_err(|e| VecoError::Radicle(format!("failed to open policy db: {e}")))?;
+            policies
+                .set_follow_policy(&nid, RadPolicy::Block)
+                .map_err(|e| VecoError::Radicle(format!("failed to block {nid}: {e}")))?;
+        }
+        Ok(RadicleFollowEntry {
+            nid: nid.to_string(),
+            alias: None,
+            policy: "block".to_string(),
+        })
+    }
+
+    /// Lists all peer follow/block policies from the Radicle policy store.
+    pub fn list_followed_peers(&self) -> Result<Vec<RadicleFollowEntry>> {
+        if !self.config.radicle.enabled {
+            return Ok(Vec::new());
+        }
+        let profile = ensure_profile(&self.config)?;
+        let policies = profile
+            .policies()
+            .map_err(|e| VecoError::Radicle(format!("failed to open policy db: {e}")))?;
+        let iter = policies
+            .follow_policies()
+            .map_err(|e| VecoError::Radicle(format!("failed to query follow policies: {e}")))?;
+        let mut out = Vec::new();
+        for entry in iter.flatten() {
+            out.push(RadicleFollowEntry {
+                nid: entry.nid.to_string(),
+                alias: entry.alias.map(|a| a.to_string()),
+                policy: match entry.policy {
+                    RadPolicy::Allow => "allow".to_string(),
+                    RadPolicy::Block => "block".to_string(),
+                },
+            });
+        }
+        out.sort_by(|a, b| a.policy.cmp(&b.policy).then_with(|| a.nid.cmp(&b.nid)));
+        Ok(out)
+    }
+
+    /// Announces this node's full inventory to connected peers.
+    pub fn announce_inventory(&self) -> Result<bool> {
+        let mut node = self.require_online_node()?;
+        node.announce_inventory()
+            .map_err(|e| VecoError::Radicle(format!("failed to announce inventory: {e}")))?;
+        Ok(true)
+    }
+
+    fn require_online_node(&self) -> Result<Node> {
+        if !self.config.radicle.enabled {
+            return Err(VecoError::InvalidInput(
+                "radicle integration is disabled".into(),
+            ));
+        }
+        let sock = self.control_socket_path();
+        let node = Node::new(sock);
+        if !node.is_running() {
+            return Err(VecoError::Radicle(
+                "embedded radicle-node is not running".into(),
+            ));
+        }
+        Ok(node)
     }
 
     /// Publishes a public repository into signed Radicle storage and seeds/announces it on the embedded node.
@@ -282,8 +1008,18 @@ impl RadicleEngine {
         let push_ok = push_refs_to_namespace(&bare_dir, stored.path(), &nid_str)?;
         let _ = pull_refs_from_namespace(stored.path(), &bare_dir, &nid_str);
 
-        let _ = stored.set_canonical_symbolic_refs("set-canonical from veco");
-        let _ = stored.set_default_branch_to_canonical_head();
+        if let Ok((branch, head)) = stored.canonical_head()
+            && let Some(crefs) = stored
+                .identity_doc()
+                .ok()
+                .and_then(|d| d.canonical_refs().ok())
+        {
+            let _ = stored.update_canonical_refs(
+                crefs.symbolic(),
+                [(&branch, head)],
+                "set-canonical from veco",
+            );
+        }
         stored
             .sign_refs(&signer)
             .map_err(|e| VecoError::Radicle(format!("failed to sign Radicle refs: {e}")))?;
@@ -439,6 +1175,67 @@ impl RadicleEngine {
         })
     }
 
+    /// Spawns a background listener reacting to inbound `radicle-node` P2P fetch events.
+    pub fn spawn_p2p_event_listener(self, _bus: EventBus) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            if !self.config.radicle.enabled || !self.config.radicle.node_enabled {
+                return;
+            }
+            loop {
+                let eng = self.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let sock = eng.control_socket_path();
+                    if !sock.exists() {
+                        return;
+                    }
+                    let node = Node::new(sock);
+                    let Ok(events) = node.subscribe(Duration::from_secs(60)) else {
+                        return;
+                    };
+                    for ev in events {
+                        match ev {
+                            Ok(NodeEvent::RefsFetched {
+                                remote,
+                                rid,
+                                updated,
+                            }) => {
+                                let rid_str = rid.to_string();
+                                tracing::info!(
+                                    rid = %rid_str,
+                                    remote = %remote,
+                                    updated = updated.len(),
+                                    "radicle peer refs fetched"
+                                );
+                                if let Ok(repos) = eng.store.list_repos() {
+                                    for rec in repos {
+                                        let matches = rec.radicle.published
+                                            && !rec.private
+                                            && (rec.rid.as_deref() == Some(rid_str.as_str())
+                                                || rec.radicle.rid.as_deref()
+                                                    == Some(rid_str.as_str()));
+                                        if matches {
+                                            let _ = eng.store.update_repo_silent(rec.uuid, |r| {
+                                                r.radicle.last_sync_at = Some(Utc::now());
+                                                Ok(())
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .await;
+                if res.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        })
+    }
+
     fn control_socket_path(&self) -> PathBuf {
         self.config
             .radicle
@@ -475,8 +1272,10 @@ fn init_radicle_repository(
     }
     let local_did = Did::from(profile.public_key);
     let doc = Doc::initial(project, local_did, Visibility::Public);
-    let (stored, identity_oid) = RadRepository::init(&doc, &profile.storage, signer)
-        .map_err(|e| VecoError::Radicle(format!("failed to initialize Radicle repository: {e}")))?;
+    let (stored, identity_oid) =
+        RadRepository::init(&doc, &profile.storage, signer, ObjectFormat::Sha1).map_err(|e| {
+            VecoError::Radicle(format!("failed to initialize Radicle repository: {e}"))
+        })?;
 
     stored
         .set_remote_identity_root_to(signer.public_key(), identity_oid)
@@ -551,4 +1350,60 @@ fn pull_refs_from_namespace(storage_dir: &Path, bare_dir: &Path, nid: &str) -> R
             .status();
     }
     Ok(())
+}
+
+fn address_mode_label(mode: RadicleAddressMode) -> &'static str {
+    match mode {
+        RadicleAddressMode::Drop => "drop",
+        RadicleAddressMode::Forward => "forward",
+        RadicleAddressMode::Proxy => "proxy",
+    }
+}
+
+fn parse_node_id(raw: &str) -> Result<NodeId> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("did:key:").unwrap_or(trimmed);
+    NodeId::from_str(stripped)
+        .map_err(|e| VecoError::InvalidInput(format!("invalid Radicle NodeId '{raw}': {e}")))
+}
+
+fn session_to_view(sess: radicle::node::Session) -> RadiclePeerSession {
+    let link = match sess.link {
+        Link::Inbound => "inbound",
+        Link::Outbound => "outbound",
+    };
+    let (state, connected, since_secs) = match sess.state {
+        SessionState::Initial => ("initial", false, None),
+        SessionState::Attempted => ("attempting", false, None),
+        SessionState::Connected { since, .. } => ("connected", true, Some(since.as_secs())),
+        SessionState::Disconnected { .. } => ("disconnected", false, None),
+    };
+    RadiclePeerSession {
+        nid: sess.nid.to_string(),
+        addr: sess.addr.to_string(),
+        link: link.to_string(),
+        state: state.to_string(),
+        connected,
+        since_secs,
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        total = total.saturating_add(dir_size_bytes(&entry.path()));
+    }
+    total
 }

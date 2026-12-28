@@ -275,6 +275,138 @@ impl AuthConfig {
     }
 }
 
+/// Default seeding policy for unknown repositories on the embedded Radicle node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadicleSeedingPolicy {
+    /// Block unknown repositories unless explicitly seeded or locally published.
+    #[default]
+    Block,
+    /// Automatically seed public repositories discovered on the Radicle network.
+    Allow,
+}
+
+/// Seeding scope applied when seeding repositories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadicleSeedingScope {
+    /// Seed only delegate and followed peer namespaces.
+    #[default]
+    Followed,
+    /// Seed all peer namespaces for the repository.
+    All,
+}
+
+/// Gossip message relay policy for the embedded Radicle node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadicleRelayMode {
+    /// Relay gossip automatically when `external_addresses` is non-empty.
+    #[default]
+    Auto,
+    /// Always relay gossip messages.
+    Always,
+    /// Never relay gossip messages.
+    Never,
+}
+
+/// Peer discovery strategy for the embedded Radicle node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadiclePeerMode {
+    /// Dynamically discover and connect to peers across the network.
+    #[default]
+    Dynamic,
+    /// Connect only to explicitly configured `default_seeds`.
+    Static,
+}
+
+/// Transport routing mode for overlay networks (Tor `.onion` and I2P `.b32.i2p`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadicleAddressMode {
+    /// Drop connections targeting this overlay network.
+    #[default]
+    Drop,
+    /// Forward to the global proxy or OS resolver.
+    Forward,
+    /// Route through a dedicated SOCKS5 proxy at `address`.
+    Proxy,
+}
+
+/// Overlay proxy configuration for Tor onion or I2P addresses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadicleProxyConfig {
+    /// Routing mode (`drop`, `forward`, or `proxy`).
+    pub mode: RadicleAddressMode,
+    /// SOCKS5 proxy socket address (e.g. `127.0.0.1:9050`), required when `mode = "proxy"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+/// Resource and rate limits for the embedded `radicle-node`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadicleLimitsConfig {
+    /// Maximum Git pack size accepted per fetch in MiB (upstream default: 500).
+    #[serde(
+        default,
+        alias = "fetch-pack-receive-mb",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fetch_pack_receive_mb: Option<u64>,
+    /// Per-stream fetch inactivity timeout in seconds (raise to 90+ for Tor/I2P).
+    #[serde(
+        default,
+        alias = "fetch-timeout-secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fetch_timeout_secs: Option<u64>,
+    /// Maximum concurrent fetches per peer connection.
+    #[serde(
+        default,
+        alias = "fetch-concurrency",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fetch_concurrency: Option<usize>,
+    /// Maximum inbound peer connections.
+    #[serde(
+        default,
+        alias = "max-inbound",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_inbound: Option<usize>,
+    /// Maximum outbound peer connections.
+    #[serde(
+        default,
+        alias = "max-outbound",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_outbound: Option<usize>,
+    /// Maximum routing table entries before pruning.
+    #[serde(
+        default,
+        alias = "routing-max-size",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub routing_max_size: Option<usize>,
+    /// Maximum gossip entry age in seconds before pruning.
+    #[serde(
+        default,
+        alias = "gossip-max-age-secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gossip_max_age_secs: Option<u64>,
+    /// Maximum open file descriptors for `radicle-node`.
+    #[serde(
+        default,
+        alias = "max-open-files",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_open_files: Option<usize>,
+}
+
 /// Radicle storage and embedded `radicle-node` P2P settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -305,6 +437,151 @@ pub struct RadicleConfig {
     /// Allow publishing private repositories to Radicle P2P (disabled by default for security).
     #[serde(alias = "allow-private-publish")]
     pub allow_private_publish: bool,
+    /// Default seeding policy (`block` or `allow`).
+    #[serde(default, alias = "seeding-policy")]
+    pub seeding_policy: RadicleSeedingPolicy,
+    /// Default seeding scope (`followed` or `all`) applied when `seeding_policy = "allow"`.
+    #[serde(default, alias = "seeding-scope")]
+    pub seeding_scope: RadicleSeedingScope,
+    /// Publicly advertised P2P addresses (`host:8776`, `ip:8776`, `*.onion:8776`, `*.b32.i2p:8776`).
+    #[serde(default, alias = "external-addresses")]
+    pub external_addresses: Vec<String>,
+    /// Optional global SOCKS5 proxy address (`host:port`) for outbound P2P connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Tor `.onion` address routing configuration.
+    #[serde(default)]
+    pub onion: RadicleProxyConfig,
+    /// I2P `.b32.i2p` address routing configuration.
+    #[serde(default)]
+    pub i2p: RadicleProxyConfig,
+    /// Gossip relay mode (`auto`, `always`, or `never`).
+    #[serde(default)]
+    pub relay: RadicleRelayMode,
+    /// Peer discovery mode (`dynamic` or `static`).
+    #[serde(default)]
+    pub peers: RadiclePeerMode,
+    /// Optional worker thread count for `radicle-node`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workers: Option<usize>,
+    /// Resource and fetch limits for the embedded `radicle-node`.
+    #[serde(default)]
+    pub limits: RadicleLimitsConfig,
+    /// Optional soft disk cap in MiB for `RAD_HOME/storage` enforced before seeding new external repos.
+    #[serde(
+        default,
+        alias = "max-storage-mb",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_storage_mb: Option<u64>,
+    /// Declarative list of external Radicle RIDs to seed on startup (`rad:z...` or `rad:z...:all|followed`).
+    #[serde(default, alias = "seed-repos")]
+    pub seed_repos: Vec<String>,
+    /// Declarative list of peer Node IDs to follow on startup (`z6Mk...` or `z6Mk...:alias`).
+    #[serde(default, alias = "follow-nodes")]
+    pub follow_nodes: Vec<String>,
+}
+
+impl RadicleConfig {
+    /// Validates Radicle transport addresses, proxy settings, limits, and declarative seed/follow entries.
+    pub fn validate(&self) -> Result<()> {
+        for raw in &self.listen {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            trimmed.parse::<std::net::SocketAddr>().map_err(|e| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid radicle.listen address '{trimmed}': {e}"
+                ))
+            })?;
+        }
+        for raw in &self.external_addresses {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            trimmed.parse::<radicle::node::Address>().map_err(|e| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid radicle.external_addresses entry '{trimmed}': {e}"
+                ))
+            })?;
+        }
+        if let Some(ref raw) = self.proxy
+            && !raw.trim().is_empty()
+        {
+            raw.trim().parse::<std::net::SocketAddr>().map_err(|e| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid radicle.proxy address '{}': {e}",
+                    raw.trim()
+                ))
+            })?;
+        }
+        for (label, cfg) in [("radicle.onion", &self.onion), ("radicle.i2p", &self.i2p)] {
+            if cfg.mode == RadicleAddressMode::Proxy {
+                let addr = cfg
+                    .address
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        crate::error::VecoError::InvalidInput(format!(
+                            "{label}.address is required when mode = \"proxy\""
+                        ))
+                    })?;
+                addr.parse::<std::net::SocketAddr>().map_err(|e| {
+                    crate::error::VecoError::InvalidInput(format!(
+                        "invalid {label}.address '{addr}': {e}"
+                    ))
+                })?;
+            }
+        }
+        if let Some(0) = self.workers {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.workers must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.fetch_pack_receive_mb {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.fetch_pack_receive_mb must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.fetch_timeout_secs {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.fetch_timeout_secs must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.fetch_concurrency {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.fetch_concurrency must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.max_storage_mb {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.max_storage_mb must be >= 1".into(),
+            ));
+        }
+        for raw in &self.seed_repos {
+            if !raw.trim().is_empty() {
+                crate::radicle::node::parse_seed_repo_spec(raw, self.seeding_scope.into())?;
+            }
+        }
+        for raw in &self.follow_nodes {
+            if !raw.trim().is_empty() {
+                crate::radicle::node::parse_follow_node_spec(raw)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<RadicleSeedingScope> for radicle::node::policy::Scope {
+    fn from(scope: RadicleSeedingScope) -> Self {
+        match scope {
+            RadicleSeedingScope::Followed => Self::Followed,
+            RadicleSeedingScope::All => Self::All,
+        }
+    }
 }
 
 /// Mirror engine settings.
@@ -740,6 +1017,19 @@ impl Default for RadicleConfig {
             passphrase_file: None,
             default_seeds: Vec::new(),
             allow_private_publish: false,
+            seeding_policy: RadicleSeedingPolicy::Block,
+            seeding_scope: RadicleSeedingScope::Followed,
+            external_addresses: Vec::new(),
+            proxy: None,
+            onion: RadicleProxyConfig::default(),
+            i2p: RadicleProxyConfig::default(),
+            relay: RadicleRelayMode::Auto,
+            peers: RadiclePeerMode::Dynamic,
+            workers: None,
+            limits: RadicleLimitsConfig::default(),
+            max_storage_mb: None,
+            seed_repos: Vec::new(),
+            follow_nodes: Vec::new(),
         }
     }
 }
@@ -806,6 +1096,7 @@ impl VecoConfig {
 
         cfg.apply_env_overrides();
         cfg.auth.validate()?;
+        cfg.radicle.validate()?;
         cfg.ci.validate()?;
         cfg.lfs.validate()?;
         cfg.webhooks.validate()?;

@@ -12,7 +12,14 @@ use radicle::Profile;
 use radicle::crypto::ssh::{Keystore, Passphrase};
 use radicle::crypto::{Seed, SigningKey};
 use radicle::git;
-use radicle::node::config::{ConnectAddress, DefaultSeedingPolicy, Network};
+use radicle::identity::RepoId;
+use radicle::node::config::{
+    AddressConfig, ConnectAddress, DefaultSeedingPolicy, FetchPackSizeLimit, FetchTimeout,
+    LimitConnectionsInbound, LimitConnectionsOutbound, LimitFetchConcurrency, LimitGossipMaxAge,
+    LimitMaxOpenFiles, LimitRoutingMaxSize, Network, PeerConfig, Relay, Scope as ConfigScope,
+    Workers,
+};
+use radicle::node::policy::Scope as PolicyScope;
 use radicle::node::{Address, Alias, Handle as _, NodeId, PeerAddr};
 use radicle::profile::{Config as ProfileConfig, Home};
 use radicle::storage::git::Storage;
@@ -20,7 +27,10 @@ use radicle_node::runtime::Runtime;
 use radicle_node::runtime::handle::Handle as NodeHandle;
 use rand::RngCore;
 
-use crate::config::VecoConfig;
+use crate::config::{
+    RadicleAddressMode, RadiclePeerMode, RadicleProxyConfig, RadicleRelayMode,
+    RadicleSeedingPolicy, VecoConfig,
+};
 use crate::error::{Result, VecoError};
 
 /// Running in-process `radicle-node` daemon owned by `veco serve`.
@@ -50,13 +60,54 @@ impl EmbeddedRadicleNode {
                 "radicle integration is disabled".into(),
             ));
         }
+        cfg.radicle.validate()?;
         let profile = ensure_profile(cfg)?;
         let signing_key = load_signing_key(cfg, &profile)?;
 
         let mut node_cfg = profile.config.node.clone();
         node_cfg.alias = resolve_alias(cfg);
         node_cfg.network = network;
-        node_cfg.seeding_policy = DefaultSeedingPolicy::Block;
+        node_cfg.seeding_policy = match cfg.radicle.seeding_policy {
+            RadicleSeedingPolicy::Block => DefaultSeedingPolicy::Block,
+            RadicleSeedingPolicy::Allow => DefaultSeedingPolicy::Allow {
+                scope: ConfigScope::explicit(cfg.radicle.seeding_scope.into()),
+            },
+        };
+        node_cfg.relay = match cfg.radicle.relay {
+            RadicleRelayMode::Auto => Relay::Auto,
+            RadicleRelayMode::Always => Relay::Always,
+            RadicleRelayMode::Never => Relay::Never,
+        };
+        node_cfg.peers = match cfg.radicle.peers {
+            RadiclePeerMode::Dynamic => PeerConfig::Dynamic,
+            RadiclePeerMode::Static => PeerConfig::Static,
+        };
+        if let Some(workers) = cfg.radicle.workers {
+            node_cfg.workers = Workers::from(workers);
+        }
+        node_cfg.external_addresses.clear();
+        for raw in &cfg.radicle.external_addresses {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let addr = Address::from_str(trimmed).map_err(|e| {
+                VecoError::InvalidInput(format!(
+                    "invalid radicle external address '{trimmed}': {e}"
+                ))
+            })?;
+            node_cfg.external_addresses.push(addr);
+        }
+        node_cfg.proxy = match cfg.radicle.proxy.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => Some(raw.parse::<SocketAddr>().map_err(|e| {
+                VecoError::InvalidInput(format!("invalid radicle proxy '{raw}': {e}"))
+            })?),
+            _ => None,
+        };
+        node_cfg.onion = to_address_config("radicle.onion", &cfg.radicle.onion)?;
+        node_cfg.i2p = to_address_config("radicle.i2p", &cfg.radicle.i2p)?;
+
+        apply_limits(&mut node_cfg.limits, &cfg.radicle.limits)?;
 
         for raw in &cfg.radicle.default_seeds {
             match PeerAddr::<NodeId, Address>::from_str(raw.trim()) {
@@ -99,7 +150,7 @@ impl EmbeddedRadicleNode {
 
         let id = runtime.id;
         let local_addrs = runtime.local_addrs.clone();
-        let handle = runtime.handle.clone();
+        let mut handle = runtime.handle.clone();
 
         let thread = thread::Builder::new()
             .name("veco-radicle-node".to_string())
@@ -110,10 +161,13 @@ impl EmbeddedRadicleNode {
             })
             .map_err(|e| VecoError::Radicle(format!("failed to spawn radicle-node thread: {e}")))?;
 
+        apply_declarative_policies(cfg, &mut handle);
+
         tracing::info!(
             nid = %id,
             socket = %socket.display(),
             addrs = ?local_addrs,
+            seeding_policy = ?cfg.radicle.seeding_policy,
             "embedded radicle-node started"
         );
 
@@ -280,6 +334,134 @@ fn cleanup_stale_control_socket(socket: &std::path::Path) {
     {
         if std::os::unix::net::UnixStream::connect(socket).is_err() {
             let _ = fs::remove_file(socket);
+        }
+    }
+}
+
+fn to_address_config(label: &str, cfg: &RadicleProxyConfig) -> Result<AddressConfig> {
+    match cfg.mode {
+        RadicleAddressMode::Drop => Ok(AddressConfig::Drop),
+        RadicleAddressMode::Forward => Ok(AddressConfig::Forward),
+        RadicleAddressMode::Proxy => {
+            let raw = cfg
+                .address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    VecoError::InvalidInput(format!("{label}.address is required for proxy mode"))
+                })?;
+            let address: SocketAddr = raw.parse().map_err(|e| {
+                VecoError::InvalidInput(format!("invalid {label}.address '{raw}': {e}"))
+            })?;
+            Ok(AddressConfig::Proxy { address })
+        }
+    }
+}
+
+fn apply_limits(
+    dst: &mut radicle::node::config::Limits,
+    src: &crate::config::RadicleLimitsConfig,
+) -> Result<()> {
+    if let Some(mb) = src.fetch_pack_receive_mb {
+        dst.fetch_pack_receive = FetchPackSizeLimit::mebibytes(mb);
+    }
+    if let Some(secs) = src.fetch_timeout_secs {
+        dst.fetch_timeout = serde_json::from_value::<FetchTimeout>(serde_json::json!(secs))
+            .map_err(|e| VecoError::InvalidInput(format!("invalid fetch_timeout_secs: {e}")))?;
+    }
+    if let Some(c) = src.fetch_concurrency {
+        dst.fetch_concurrency = LimitFetchConcurrency::from(c);
+    }
+    if let Some(n) = src.max_inbound {
+        dst.connection.inbound = LimitConnectionsInbound::from(n);
+    }
+    if let Some(n) = src.max_outbound {
+        dst.connection.outbound = LimitConnectionsOutbound::from(n);
+    }
+    if let Some(n) = src.routing_max_size {
+        dst.routing_max_size = LimitRoutingMaxSize::from(n);
+    }
+    if let Some(secs) = src.gossip_max_age_secs {
+        dst.gossip_max_age = serde_json::from_value::<LimitGossipMaxAge>(serde_json::json!(secs))
+            .map_err(|e| {
+            VecoError::InvalidInput(format!("invalid gossip_max_age_secs: {e}"))
+        })?;
+    }
+    if let Some(n) = src.max_open_files {
+        dst.max_open_files = LimitMaxOpenFiles::from(n);
+    }
+    Ok(())
+}
+
+/// Parses a declarative seed spec (`rad:z...`, `rad:z...:all`, or `rad:z...:followed`).
+pub fn parse_seed_repo_spec(
+    raw: &str,
+    default_scope: PolicyScope,
+) -> Result<(RepoId, PolicyScope)> {
+    let trimmed = raw.trim();
+    let (rid_part, scope) = if let Some(prefix) = trimmed.strip_suffix(":all") {
+        (prefix, PolicyScope::All)
+    } else if let Some(prefix) = trimmed.strip_suffix(":followed") {
+        (prefix, PolicyScope::Followed)
+    } else {
+        (trimmed, default_scope)
+    };
+    let rid = RepoId::from_str(rid_part)
+        .map_err(|e| VecoError::InvalidInput(format!("invalid Radicle RID '{rid_part}': {e}")))?;
+    Ok((rid, scope))
+}
+
+/// Parses a declarative follow spec (`z6Mk...` or `z6Mk...:alias`).
+pub fn parse_follow_node_spec(raw: &str) -> Result<(NodeId, Option<Alias>)> {
+    let trimmed = raw.trim();
+    let (nid_raw, alias_raw) = match trimmed.split_once(':') {
+        Some((nid, alias)) if !nid.eq_ignore_ascii_case("did") => (nid, Some(alias.trim())),
+        _ => (trimmed, None),
+    };
+    let nid_clean = nid_raw.strip_prefix("did:key:").unwrap_or(nid_raw);
+    let nid = NodeId::from_str(nid_clean)
+        .map_err(|e| VecoError::InvalidInput(format!("invalid Radicle NodeId '{nid_raw}': {e}")))?;
+    let alias =
+        match alias_raw.filter(|s| !s.is_empty()) {
+            Some(a) => Some(Alias::from_str(a).map_err(|e| {
+                VecoError::InvalidInput(format!("invalid Radicle alias '{a}': {e}"))
+            })?),
+            None => None,
+        };
+    Ok((nid, alias))
+}
+
+fn apply_declarative_policies(cfg: &VecoConfig, handle: &mut NodeHandle) {
+    let default_scope: PolicyScope = cfg.radicle.seeding_scope.into();
+    for raw in &cfg.radicle.seed_repos {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        match parse_seed_repo_spec(raw, default_scope) {
+            Ok((rid, scope)) => {
+                if let Err(err) = handle.seed(rid, scope) {
+                    tracing::warn!(rid = %rid, error = %err, "failed to apply declarative radicle seed");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(spec = %raw, error = %err, "ignoring invalid seed_repos entry")
+            }
+        }
+    }
+    for raw in &cfg.radicle.follow_nodes {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        match parse_follow_node_spec(raw) {
+            Ok((nid, alias)) => {
+                if let Err(err) = handle.follow(nid, alias) {
+                    tracing::warn!(nid = %nid, error = %err, "failed to apply declarative radicle follow");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(spec = %raw, error = %err, "ignoring invalid follow_nodes entry")
+            }
         }
     }
 }

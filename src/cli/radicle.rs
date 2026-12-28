@@ -917,6 +917,68 @@ pub enum RadAction {
     },
     /// Print the local Radicle node ID (`nid`).
     Nid,
+    /// List live connected and attempting Radicle peer sessions.
+    #[command(alias = "sessions")]
+    Peers,
+    /// Connect the Radicle node to a peer (`<nid>@<host>:<port>`).
+    Connect {
+        /// Peer address (`<nid>@<host>:<port>`).
+        addr: String,
+    },
+    /// Disconnect the Radicle node from a peer by Node ID.
+    Disconnect {
+        /// Peer Node ID (`z6Mk...`).
+        nid: String,
+    },
+    /// List all repositories seeded or stored in Radicle storage (local + external).
+    #[command(alias = "repos")]
+    Seeded,
+    /// Seed an external Radicle repository by RID (`rad:z...`).
+    Seed {
+        /// Radicle repository ID (`rad:z...`).
+        rid: String,
+        /// Optional seeding scope (`followed` or `all`).
+        #[arg(long)]
+        scope: Option<String>,
+        /// Immediately fetch the repository from connected peers.
+        #[arg(long)]
+        fetch: bool,
+    },
+    /// Unseed an external Radicle repository by RID and remove it from Radicle storage.
+    Unseed {
+        /// Radicle repository ID (`rad:z...`).
+        rid: String,
+    },
+    /// Fetch a seeded Radicle repository from connected peers.
+    Fetch {
+        /// Radicle repository ID (`rad:z...`).
+        rid: String,
+        /// Optional specific peer Node ID to fetch from.
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// List peer follow and block policies.
+    Following,
+    /// Follow a peer Node ID (`z6Mk...`).
+    Follow {
+        /// Peer Node ID (`z6Mk...`).
+        nid: String,
+        /// Optional human-readable alias.
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// Remove a peer from the follow policy table.
+    Unfollow {
+        /// Peer Node ID (`z6Mk...`).
+        nid: String,
+    },
+    /// Block a peer Node ID.
+    Block {
+        /// Peer Node ID (`z6Mk...`).
+        nid: String,
+    },
+    /// Announce this node's inventory to connected peers.
+    Inventory,
 }
 
 fn split_csv(raw: Option<String>) -> Vec<String> {
@@ -1970,6 +2032,21 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             println!("nid:         {}", status.nid);
             println!("node_online: {}", status.node_online);
             println!("rad_home:    {}", status.rad_home.display());
+            println!(
+                "seeding:     {} (scope={})",
+                status.seeding_policy, status.seeding_scope
+            );
+            println!(
+                "peers:       {} connected ({} in / {} out), {} followed",
+                status.connected_peers,
+                status.inbound_peers,
+                status.outbound_peers,
+                status.followed_peers
+            );
+            println!(
+                "seeded:      {} total ({} external), {} bytes",
+                status.seeded_repos, status.external_seeded_repos, status.storage_bytes
+            );
             if let Some(r) = status.repo {
                 println!("repo:        {}", r.path);
                 println!("rid:         {}", r.rid.unwrap_or_else(|| "-".into()));
@@ -2050,6 +2127,174 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
                 );
             } else {
                 println!("{nid}");
+            }
+            Ok(())
+        }
+        RadAction::Peers => {
+            let peers = rad.list_sessions()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&peers)?);
+                return Ok(());
+            }
+            for p in peers {
+                println!("{}\t{}\t{}\t{}", p.nid, p.link, p.state, p.addr);
+            }
+            Ok(())
+        }
+        RadAction::Connect { addr } => {
+            let sess = rad.connect_peer(&addr)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&sess)?);
+            } else {
+                println!("connected {} ({})", sess.nid, sess.addr);
+            }
+            Ok(())
+        }
+        RadAction::Disconnect { nid } => {
+            rad.disconnect_peer(&nid)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "disconnected": nid }))?
+                );
+            } else {
+                println!("disconnected {nid}");
+            }
+            Ok(())
+        }
+        RadAction::Seeded => {
+            let repos = rad.list_seeded_repos()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&repos)?);
+                return Ok(());
+            }
+            for r in repos {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}B",
+                    r.rid,
+                    r.kind,
+                    r.name.as_deref().unwrap_or("-"),
+                    r.scope,
+                    r.disk_bytes
+                );
+            }
+            Ok(())
+        }
+        RadAction::Seed { rid, scope, fetch } => {
+            let parsed_scope = match scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some("all") => Some(radicle::node::policy::Scope::All),
+                Some("followed") => Some(radicle::node::policy::Scope::Followed),
+                Some(other) => {
+                    return Err(VecoError::InvalidInput(format!(
+                        "invalid radicle scope '{other}' (expected 'followed' or 'all')"
+                    )));
+                }
+            };
+            let (repo, fetch_report) = rad.seed_external(&rid, parsed_scope, fetch)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "repo": repo, "fetch": fetch_report })
+                    )?
+                );
+            } else {
+                println!("seeded {} (scope={})", repo.rid, repo.scope);
+            }
+            Ok(())
+        }
+        RadAction::Unseed { rid } => {
+            let removed = rad.unseed_external(&rid)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "rid": rid, "unseeded": removed })
+                    )?
+                );
+            } else {
+                println!("unseeded {rid} ({removed})");
+            }
+            Ok(())
+        }
+        RadAction::Fetch { rid, from } => {
+            let report = rad.fetch_rid(&rid, from.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.ok {
+                println!(
+                    "fetched {} from {} ({} refs)",
+                    report.rid,
+                    report.peer.as_deref().unwrap_or("-"),
+                    report.updated_refs
+                );
+            } else {
+                println!(
+                    "fetch failed for {}: {}",
+                    report.rid,
+                    report.error.as_deref().unwrap_or("unknown error")
+                );
+            }
+            Ok(())
+        }
+        RadAction::Following => {
+            let list = rad.list_followed_peers()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(());
+            }
+            for f in list {
+                println!(
+                    "{}\t{}\t{}",
+                    f.nid,
+                    f.policy,
+                    f.alias.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+        RadAction::Follow { nid, alias } => {
+            let entry = rad.follow_peer(&nid, alias.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                println!("following {}", entry.nid);
+            }
+            Ok(())
+        }
+        RadAction::Unfollow { nid } => {
+            let removed = rad.unfollow_peer(&nid)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "nid": nid, "unfollowed": removed })
+                    )?
+                );
+            } else {
+                println!("unfollowed {nid} ({removed})");
+            }
+            Ok(())
+        }
+        RadAction::Block { nid } => {
+            let entry = rad.block_peer(&nid)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                println!("blocked {}", entry.nid);
+            }
+            Ok(())
+        }
+        RadAction::Inventory => {
+            let announced = rad.announce_inventory()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "announced": announced }))?
+                );
+            } else {
+                println!("announced inventory ({announced})");
             }
             Ok(())
         }

@@ -89,10 +89,58 @@ let
         listen = cfg.radicle.listen;
         default_seeds = cfg.radicle.defaultSeeds;
         allow_private_publish = cfg.radicle.allowPrivatePublish;
+        seeding_policy = cfg.radicle.seedingPolicy;
+        seeding_scope = cfg.radicle.seedingScope;
+        external_addresses = cfg.radicle.externalAddresses;
+        relay = cfg.radicle.relay;
+        peers = cfg.radicle.peers;
+        seed_repos = cfg.radicle.seedRepos;
+        follow_nodes = cfg.radicle.followNodes;
+        onion = {
+          mode = cfg.radicle.onion.mode;
+        } // lib.optionalAttrs (cfg.radicle.onion.address != null) {
+          address = cfg.radicle.onion.address;
+        };
+        i2p = {
+          mode = cfg.radicle.i2p.mode;
+        } // lib.optionalAttrs (cfg.radicle.i2p.address != null) {
+          address = cfg.radicle.i2p.address;
+        };
+        limits =
+          lib.optionalAttrs (cfg.radicle.limits.fetchPackReceiveMb != null) {
+            fetch_pack_receive_mb = cfg.radicle.limits.fetchPackReceiveMb;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.fetchTimeoutSecs != null) {
+            fetch_timeout_secs = cfg.radicle.limits.fetchTimeoutSecs;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.fetchConcurrency != null) {
+            fetch_concurrency = cfg.radicle.limits.fetchConcurrency;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.maxInbound != null) {
+            max_inbound = cfg.radicle.limits.maxInbound;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.maxOutbound != null) {
+            max_outbound = cfg.radicle.limits.maxOutbound;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.routingMaxSize != null) {
+            routing_max_size = cfg.radicle.limits.routingMaxSize;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.gossipMaxAgeSecs != null) {
+            gossip_max_age_secs = cfg.radicle.limits.gossipMaxAgeSecs;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.maxOpenFiles != null) {
+            max_open_files = cfg.radicle.limits.maxOpenFiles;
+          };
       } // lib.optionalAttrs (cfg.radicle.alias != null) {
         alias = cfg.radicle.alias;
       } // lib.optionalAttrs (cfg.radicle.passphraseFile != null) {
         passphrase_file = toString cfg.radicle.passphraseFile;
+      } // lib.optionalAttrs (cfg.radicle.proxy != null) {
+        proxy = cfg.radicle.proxy;
+      } // lib.optionalAttrs (cfg.radicle.workers != null) {
+        workers = cfg.radicle.workers;
+      } // lib.optionalAttrs (cfg.radicle.maxStorageMb != null) {
+        max_storage_mb = cfg.radicle.maxStorageMb;
       };
 
       mirror = {
@@ -481,6 +529,135 @@ in
         type = lib.types.bool;
         default = false;
         description = "Allow publishing private repositories to Radicle P2P (disabled by default for security).";
+      };
+
+      seedingPolicy = lib.mkOption {
+        type = lib.types.enum [ "block" "allow" ];
+        default = "block";
+        description = "Default Radicle seeding policy for unknown repositories.";
+      };
+
+      seedingScope = lib.mkOption {
+        type = lib.types.enum [ "followed" "all" ];
+        default = "followed";
+        description = "Default Radicle seeding scope applied when seedingPolicy is allow.";
+      };
+
+      externalAddresses = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Publicly advertised Radicle P2P addresses (host:8776, *.onion:8776, *.b32.i2p:8776).";
+      };
+
+      proxy = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional global SOCKS5 proxy address (host:port) for outbound Radicle connections.";
+      };
+
+      onion = {
+        mode = lib.mkOption {
+          type = lib.types.enum [ "drop" "forward" "proxy" ];
+          default = "drop";
+          description = "Routing mode for Tor .onion peer addresses.";
+        };
+        address = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Tor SOCKS5 proxy address (e.g. 127.0.0.1:9050) when onion.mode is proxy.";
+        };
+      };
+
+      i2p = {
+        mode = lib.mkOption {
+          type = lib.types.enum [ "drop" "forward" "proxy" ];
+          default = "drop";
+          description = "Routing mode for I2P .b32.i2p peer addresses.";
+        };
+        address = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "I2P SOCKS5 proxy address when i2p.mode is proxy.";
+        };
+      };
+
+      relay = lib.mkOption {
+        type = lib.types.enum [ "auto" "always" "never" ];
+        default = "auto";
+        description = "Gossip relay mode for the embedded radicle-node.";
+      };
+
+      peers = lib.mkOption {
+        type = lib.types.enum [ "dynamic" "static" ];
+        default = "dynamic";
+        description = "Peer discovery strategy (dynamic network discovery or static defaultSeeds only).";
+      };
+
+      workers = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        description = "Optional worker thread count for radicle-node.";
+      };
+
+      maxStorageMb = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        description = "Optional soft storage cap in MiB for RAD_HOME/storage enforced before seeding new external repos.";
+      };
+
+      seedRepos = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Declarative external Radicle RIDs to seed on startup (rad:z... or rad:z...:all|followed).";
+      };
+
+      followNodes = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Declarative Radicle peer Node IDs to follow on startup (z6Mk... or z6Mk...:alias).";
+      };
+
+      limits = {
+        fetchPackReceiveMb = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum Git pack size accepted per fetch in MiB.";
+        };
+        fetchTimeoutSecs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Per-stream fetch inactivity timeout in seconds.";
+        };
+        fetchConcurrency = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum concurrent fetches per peer connection.";
+        };
+        maxInbound = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum inbound peer connections.";
+        };
+        maxOutbound = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum outbound peer connections.";
+        };
+        routingMaxSize = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum routing table entries.";
+        };
+        gossipMaxAgeSecs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum gossip age in seconds.";
+        };
+        maxOpenFiles = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum open file descriptors for radicle-node.";
+        };
       };
     };
 
