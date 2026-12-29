@@ -1,6 +1,7 @@
 //! Native Radicle COB (`xyz.radicle.issue` and `xyz.radicle.patch`) and P2P sync subsystem.
 
 pub mod cob;
+pub mod cob_bridge;
 pub mod node;
 pub mod sync;
 
@@ -11,7 +12,8 @@ pub use cob::{
 };
 pub use node::EmbeddedRadicleNode;
 pub use sync::{
-    RadicleEngine, RadicleFetchReport, RadicleFollowEntry, RadiclePeerSession, RadicleRepoStatus,
+    RadicleEngine, RadicleFetchReport, RadicleFollowEntry, RadicleIdentityProposal,
+    RadiclePeerSession, RadicleRepoSeedStatus, RadicleRepoStatus, RadicleRoutingEntry,
     RadicleSeededRepo, RadicleStatus, RadicleSyncReport,
 };
 
@@ -225,18 +227,19 @@ mod tests {
             "unexpected Radicle storage validation errors: {validations:?}"
         );
 
-        let nid_str = profile.public_key.to_string();
-        let raw_git = ::radicle::storage::WriteRepository::raw(&stored);
-        let issue_ref = format!(
-            "refs/namespaces/{nid_str}/refs/cobs/xyz.radicle.issue/{}",
-            issue.id
-        );
-        let patch_ref = format!(
-            "refs/namespaces/{nid_str}/refs/cobs/xyz.radicle.patch/{}",
-            patch.id
-        );
-        assert!(raw_git.find_reference(&issue_ref).is_ok());
-        assert!(raw_git.find_reference(&patch_ref).is_ok());
+        let hw_issues =
+            ::radicle::cob::issue::Issues::open(&stored, ::radicle::cob::store::access::ReadOnly)
+                .unwrap();
+        let hw_issue_list: Vec<_> = hw_issues.all().unwrap().flatten().collect();
+        assert_eq!(hw_issue_list.len(), 1);
+        assert_eq!(hw_issue_list[0].1.title(), "Fix parser");
+
+        let hw_patches =
+            ::radicle::cob::patch::Patches::open(&stored, ::radicle::cob::store::access::ReadOnly)
+                .unwrap();
+        let hw_patch_list: Vec<_> = hw_patches.all().unwrap().flatten().collect();
+        assert_eq!(hw_patch_list.len(), 1);
+        assert_eq!(hw_patch_list[0].1.title(), "Add COB support");
 
         // Unpublish keeps local COBs intact.
         let unpublished = rad.unpublish(&rp).unwrap();

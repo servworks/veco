@@ -115,6 +115,33 @@ pub async fn metrics_handler(
         .count();
     let trash_count = state.store.list_trash().map(|v| v.len()).unwrap_or(0);
     let rad_online = u8::from(state.radicle.node_online());
+    let rad_status = if state.config.radicle.enabled {
+        let rad = state.radicle.clone();
+        tokio::task::spawn_blocking(move || rad.status(None))
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+    } else {
+        None
+    };
+    let (
+        rad_in_peers,
+        rad_out_peers,
+        rad_local_seeded,
+        rad_ext_seeded,
+        rad_storage_bytes,
+        rad_routing_entries,
+    ) = match rad_status {
+        Some(s) => (
+            s.inbound_peers,
+            s.outbound_peers,
+            s.seeded_repos.saturating_sub(s.external_seeded_repos),
+            s.external_seeded_repos,
+            s.storage_bytes,
+            s.routing_entries,
+        ),
+        None => (0, 0, 0, 0, 0, 0),
+    };
 
     let m = &state.metrics;
     let body = format!(
@@ -153,7 +180,21 @@ pub async fn metrics_handler(
          veco_mirrors_diverged_total {diverged_mirrors}\n\
          # HELP veco_radicle_node_online Whether the local radicle-node socket is reachable (1/0).\n\
          # TYPE veco_radicle_node_online gauge\n\
-         veco_radicle_node_online {rad_online}\n",
+         veco_radicle_node_online {rad_online}\n\
+         # HELP veco_radicle_peers_connected Connected Radicle peer sessions by direction.\n\
+         # TYPE veco_radicle_peers_connected gauge\n\
+         veco_radicle_peers_connected{{link=\"inbound\"}} {rad_in_peers}\n\
+         veco_radicle_peers_connected{{link=\"outbound\"}} {rad_out_peers}\n\
+         # HELP veco_radicle_seeded_repos Radicle seeded repositories by origin.\n\
+         # TYPE veco_radicle_seeded_repos gauge\n\
+         veco_radicle_seeded_repos{{kind=\"local\"}} {rad_local_seeded}\n\
+         veco_radicle_seeded_repos{{kind=\"external\"}} {rad_ext_seeded}\n\
+         # HELP veco_radicle_storage_bytes Total disk usage of RAD_HOME/storage in bytes.\n\
+         # TYPE veco_radicle_storage_bytes gauge\n\
+         veco_radicle_storage_bytes {rad_storage_bytes}\n\
+         # HELP veco_radicle_routing_entries Number of routing entries known to the Radicle node.\n\
+         # TYPE veco_radicle_routing_entries gauge\n\
+         veco_radicle_routing_entries {rad_routing_entries}\n",
         m.http_requests_total.load(Ordering::Relaxed),
         m.http_auth_failures_total.load(Ordering::Relaxed),
         m.http_rate_limited_total.load(Ordering::Relaxed),

@@ -73,6 +73,9 @@ pub struct StorageStats {
     pub repos_bytes: u64,
     /// Total disk bytes under `state_dir`.
     pub state_bytes: u64,
+    /// Total disk bytes under `RAD_HOME/storage`.
+    #[serde(default)]
+    pub radicle_storage_bytes: u64,
 }
 
 /// Verified backup archive summary.
@@ -180,7 +183,7 @@ pub fn run_doctor(cfg: &VecoConfig, store: &StateStore) -> Result<DoctorReport> 
         });
     }
 
-    // 5. Radicle node reachability (informational warning when offline).
+    // 5. Radicle node reachability, storage validation, and storage cap check.
     let rad = RadicleEngine::new(cfg.clone(), store.clone());
     if rad.node_online() {
         checks.push(DoctorCheck {
@@ -196,32 +199,173 @@ pub fn run_doctor(cfg: &VecoConfig, store: &StateStore) -> Result<DoctorReport> 
         });
     }
 
+    if cfg.radicle.enabled {
+        if let Some(max_mb) = cfg.radicle.max_storage_mb {
+            let cap = max_mb.saturating_mul(1024 * 1024);
+            let used = rad.storage_usage_bytes();
+            if used >= cap {
+                checks.push(DoctorCheck {
+                    name: "radicle-storage-cap".into(),
+                    status: "warn".into(),
+                    detail: format!(
+                        "RAD_HOME/storage reached cap ({used} / {cap} bytes); unseed unused repos or raise max_storage_mb"
+                    ),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    name: "radicle-storage-cap".into(),
+                    status: "ok".into(),
+                    detail: format!("{used} / {cap} bytes"),
+                });
+            }
+        }
+
+        if let Ok(profile) = crate::radicle::node::ensure_profile(cfg) {
+            use radicle::storage::{
+                ReadStorage as _, RemoteRepository as _, ValidateRepository as _,
+            };
+            let mut missing_rad = Vec::new();
+            let mut invalid_rad = Vec::new();
+            let mut validated = 0usize;
+            for r in &repos {
+                if !r.radicle.published {
+                    continue;
+                }
+                let Some(rid_str) = r.rid.as_deref().or(r.radicle.rid.as_deref()) else {
+                    missing_rad.push(r.path.clone());
+                    continue;
+                };
+                let Ok(rid) = rid_str.parse::<radicle::identity::RepoId>() else {
+                    invalid_rad.push(format!("{}: invalid rid {rid_str}", r.path));
+                    continue;
+                };
+                match profile.storage.repository(rid) {
+                    Ok(stored) => {
+                        validated += 1;
+                        if let Ok(remote) = stored.remote(&profile.public_key)
+                            && let Ok(errs) = stored.validate_remote(&remote)
+                            && !errs.is_empty()
+                        {
+                            invalid_rad.push(format!(
+                                "{} ({}): {} validation errors",
+                                r.path,
+                                rid,
+                                errs.len()
+                            ));
+                        }
+                    }
+                    Err(_) => missing_rad.push(format!("{} ({rid})", r.path)),
+                }
+            }
+            if missing_rad.is_empty() && invalid_rad.is_empty() {
+                checks.push(DoctorCheck {
+                    name: "radicle-storage".into(),
+                    status: "ok".into(),
+                    detail: format!("validated {validated} published Radicle repo(s)"),
+                });
+            } else {
+                let mut parts = Vec::new();
+                if !missing_rad.is_empty() {
+                    parts.push(format!("missing: {}", missing_rad.join(", ")));
+                }
+                if !invalid_rad.is_empty() {
+                    parts.push(format!("invalid: {}", invalid_rad.join(", ")));
+                }
+                checks.push(DoctorCheck {
+                    name: "radicle-storage".into(),
+                    status: "warn".into(),
+                    detail: parts.join("; "),
+                });
+            }
+        }
+    }
+
     let ok = !checks.iter().any(|c| c.status == "fail");
     Ok(DoctorReport { ok, checks })
 }
 
-/// Runs `git gc --auto` on one or all tracked bare repositories.
+/// Runs `git gc --auto` on one or all tracked bare repositories (and `RAD_HOME/storage` when unfiltered).
 pub fn run_gc(
     cfg: &VecoConfig,
     store: &StateStore,
     repo_filter: Option<&RepoPath>,
 ) -> Result<Vec<MaintTaskResult>> {
-    run_git_maint_op(cfg, store, repo_filter, "gc", &["gc", "--auto", "--quiet"])
+    let mut results =
+        run_git_maint_op(cfg, store, repo_filter, "gc", &["gc", "--auto", "--quiet"])?;
+    if repo_filter.is_none()
+        && cfg.radicle.enabled
+        && let Ok(profile) = crate::radicle::node::ensure_profile(cfg)
+    {
+        use radicle::storage::{ReadStorage as _, WriteStorage as _};
+        if let Ok(infos) = profile.storage.repositories() {
+            for info in infos {
+                let _ = profile.storage.clean(info.rid);
+                let repo_dir = profile.storage.path_of(&info.rid);
+                if repo_dir.exists() {
+                    let out = Command::new("git")
+                        .arg("--git-dir")
+                        .arg(&repo_dir)
+                        .args(["gc", "--auto", "--quiet"])
+                        .output()?;
+                    results.push(MaintTaskResult {
+                        repo_path: format!("radicle:{}", info.rid),
+                        operation: "gc".to_string(),
+                        ok: out.status.success(),
+                        detail: if out.status.success() {
+                            "ok".to_string()
+                        } else {
+                            String::from_utf8_lossy(&out.stderr).trim().to_string()
+                        },
+                    });
+                }
+            }
+        }
+    }
+    Ok(results)
 }
 
-/// Runs `git fsck --full --no-dangling` on one or all tracked bare repositories.
+/// Runs `git fsck --full --no-dangling` on one or all tracked bare repositories (and `RAD_HOME/storage` when unfiltered).
 pub fn run_fsck(
     cfg: &VecoConfig,
     store: &StateStore,
     repo_filter: Option<&RepoPath>,
 ) -> Result<Vec<MaintTaskResult>> {
-    run_git_maint_op(
+    let mut results = run_git_maint_op(
         cfg,
         store,
         repo_filter,
         "fsck",
         &["fsck", "--full", "--no-dangling"],
-    )
+    )?;
+    if repo_filter.is_none()
+        && cfg.radicle.enabled
+        && let Ok(profile) = crate::radicle::node::ensure_profile(cfg)
+    {
+        use radicle::storage::ReadStorage as _;
+        if let Ok(infos) = profile.storage.repositories() {
+            for info in infos {
+                let repo_dir = profile.storage.path_of(&info.rid);
+                if repo_dir.exists() {
+                    let out = Command::new("git")
+                        .arg("--git-dir")
+                        .arg(&repo_dir)
+                        .args(["fsck", "--full", "--no-dangling"])
+                        .output()?;
+                    results.push(MaintTaskResult {
+                        repo_path: format!("radicle:{}", info.rid),
+                        operation: "fsck".to_string(),
+                        ok: out.status.success(),
+                        detail: if out.status.success() {
+                            "ok".to_string()
+                        } else {
+                            String::from_utf8_lossy(&out.stderr).trim().to_string()
+                        },
+                    });
+                }
+            }
+        }
+    }
+    Ok(results)
 }
 
 /// Runs `git commit-graph write --reachable --changed-paths` on one or all repositories.
@@ -323,6 +467,7 @@ pub fn compute_stats(cfg: &VecoConfig, store: &StateStore) -> Result<StorageStat
         total_patches,
         repos_bytes: dir_size_bytes(&cfg.repos_dir),
         state_bytes: dir_size_bytes(&cfg.state_dir),
+        radicle_storage_bytes: dir_size_bytes(&cfg.radicle.rad_home.join("storage")),
     })
 }
 
@@ -350,22 +495,44 @@ pub fn prune_trash(
     Ok(purged)
 }
 
-/// Creates and verifies a `.tar.gz` backup containing `state_dir` and `repos_dir`.
+/// Creates and verifies a `.tar.gz` backup containing `state_dir`, `repos_dir`, and `RAD_HOME` (with SQLite online snapshots).
 pub fn create_verified_backup(cfg: &VecoConfig, output: &Path) -> Result<BackupReport> {
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
 
+    let sqlite_scratch = tempfile::tempdir()?;
     {
         let file = fs::File::create(output)?;
         let encoder = GzEncoder::new(file, Compression::default());
         let mut tar = tar::Builder::new(encoder);
 
         if cfg.state_dir.exists() {
-            append_dir_filtered(&mut tar, &cfg.state_dir, Path::new("state"))?;
+            append_dir_filtered(
+                &mut tar,
+                &cfg.state_dir,
+                Path::new("state"),
+                sqlite_scratch.path(),
+            )?;
         }
         if cfg.repos_dir.exists() {
-            append_dir_filtered(&mut tar, &cfg.repos_dir, Path::new("repos"))?;
+            append_dir_filtered(
+                &mut tar,
+                &cfg.repos_dir,
+                Path::new("repos"),
+                sqlite_scratch.path(),
+            )?;
+        }
+        if cfg.radicle.enabled
+            && cfg.radicle.rad_home.exists()
+            && !cfg.radicle.rad_home.starts_with(&cfg.state_dir)
+        {
+            append_dir_filtered(
+                &mut tar,
+                &cfg.radicle.rad_home,
+                Path::new("radicle"),
+                sqlite_scratch.path(),
+            )?;
         }
 
         let encoder = tar.into_inner()?;
@@ -523,13 +690,18 @@ fn append_dir_filtered<W: std::io::Write>(
     tar: &mut tar::Builder<W>,
     src_dir: &Path,
     archive_prefix: &Path,
+    sqlite_scratch: &Path,
 ) -> Result<()> {
     for entry in fs::read_dir(src_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        // Skip transient lock files, Unix sockets, and mirror scratch work repos.
-        if name_str == ".locks" || name_str.ends_with(".sock") {
+        // Skip transient lock files, Unix sockets, SQLite WAL/SHM sidecars, and mirror scratch work repos.
+        if name_str == ".locks"
+            || name_str.ends_with(".sock")
+            || name_str.ends_with(".db-wal")
+            || name_str.ends_with(".db-shm")
+        {
             continue;
         }
         let path = entry.path();
@@ -540,12 +712,37 @@ fn append_dir_filtered<W: std::io::Write>(
                 continue;
             }
             tar.append_dir(&rel, &path)?;
-            append_dir_filtered(tar, &path, &rel)?;
+            append_dir_filtered(tar, &path, &rel, sqlite_scratch)?;
         } else if meta.is_file() {
+            if name_str.ends_with(".db")
+                && let Some(snap) = snapshot_sqlite_db(&path, sqlite_scratch)
+            {
+                tar.append_path_with_name(&snap, &rel)?;
+                let _ = fs::remove_file(&snap);
+                continue;
+            }
             tar.append_path_with_name(&path, &rel)?;
         }
     }
     Ok(())
+}
+
+fn snapshot_sqlite_db(db_path: &Path, scratch_dir: &Path) -> Option<PathBuf> {
+    let fname = db_path.file_name()?.to_string_lossy();
+    let dst = scratch_dir.join(format!("snap-{}-{fname}", uuid::Uuid::new_v4().simple()));
+    let escaped = dst.to_string_lossy().replace('\'', "''");
+    let sql = format!("VACUUM INTO '{escaped}';");
+    let out = Command::new("sqlite3")
+        .arg(db_path)
+        .arg(&sql)
+        .output()
+        .ok()?;
+    if out.status.success() && dst.exists() {
+        Some(dst)
+    } else {
+        let _ = fs::remove_file(&dst);
+        None
+    }
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {

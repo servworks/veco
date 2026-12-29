@@ -14,11 +14,13 @@ use radicle::git::{BranchName, ObjectFormat};
 use radicle::identity::doc::GetPayload as _;
 use radicle::identity::project::{Project, ProjectName};
 use radicle::identity::{Did, Doc, RepoId, Visibility};
+use radicle::node::address::Store as AddressStore;
 use radicle::node::events::Event as NodeEvent;
 use radicle::node::policy::{Policy as RadPolicy, Scope, SeedingPolicy};
+use radicle::node::routing::Store as RoutingStore;
 use radicle::node::{
     Address, Alias, ConnectOptions, ConnectResult, FetchResult, Handle as _, Link, Node, NodeId,
-    PeerAddr, State as SessionState,
+    PeerAddr, State as SessionState, SyncStatus,
 };
 use radicle::storage::git::Repository as RadRepository;
 use radicle::storage::{
@@ -97,6 +99,15 @@ pub struct RadicleStatus {
     /// Optional configured soft storage cap in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_storage_bytes: Option<u64>,
+    /// Total routing entries known in the node routing table.
+    #[serde(default)]
+    pub routing_entries: usize,
+    /// Bound listen addresses reported by the running node.
+    #[serde(default)]
+    pub listen_addrs: Vec<String>,
+    /// Pinned RIDs configured in `[radicle.web].pinned_repos`.
+    #[serde(default)]
+    pub pinned_repos: Vec<String>,
 }
 
 /// Live peer connection session reported by the embedded `radicle-node`.
@@ -142,6 +153,12 @@ pub struct RadicleSeededRepo {
     /// Delegate DIDs declared in the identity document.
     #[serde(default)]
     pub delegates: Vec<String>,
+    /// Visibility (`public` or `private`).
+    #[serde(default = "default_public_vis")]
+    pub visibility: String,
+    /// Quorum threshold declared in the identity document.
+    #[serde(default = "default_threshold_one")]
+    pub threshold: usize,
     /// Seeding policy (`allow` or `block`).
     pub policy: String,
     /// Seeding scope (`all` or `followed`).
@@ -217,6 +234,77 @@ pub struct RadicleSyncReport {
     pub pushed_to_storage: bool,
     /// Whether `radicle-node` announced updated refs over P2P.
     pub announced_to_node: bool,
+}
+
+/// Per-seed sync and connection status for a repository from `node.seeds_for`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadicleRepoSeedStatus {
+    /// Seed Node ID (`z6Mk...`).
+    pub nid: String,
+    /// Optional human-readable alias from the address book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Known transport addresses for this seed.
+    #[serde(default)]
+    pub addrs: Vec<String>,
+    /// Whether the local node currently holds an active connection to this seed.
+    pub connected: bool,
+    /// Sync state (`synced`, `out_of_sync`, or `unknown`).
+    pub sync_status: String,
+    /// Unix timestamp (seconds) when refs were last synced, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_at: Option<u64>,
+    /// Synced `rad/sigrefs` OID, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_oid: Option<String>,
+}
+
+/// Single routing-table entry mapping a repository RID to its known seeding nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadicleRoutingEntry {
+    /// Radicle repository ID (`rad:z...`).
+    pub rid: String,
+    /// Number of nodes advertising this repository.
+    pub seed_count: usize,
+    /// Node IDs advertising this repository.
+    #[serde(default)]
+    pub seeds: Vec<String>,
+    /// Whether this repository is currently stored locally in `RAD_HOME/storage`.
+    pub local: bool,
+}
+
+/// Identity revision proposal on a repository's `rad/id` COB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadicleIdentityProposal {
+    /// Revision OID.
+    pub id: String,
+    /// Proposal title.
+    pub title: String,
+    /// Proposal description.
+    pub description: String,
+    /// State (`active`, `accepted`, `rejected`, `redacted`, `stale`).
+    pub state: String,
+    /// Author DID.
+    pub author: String,
+    /// Unix timestamp (seconds).
+    pub timestamp: u64,
+    /// Proposed threshold.
+    pub threshold: usize,
+    /// Proposed delegate DIDs.
+    #[serde(default)]
+    pub delegates: Vec<String>,
+    /// Visibility (`public` or `private`).
+    pub visibility: String,
+    /// Count of delegate accept signatures.
+    pub accept_count: usize,
+}
+
+fn default_public_vis() -> String {
+    "public".to_string()
+}
+
+fn default_threshold_one() -> usize {
+    1
 }
 
 /// Native Radicle storage and embedded `radicle-node` engine integrated with veco's event bus.
@@ -321,6 +409,23 @@ impl RadicleEngine {
             .radicle
             .max_storage_mb
             .map(|mb| mb.saturating_mul(1024 * 1024));
+        let routing_entries = if self.config.radicle.enabled {
+            ensure_profile(&self.config)
+                .ok()
+                .and_then(|p| p.routing().ok())
+                .and_then(|r| r.len().ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let listen_addrs = if self.config.radicle.enabled && self.node_online() {
+            Node::new(self.control_socket_path())
+                .listen_addrs()
+                .map(|addrs| addrs.into_iter().map(|a| a.to_string()).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         Ok(RadicleStatus {
             enabled: self.config.radicle.enabled,
@@ -354,6 +459,9 @@ impl RadicleEngine {
             followed_peers,
             storage_bytes,
             max_storage_bytes,
+            routing_entries,
+            listen_addrs,
+            pinned_repos: self.config.radicle.web.pinned_repos.clone(),
         })
     }
 
@@ -389,6 +497,15 @@ impl RadicleEngine {
 
     /// Connects the embedded `radicle-node` to a peer (`<nid>@<host>:<port>`).
     pub fn connect_peer(&self, peer_addr: &str) -> Result<RadiclePeerSession> {
+        self.connect_peer_opts(peer_addr, false)
+    }
+
+    /// Connects the embedded `radicle-node` to a peer with an optional `persistent` flag.
+    pub fn connect_peer_opts(
+        &self,
+        peer_addr: &str,
+        persistent: bool,
+    ) -> Result<RadiclePeerSession> {
         let mut node = self.require_online_node()?;
         let parsed = PeerAddr::<NodeId, Address>::from_str(peer_addr.trim()).map_err(|e| {
             VecoError::InvalidInput(format!("invalid peer address '{peer_addr}': {e}"))
@@ -402,7 +519,7 @@ impl RadicleEngine {
                 .min(60),
         );
         let opts = ConnectOptions {
-            persistent: false,
+            persistent,
             timeout,
         };
         match node
@@ -508,7 +625,7 @@ impl RadicleEngine {
                 0
             };
 
-            let (name, description, default_branch, delegates) = match info {
+            let (name, description, default_branch, delegates, visibility, threshold) = match info {
                 Some(i) => {
                     let proj = i.doc.project().and_then(std::result::Result::ok);
                     let delegates = i
@@ -517,11 +634,18 @@ impl RadicleEngine {
                         .iter()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>();
+                    let visibility = if i.doc.is_public() {
+                        "public".to_string()
+                    } else {
+                        "private".to_string()
+                    };
                     (
                         proj.as_ref().map(|p| p.name().to_string()),
                         proj.as_ref().map(|p| p.description().to_string()),
                         proj.as_ref().map(|p| p.default_branch().to_string()),
                         delegates,
+                        visibility,
+                        i.doc.threshold(),
                     )
                 }
                 None => (
@@ -531,6 +655,16 @@ impl RadicleEngine {
                     local
                         .map(|l| l.radicle.delegates.clone())
                         .unwrap_or_default(),
+                    local
+                        .map(|l| {
+                            if l.private {
+                                "private".to_string()
+                            } else {
+                                "public".to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| "public".to_string()),
+                    1,
                 ),
             };
 
@@ -547,6 +681,8 @@ impl RadicleEngine {
                 default_branch,
                 head: info.and_then(|i| i.head.map(|h| h.to_string())),
                 delegates,
+                visibility,
+                threshold,
                 policy: policy_lbl,
                 scope: scope_lbl,
                 remotes_count,
@@ -616,6 +752,8 @@ impl RadicleEngine {
                 default_branch: None,
                 head: None,
                 delegates: Vec::new(),
+                visibility: "public".to_string(),
+                threshold: 1,
                 policy: "allow".to_string(),
                 scope: eff_scope.to_string(),
                 remotes_count: 0,
@@ -651,6 +789,7 @@ impl RadicleEngine {
         let changed = profile
             .unseed(rid, &mut node)
             .map_err(|e| VecoError::Radicle(format!("failed to unseed {rid}: {e}")))?;
+        let _ = profile.storage.clean(rid);
         let storage_dir = profile.storage.path_of(&rid);
         if storage_dir.exists() {
             let _ = std::fs::remove_dir_all(&storage_dir);
@@ -866,6 +1005,650 @@ impl RadicleEngine {
         Ok(true)
     }
 
+    /// Returns per-seed sync status for a Radicle repository using `node.seeds_for`.
+    pub fn repo_seeds(&self, rid_raw: &str) -> Result<Vec<RadicleRepoSeedStatus>> {
+        if !self.config.radicle.enabled {
+            return Ok(Vec::new());
+        }
+        let rid = RepoId::from_str(rid_raw.trim()).map_err(|e| {
+            VecoError::InvalidInput(format!("invalid Radicle RID '{rid_raw}': {e}"))
+        })?;
+        let profile = ensure_profile(&self.config)?;
+        let db = profile.home.database(profile.config.node.database).ok();
+        let mut node = Node::new(self.control_socket_path());
+
+        let mut out = Vec::new();
+        if node.is_running()
+            && let Ok(seeds) = node.seeds_for(rid, [profile.public_key])
+        {
+            for seed in seeds.iter() {
+                let alias = db
+                    .as_ref()
+                    .and_then(|d| AddressStore::get(d, &seed.nid).ok().flatten())
+                    .map(|n| n.alias.to_string());
+                let (sync_status, synced_at, synced_oid) = match &seed.sync {
+                    Some(SyncStatus::Synced { at }) => (
+                        "synced".to_string(),
+                        Some(at.timestamp.as_secs()),
+                        Some(at.oid.to_string()),
+                    ),
+                    Some(SyncStatus::OutOfSync { remote, .. }) => (
+                        "out_of_sync".to_string(),
+                        Some(remote.timestamp.as_secs()),
+                        Some(remote.oid.to_string()),
+                    ),
+                    None => ("unknown".to_string(), None, None),
+                };
+                out.push(RadicleRepoSeedStatus {
+                    nid: seed.nid.to_string(),
+                    alias,
+                    addrs: seed.addrs.iter().map(|a| a.addr.to_string()).collect(),
+                    connected: seed.is_connected(),
+                    sync_status,
+                    synced_at,
+                    synced_oid,
+                });
+            }
+        } else if let Some(ref d) = db
+            && let Ok(nids) = RoutingStore::get(d, &rid)
+        {
+            for nid in nids {
+                let node_info = AddressStore::get(d, &nid).ok().flatten();
+                out.push(RadicleRepoSeedStatus {
+                    nid: nid.to_string(),
+                    alias: node_info.as_ref().map(|n| n.alias.to_string()),
+                    addrs: node_info
+                        .map(|n| n.addrs.into_iter().map(|a| a.addr.to_string()).collect())
+                        .unwrap_or_default(),
+                    connected: false,
+                    sync_status: "unknown".to_string(),
+                    synced_at: None,
+                    synced_oid: None,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| a.nid.cmp(&b.nid))
+        });
+        Ok(out)
+    }
+
+    /// Returns the count of nodes advertising `rid` in the local routing store.
+    pub fn routing_seed_count(&self, rid: RepoId) -> usize {
+        ensure_profile(&self.config)
+            .ok()
+            .and_then(|p| p.routing().ok())
+            .and_then(|r| r.count(&rid).ok())
+            .unwrap_or(0)
+    }
+
+    /// Queries the node routing table with optional RID/NID filters and result limit.
+    pub fn routing_table(
+        &self,
+        rid_filter: Option<&str>,
+        nid_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RadicleRoutingEntry>> {
+        if !self.config.radicle.enabled {
+            return Ok(Vec::new());
+        }
+        let profile = ensure_profile(&self.config)?;
+        let routing = profile
+            .routing()
+            .map_err(|e| VecoError::Radicle(format!("failed to open routing store: {e}")))?;
+        let rid_target = match rid_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(RepoId::from_str(raw).map_err(|e| {
+                VecoError::InvalidInput(format!("invalid Radicle RID '{raw}': {e}"))
+            })?),
+            None => None,
+        };
+        let nid_target = match nid_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_node_id(raw)?),
+            None => None,
+        };
+
+        let mut grouped: BTreeMap<RepoId, Vec<String>> = BTreeMap::new();
+        if let Some(rid) = rid_target {
+            if let Ok(seeds) = routing.get(&rid) {
+                let mut list: Vec<String> = seeds
+                    .into_iter()
+                    .filter(|n| nid_target.is_none_or(|t| t == *n))
+                    .map(|n| n.to_string())
+                    .collect();
+                list.sort();
+                if !list.is_empty() {
+                    grouped.insert(rid, list);
+                }
+            }
+        } else if let Some(nid) = nid_target {
+            if let Ok(rids) = routing.get_inventory(&nid) {
+                for rid in rids {
+                    grouped.entry(rid).or_default().push(nid.to_string());
+                }
+            }
+        } else if let Ok(entries) = routing.entries() {
+            for (rid, nid) in entries {
+                grouped.entry(rid).or_default().push(nid.to_string());
+            }
+        }
+
+        let max_items = limit.clamp(1, 500);
+        let mut out: Vec<RadicleRoutingEntry> = grouped
+            .into_iter()
+            .map(|(rid, mut seeds)| {
+                seeds.sort();
+                seeds.dedup();
+                RadicleRoutingEntry {
+                    rid: rid.to_string(),
+                    seed_count: seeds.len(),
+                    seeds,
+                    local: profile.storage.path_of(&rid).exists(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.seed_count
+                .cmp(&a.seed_count)
+                .then_with(|| a.rid.cmp(&b.rid))
+        });
+        out.truncate(max_items);
+        Ok(out)
+    }
+
+    /// Returns inventory RIDs advertised by `nid_raw` from the routing store.
+    pub fn peer_inventory(&self, nid_raw: &str) -> Result<Vec<String>> {
+        if !self.config.radicle.enabled {
+            return Ok(Vec::new());
+        }
+        let nid = parse_node_id(nid_raw)?;
+        let profile = ensure_profile(&self.config)?;
+        let routing = profile
+            .routing()
+            .map_err(|e| VecoError::Radicle(format!("failed to open routing store: {e}")))?;
+        let mut rids: Vec<String> = routing
+            .get_inventory(&nid)
+            .map_err(|e| VecoError::Radicle(format!("failed to query peer inventory: {e}")))?
+            .into_iter()
+            .map(|r| r.to_string())
+            .collect();
+        rids.sort();
+        Ok(rids)
+    }
+
+    /// Returns address-book and session metadata for a peer Node ID.
+    pub fn peer_node_info(&self, nid_raw: &str) -> Result<serde_json::Value> {
+        if !self.config.radicle.enabled {
+            return Err(VecoError::InvalidInput(
+                "radicle integration is disabled".into(),
+            ));
+        }
+        let nid = parse_node_id(nid_raw)?;
+        let profile = ensure_profile(&self.config)?;
+        let db = profile
+            .home
+            .database(profile.config.node.database)
+            .map_err(|e| VecoError::Radicle(format!("failed to open node db: {e}")))?;
+        let node_info = AddressStore::get(&db, &nid)
+            .map_err(|e| VecoError::Radicle(format!("failed to read peer info: {e}")))?;
+        let inventory_count = RoutingStore::get_inventory(&db, &nid)
+            .map(|s| s.len())
+            .unwrap_or(0);
+        let session = Node::new(self.control_socket_path())
+            .session(nid)
+            .ok()
+            .flatten()
+            .map(session_to_view);
+
+        match node_info {
+            Some(info) => Ok(serde_json::json!({
+                "nid": nid.to_string(),
+                "alias": info.alias.to_string(),
+                "version": info.version,
+                "agent": info.agent.to_string(),
+                "features": info.features.to_string(),
+                "addrs": info.addrs.iter().map(|a| a.addr.to_string()).collect::<Vec<_>>(),
+                "timestamp": info.timestamp.to_local_time().as_secs(),
+                "banned": info.banned,
+                "inventory_count": inventory_count,
+                "session": session,
+            })),
+            None => Ok(serde_json::json!({
+                "nid": nid.to_string(),
+                "alias": serde_json::Value::Null,
+                "addrs": [],
+                "banned": false,
+                "inventory_count": inventory_count,
+                "session": session,
+            })),
+        }
+    }
+
+    /// Returns runtime diagnostics (`debug()`, `listen_addrs()`, `config()`) from the embedded node.
+    pub fn debug_info(&self) -> Result<serde_json::Value> {
+        let node = self.require_online_node()?;
+        let debug = node
+            .debug()
+            .map_err(|e| VecoError::Radicle(format!("failed to fetch node debug info: {e}")))?;
+        let listen_addrs: Vec<String> = node
+            .listen_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.to_string())
+            .collect();
+        let config = node
+            .config()
+            .ok()
+            .and_then(|c| serde_json::to_value(c).ok());
+        Ok(serde_json::json!({
+            "nid": self.nid()?,
+            "listen_addrs": listen_addrs,
+            "debug": debug,
+            "config": config,
+        }))
+    }
+
+    /// Updates the delegate quorum threshold on a repository's `rad/id` identity COB.
+    pub fn update_threshold(
+        &self,
+        repo_path: &RepoPath,
+        threshold: usize,
+    ) -> Result<serde_json::Value> {
+        if threshold == 0 {
+            return Err(VecoError::InvalidInput(
+                "delegate threshold must be at least 1".into(),
+            ));
+        }
+        let parent = repo_path.parent_repo();
+        let rec = self
+            .store
+            .get_repo_by_path(&parent)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
+        let rid_str = rec
+            .rid
+            .as_deref()
+            .or(rec.radicle.rid.as_deref())
+            .ok_or_else(|| {
+                VecoError::InvalidInput(format!(
+                    "repository '{parent}' is not published to Radicle"
+                ))
+            })?;
+        let rid = RepoId::from_str(rid_str)
+            .map_err(|e| VecoError::Radicle(format!("invalid Radicle RID: {e}")))?;
+        let profile = ensure_profile(&self.config)?;
+        let signer = load_signing_key(&self.config, &profile)?;
+        let stored = profile
+            .storage
+            .repository_mut(rid)
+            .map_err(|e| VecoError::Radicle(format!("failed to open Radicle repository: {e}")))?;
+        let mut identity = Identity::load_mut(&stored, &signer)
+            .map_err(|e| VecoError::Radicle(format!("failed to load identity COB: {e}")))?;
+        let new_doc = identity
+            .doc()
+            .clone()
+            .with_edits(|raw| {
+                raw.threshold = threshold;
+            })
+            .map_err(|e| VecoError::InvalidInput(format!("invalid threshold {threshold}: {e}")))?;
+        let mut revision_id = None;
+        if &new_doc != identity.doc() {
+            let title = Title::new("Update delegate threshold")
+                .map_err(|e| VecoError::Radicle(format!("invalid title: {e}")))?;
+            let rev = identity
+                .update(title, format!("Set threshold to {threshold}"), &new_doc)
+                .map_err(|e| VecoError::Radicle(format!("failed to update threshold: {e}")))?;
+            revision_id = Some(rev.to_string());
+            let _ = stored.set_identity_head_to(identity.head());
+            stored
+                .sign_refs(&signer)
+                .map_err(|e| VecoError::Radicle(format!("failed to sign refs: {e}")))?;
+            let mut node = Node::new(profile.home.node().join("control.sock"));
+            if node.is_running() {
+                let _ = node.announce_refs_for(rid, [profile.public_key]);
+            }
+        }
+        Ok(serde_json::json!({
+            "rid": rid.to_string(),
+            "threshold": identity.doc().threshold(),
+            "delegates": identity.doc().delegates().iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "revision_id": revision_id,
+            "accepted": identity.doc().threshold() == threshold,
+        }))
+    }
+
+    /// Lists identity revision proposals on a repository's `rad/id` COB.
+    pub fn list_identity_proposals(
+        &self,
+        repo_path: &RepoPath,
+    ) -> Result<Vec<RadicleIdentityProposal>> {
+        let parent = repo_path.parent_repo();
+        let rec = self
+            .store
+            .get_repo_by_path(&parent)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
+        let Some(rid) = rec
+            .rid
+            .as_deref()
+            .or(rec.radicle.rid.as_deref())
+            .and_then(|s| RepoId::from_str(s).ok())
+        else {
+            return Ok(Vec::new());
+        };
+        let profile = ensure_profile(&self.config)?;
+        if !profile.storage.path_of(&rid).exists() {
+            return Ok(Vec::new());
+        }
+        let stored = profile
+            .storage
+            .repository(rid)
+            .map_err(|e| VecoError::Radicle(format!("failed to open Radicle repository: {e}")))?;
+        let identity = Identity::load(&stored)
+            .map_err(|e| VecoError::Radicle(format!("failed to load identity COB: {e}")))?;
+        let mut out: Vec<RadicleIdentityProposal> = identity
+            .revisions()
+            .map(|rev| RadicleIdentityProposal {
+                id: rev.id.to_string(),
+                title: rev.title.to_string(),
+                description: rev.description.clone(),
+                state: format!("{:?}", rev.state).to_ascii_lowercase(),
+                author: rev.author.id().to_string(),
+                timestamp: rev.timestamp.as_secs(),
+                threshold: rev.doc.threshold(),
+                delegates: rev
+                    .doc
+                    .delegates()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                visibility: if rev.doc.is_public() {
+                    "public".to_string()
+                } else {
+                    "private".to_string()
+                },
+                accept_count: rev.signatures().count(),
+            })
+            .collect();
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Accepts, rejects, or redacts a pending identity revision proposal.
+    pub fn act_identity_proposal(
+        &self,
+        repo_path: &RepoPath,
+        revision_id: &str,
+        action: &str,
+    ) -> Result<RadicleIdentityProposal> {
+        let parent = repo_path.parent_repo();
+        let rec = self
+            .store
+            .get_repo_by_path(&parent)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
+        let rid_str = rec
+            .rid
+            .as_deref()
+            .or(rec.radicle.rid.as_deref())
+            .ok_or_else(|| {
+                VecoError::InvalidInput(format!(
+                    "repository '{parent}' is not published to Radicle"
+                ))
+            })?;
+        let rid = RepoId::from_str(rid_str)
+            .map_err(|e| VecoError::Radicle(format!("invalid Radicle RID: {e}")))?;
+        let rev_oid = radicle::git::Oid::from_str(revision_id.trim()).map_err(|e| {
+            VecoError::InvalidInput(format!("invalid revision OID '{revision_id}': {e}"))
+        })?;
+        let rev_id: radicle::cob::identity::RevisionId = rev_oid;
+
+        let profile = ensure_profile(&self.config)?;
+        let signer = load_signing_key(&self.config, &profile)?;
+        let stored = profile
+            .storage
+            .repository_mut(rid)
+            .map_err(|e| VecoError::Radicle(format!("failed to open Radicle repository: {e}")))?;
+        let mut identity = Identity::load_mut(&stored, &signer)
+            .map_err(|e| VecoError::Radicle(format!("failed to load identity COB: {e}")))?;
+
+        match action.trim().to_ascii_lowercase().as_str() {
+            "accept" => {
+                identity.accept(&rev_id).map_err(|e| {
+                    VecoError::Radicle(format!("failed to accept revision {revision_id}: {e}"))
+                })?;
+            }
+            "reject" => {
+                identity.reject(rev_id).map_err(|e| {
+                    VecoError::Radicle(format!("failed to reject revision {revision_id}: {e}"))
+                })?;
+            }
+            "redact" => {
+                identity.redact(rev_id).map_err(|e| {
+                    VecoError::Radicle(format!("failed to redact revision {revision_id}: {e}"))
+                })?;
+            }
+            other => {
+                return Err(VecoError::InvalidInput(format!(
+                    "invalid proposal action '{other}' (expected accept, reject, or redact)"
+                )));
+            }
+        }
+        let _ = stored.set_identity_head_to(identity.head());
+        stored
+            .sign_refs(&signer)
+            .map_err(|e| VecoError::Radicle(format!("failed to sign refs: {e}")))?;
+        let mut node = Node::new(profile.home.node().join("control.sock"));
+        if node.is_running() {
+            let _ = node.announce_refs_for(rid, [profile.public_key]);
+        }
+
+        let delegates: Vec<String> = identity
+            .doc()
+            .delegates()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let _ = self.store.update_repo_silent(rec.uuid, |r| {
+            r.radicle.delegates = delegates;
+            Ok(())
+        });
+
+        let rev = identity
+            .revision(&rev_id)
+            .ok_or_else(|| VecoError::NotFound(format!("revision not found: {revision_id}")))?;
+        Ok(RadicleIdentityProposal {
+            id: rev.id.to_string(),
+            title: rev.title.to_string(),
+            description: rev.description.clone(),
+            state: format!("{:?}", rev.state).to_ascii_lowercase(),
+            author: rev.author.id().to_string(),
+            timestamp: rev.timestamp.as_secs(),
+            threshold: rev.doc.threshold(),
+            delegates: rev
+                .doc
+                .delegates()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            visibility: if rev.doc.is_public() {
+                "public".to_string()
+            } else {
+                "private".to_string()
+            },
+            accept_count: rev.signatures().count(),
+        })
+    }
+
+    /// Updates the private `Visibility::Private { allow }` peer DID allow-list for an opt-in private Radicle repo.
+    pub fn update_private_allow(
+        &self,
+        repo_path: &RepoPath,
+        add: Option<&str>,
+        remove: Option<&str>,
+    ) -> Result<Vec<String>> {
+        if !self.config.radicle.allow_private_publish {
+            return Err(VecoError::Forbidden(
+                "private Radicle publishing is disabled in server config".into(),
+            ));
+        }
+        let parent = repo_path.parent_repo();
+        let rec = self
+            .store
+            .get_repo_by_path(&parent)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
+        let rid_str = rec
+            .rid
+            .as_deref()
+            .or(rec.radicle.rid.as_deref())
+            .ok_or_else(|| {
+                VecoError::InvalidInput(format!(
+                    "repository '{parent}' is not published to Radicle"
+                ))
+            })?;
+        let rid = RepoId::from_str(rid_str)
+            .map_err(|e| VecoError::Radicle(format!("invalid Radicle RID: {e}")))?;
+        let add_did =
+            match add.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(Did::from_str(raw).map_err(|e| {
+                    VecoError::InvalidInput(format!("invalid allow DID '{raw}': {e}"))
+                })?),
+                None => None,
+            };
+        let remove_did =
+            match remove.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(Did::from_str(raw).map_err(|e| {
+                    VecoError::InvalidInput(format!("invalid allow DID '{raw}': {e}"))
+                })?),
+                None => None,
+            };
+
+        let profile = ensure_profile(&self.config)?;
+        let signer = load_signing_key(&self.config, &profile)?;
+        let stored = profile
+            .storage
+            .repository_mut(rid)
+            .map_err(|e| VecoError::Radicle(format!("failed to open Radicle repository: {e}")))?;
+        let mut identity = Identity::load_mut(&stored, &signer)
+            .map_err(|e| VecoError::Radicle(format!("failed to load identity COB: {e}")))?;
+
+        let new_doc = identity
+            .doc()
+            .clone()
+            .with_edits(|raw| {
+                if let Visibility::Private { ref mut allow } = raw.visibility {
+                    if let Some(d) = add_did {
+                        allow.insert(d);
+                    }
+                    if let Some(d) = remove_did {
+                        allow.remove(&d);
+                    }
+                }
+            })
+            .map_err(|e| VecoError::Radicle(format!("invalid visibility update: {e}")))?;
+        if &new_doc != identity.doc() {
+            let title = Title::new("Update private allow list")
+                .map_err(|e| VecoError::Radicle(format!("invalid title: {e}")))?;
+            let _ = identity
+                .update(title, "Updated private allow list via veco", &new_doc)
+                .map_err(|e| VecoError::Radicle(format!("failed to update allow list: {e}")))?;
+            let _ = stored.set_identity_head_to(identity.head());
+            stored
+                .sign_refs(&signer)
+                .map_err(|e| VecoError::Radicle(format!("failed to sign refs: {e}")))?;
+        }
+        let allowed = match identity.doc().visibility() {
+            Visibility::Private { allow } => allow.iter().map(ToString::to_string).collect(),
+            Visibility::Public => Vec::new(),
+        };
+        Ok(allowed)
+    }
+
+    /// Imports an externally seeded Radicle repository from `RAD_HOME/storage/<rid>` into a local Veco bare repo.
+    pub fn import_external_rid(
+        &self,
+        rid_raw: &str,
+        target_path: &RepoPath,
+        private: bool,
+        bus: EventBus,
+    ) -> Result<RepoRecord> {
+        if !self.config.radicle.enabled {
+            return Err(VecoError::InvalidInput(
+                "radicle integration is disabled".into(),
+            ));
+        }
+        let rid = RepoId::from_str(rid_raw.trim()).map_err(|e| {
+            VecoError::InvalidInput(format!("invalid Radicle RID '{rid_raw}': {e}"))
+        })?;
+        let profile = ensure_profile(&self.config)?;
+        let storage_dir = profile.storage.path_of(&rid);
+        if !storage_dir.exists() {
+            return Err(VecoError::NotFound(format!(
+                "Radicle repository {rid} is not in local storage; seed and fetch it first"
+            )));
+        }
+        let stored = profile
+            .storage
+            .repository(rid)
+            .map_err(|e| VecoError::Radicle(format!("failed to open {rid}: {e}")))?;
+        let doc = stored
+            .identity_doc()
+            .map_err(|e| VecoError::Radicle(format!("failed to read identity doc: {e}")))?;
+        let proj = doc.project().and_then(std::result::Result::ok);
+        let default_branch = proj
+            .as_ref()
+            .map(|p| p.default_branch().to_string())
+            .unwrap_or_else(|| self.config.default_branch.clone());
+        let description = proj.as_ref().map(|p| p.description().to_string());
+
+        let mgr = crate::git::RepoManager::new(self.config.clone(), self.store.clone(), bus);
+        let rec = mgr.create_repo(
+            target_path,
+            Some(private),
+            description.as_deref(),
+            Some(&default_branch),
+        )?;
+        let bare_dir = target_path.bare_disk_path(&self.config.repos_dir);
+
+        // Fetch canonical heads and tags from the Radicle storage repo into the new Veco bare repo.
+        for spec in ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"] {
+            let _ = Command::new("git")
+                .arg("--git-dir")
+                .arg(&bare_dir)
+                .arg("fetch")
+                .arg("--quiet")
+                .arg(&storage_dir)
+                .arg(spec)
+                .output();
+        }
+        // If no canonical heads existed yet, fall back to the first delegate namespace.
+        let head_check = Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare_dir)
+            .args(["for-each-ref", "refs/heads"])
+            .output()?;
+        if head_check.stdout.is_empty()
+            && let Some(first_del) = doc.delegates().iter().next()
+        {
+            let ns = first_del.as_key().to_string();
+            let spec = format!("+refs/namespaces/{ns}/refs/heads/*:refs/heads/*");
+            let _ = Command::new("git")
+                .arg("--git-dir")
+                .arg(&bare_dir)
+                .arg("fetch")
+                .arg("--quiet")
+                .arg(&storage_dir)
+                .arg(&spec)
+                .output();
+        }
+        let head_ref = format!("refs/heads/{default_branch}");
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare_dir)
+            .args(["symbolic-ref", "HEAD", &head_ref])
+            .status();
+
+        Ok(rec)
+    }
+
     fn require_online_node(&self) -> Result<Node> {
         if !self.config.radicle.enabled {
             return Err(VecoError::InvalidInput(
@@ -884,6 +1667,15 @@ impl RadicleEngine {
 
     /// Publishes a public repository into signed Radicle storage and seeds/announces it on the embedded node.
     pub fn publish(&self, repo_path: &RepoPath) -> Result<RepoRecord> {
+        self.publish_with_scope(repo_path, None)
+    }
+
+    /// Publishes a repository into signed Radicle storage with an optional seeding scope (`all` or `followed`).
+    pub fn publish_with_scope(
+        &self,
+        repo_path: &RepoPath,
+        scope: Option<Scope>,
+    ) -> Result<RepoRecord> {
         if !self.config.radicle.enabled {
             return Err(VecoError::InvalidInput(
                 "radicle integration is disabled".to_string(),
@@ -895,7 +1687,7 @@ impl RadicleEngine {
             .get_repo_by_path(&parent)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
 
-        if rec.private {
+        if rec.private && !self.config.radicle.allow_private_publish {
             return Err(VecoError::Forbidden(
                 "private repositories cannot be published to Radicle (public repositories only)"
                     .into(),
@@ -913,7 +1705,13 @@ impl RadicleEngine {
             .and_then(|s| RepoId::from_str(s).ok())
         {
             Some(existing) if profile.storage.path_of(&existing).exists() => existing,
-            _ => init_radicle_repository(&profile, &signer, &rec, &parent)?,
+            _ => init_radicle_repository(
+                &profile,
+                &signer,
+                &rec,
+                &parent,
+                self.config.radicle.allow_private_publish,
+            )?,
         };
         let rid_str = rid.to_string();
 
@@ -921,6 +1719,9 @@ impl RadicleEngine {
             r.rid = Some(rid_str.clone());
             r.radicle.rid = Some(rid_str.clone());
             r.radicle.published = true;
+            if r.private {
+                r.radicle.private_federation = true;
+            }
             let did_str = local_did.to_string();
             if !r.radicle.delegates.contains(&did_str) {
                 r.radicle.delegates.push(did_str);
@@ -928,13 +1729,13 @@ impl RadicleEngine {
             Ok(())
         })?;
 
-        let _ = self.sync(&parent)?;
+        let _ = self.sync_with_options(&parent, scope, false)?;
         self.store
             .get_repo_by_uuid(updated.uuid)?
             .ok_or_else(|| VecoError::Internal("repo vanished after publish".into()))
     }
 
-    /// Withdraws a repository from Radicle P2P seeding and announcements while keeping all local COBs intact.
+    /// Withdraws a repository from Radicle P2P seeding and removes its Radicle storage copy while keeping all local bare repo COBs intact.
     pub fn unpublish(&self, repo_path: &RepoPath) -> Result<RepoRecord> {
         let parent = repo_path.parent_repo();
         let rec = self
@@ -952,16 +1753,32 @@ impl RadicleEngine {
         {
             let mut node = Node::new(profile.home.node().join("control.sock"));
             let _ = profile.unseed(rid, &mut node);
+            let _ = profile.storage.clean(rid);
+            let storage_dir = profile.storage.path_of(&rid);
+            if storage_dir.exists() {
+                let _ = std::fs::remove_dir_all(&storage_dir);
+            }
         }
 
         self.store.update_repo(rec.uuid, |r| {
             r.radicle.published = false;
+            r.radicle.private_federation = false;
             Ok(())
         })
     }
 
     /// Synchronizes branches, tags, and native COBs between the bare repo and signed `RAD_HOME/storage/<rid>`.
     pub fn sync(&self, repo_path: &RepoPath) -> Result<RadicleSyncReport> {
+        self.sync_with_options(repo_path, None, false)
+    }
+
+    /// Synchronizes a repository into Radicle storage with optional seeding scope and confirmed seed announcement.
+    pub fn sync_with_options(
+        &self,
+        repo_path: &RepoPath,
+        scope: Option<Scope>,
+        confirm_announce: bool,
+    ) -> Result<RadicleSyncReport> {
         if !self.config.radicle.enabled {
             return Err(VecoError::InvalidInput(
                 "radicle integration is disabled".to_string(),
@@ -972,7 +1789,7 @@ impl RadicleEngine {
             .store
             .get_repo_by_path(&parent)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
-        if rec.private {
+        if rec.private && !self.config.radicle.allow_private_publish {
             return Err(VecoError::Forbidden(
                 "private repositories cannot be synced to Radicle".into(),
             ));
@@ -1006,20 +1823,13 @@ impl RadicleEngine {
         let bare_dir = parent.bare_disk_path(&self.config.repos_dir);
 
         let push_ok = push_refs_to_namespace(&bare_dir, stored.path(), &nid_str)?;
-        let _ = pull_refs_from_namespace(stored.path(), &bare_dir, &nid_str);
-
-        if let Ok((branch, head)) = stored.canonical_head()
-            && let Some(crefs) = stored
-                .identity_doc()
-                .ok()
-                .and_then(|d| d.canonical_refs().ok())
-        {
-            let _ = stored.update_canonical_refs(
-                crefs.symbolic(),
-                [(&branch, head)],
-                "set-canonical from veco",
-            );
-        }
+        let _ = crate::radicle::cob_bridge::sync_to_heartwood(
+            &bare_dir,
+            &stored,
+            &signer,
+            &self.config.radicle.rad_home,
+        );
+        update_all_canonical_refs(&stored)?;
         stored
             .sign_refs(&signer)
             .map_err(|e| VecoError::Radicle(format!("failed to sign Radicle refs: {e}")))?;
@@ -1027,10 +1837,50 @@ impl RadicleEngine {
         let mut announced = false;
         if rec.radicle.published {
             let mut node = Node::new(profile.home.node().join("control.sock"));
-            let _ = profile.seed(rid, Scope::All, &mut node);
+            let eff_scope = scope.unwrap_or(Scope::All);
+            let _ = profile.seed(rid, eff_scope, &mut node);
             let _ = profile.add_inventory(rid, &mut node);
             if node.is_running() {
-                announced = node.announce_refs_for(rid, [profile.public_key]).is_ok();
+                if confirm_announce {
+                    let timeout = Duration::from_secs(
+                        self.config
+                            .radicle
+                            .limits
+                            .fetch_timeout_secs
+                            .unwrap_or(15)
+                            .min(60),
+                    );
+                    if let Ok(seeds) = node.seeds_for(rid, [profile.public_key]) {
+                        let synced: BTreeSet<NodeId> = seeds
+                            .iter()
+                            .filter(|s| s.is_synced())
+                            .map(|s| s.nid)
+                            .collect();
+                        let unsynced: BTreeSet<NodeId> = seeds
+                            .iter()
+                            .filter(|s| !s.is_synced())
+                            .map(|s| s.nid)
+                            .collect();
+                        let target = radicle::node::sync::AnnouncerConfig::public(
+                            profile.public_key,
+                            radicle::node::sync::ReplicationFactor::default(),
+                            BTreeSet::new(),
+                            synced,
+                            unsynced,
+                        );
+                        if let Ok(announcer) = radicle::node::sync::Announcer::new(target) {
+                            announced = node
+                                .announce(rid, [profile.public_key], timeout, announcer, |_, _| {})
+                                .is_ok();
+                        } else {
+                            announced = node.announce_refs_for(rid, [profile.public_key]).is_ok();
+                        }
+                    } else {
+                        announced = node.announce_refs_for(rid, [profile.public_key]).is_ok();
+                    }
+                } else {
+                    announced = node.announce_refs_for(rid, [profile.public_key]).is_ok();
+                }
             }
         }
 
@@ -1077,26 +1927,16 @@ impl RadicleEngine {
             _ => None,
         };
 
-        let updated = self.store.update_repo(rec.uuid, |r| {
-            if let Some(did) = add_did {
-                let d = did.to_string();
-                if !r.radicle.delegates.contains(&d) {
-                    r.radicle.delegates.push(d);
-                }
-            }
-            if let Some(did) = remove_did {
-                let d = did.to_string();
-                r.radicle.delegates.retain(|x| x != &d);
-            }
-            Ok(())
-        })?;
+        if add_did.is_none() && remove_did.is_none() {
+            return Ok(rec.radicle.delegates);
+        }
 
+        let mut accepted_delegates: Option<Vec<String>> = None;
         if self.config.radicle.enabled
-            && (add_did.is_some() || remove_did.is_some())
-            && let Some(rid) = updated
+            && let Some(rid) = rec
                 .rid
                 .as_deref()
-                .or(updated.radicle.rid.as_deref())
+                .or(rec.radicle.rid.as_deref())
                 .and_then(|s| RepoId::from_str(s).ok())
         {
             let profile = ensure_profile(&self.config)?;
@@ -1125,28 +1965,122 @@ impl RadicleEngine {
                 if &new_doc != identity.doc() {
                     let title = Title::new("Update delegates")
                         .map_err(|e| VecoError::Radicle(format!("invalid title: {e}")))?;
-                    let rev = identity
+                    let _rev = identity
                         .update(title, "Updated delegates via veco", &new_doc)
                         .map_err(|e| {
                             VecoError::Radicle(format!(
                                 "failed to commit Radicle identity revision: {e}"
                             ))
                         })?;
-                    let _ = stored.set_identity_head_to(rev);
+                    let _ = stored.set_identity_head_to(identity.head());
                     stored.sign_refs(&signer).map_err(|e| {
                         VecoError::Radicle(format!("failed to sign updated Radicle refs: {e}"))
                     })?;
-                    if updated.radicle.published {
+                    if rec.radicle.published {
                         let mut node = Node::new(profile.home.node().join("control.sock"));
                         if node.is_running() {
                             let _ = node.announce_refs_for(rid, [profile.public_key]);
                         }
                     }
                 }
+                accepted_delegates = Some(
+                    identity
+                        .doc()
+                        .delegates()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                );
             }
         }
 
+        let updated = self.store.update_repo(rec.uuid, |r| {
+            if let Some(ref delegates) = accepted_delegates {
+                r.radicle.delegates = delegates.clone();
+            } else {
+                if let Some(did) = add_did {
+                    let d = did.to_string();
+                    if !r.radicle.delegates.contains(&d) {
+                        r.radicle.delegates.push(d);
+                    }
+                }
+                if let Some(did) = remove_did {
+                    let d = did.to_string();
+                    r.radicle.delegates.retain(|x| x != &d);
+                }
+            }
+            Ok(())
+        })?;
+
         Ok(updated.radicle.delegates)
+    }
+
+    /// Updates the `xyz.radicle.project` payload (`description`, `default_branch`) on a published repository's `rad/id`.
+    pub fn sync_project_metadata(&self, repo_path: &RepoPath) -> Result<()> {
+        if !self.config.radicle.enabled {
+            return Ok(());
+        }
+        let parent = repo_path.parent_repo();
+        let Some(rec) = self.store.get_repo_by_path(&parent)? else {
+            return Ok(());
+        };
+        if !rec.radicle.published || (rec.private && !self.config.radicle.allow_private_publish) {
+            return Ok(());
+        }
+        let Some(rid) = rec
+            .rid
+            .as_deref()
+            .or(rec.radicle.rid.as_deref())
+            .and_then(|s| RepoId::from_str(s).ok())
+        else {
+            return Ok(());
+        };
+        let profile = ensure_profile(&self.config)?;
+        if !profile.storage.path_of(&rid).exists() {
+            return Ok(());
+        }
+        let signer = load_signing_key(&self.config, &profile)?;
+        let stored = profile
+            .storage
+            .repository_mut(rid)
+            .map_err(|e| VecoError::Radicle(format!("failed to open Radicle repository: {e}")))?;
+        let mut identity = Identity::load_mut(&stored, &signer)
+            .map_err(|e| VecoError::Radicle(format!("failed to load Radicle identity COB: {e}")))?;
+        let proj_name = ProjectName::try_from(parent.name().as_str().to_string())
+            .map_err(|e| VecoError::Radicle(format!("invalid Radicle project name: {e}")))?;
+        let branch_name = BranchName::try_from(rec.default_branch.as_str())
+            .map_err(|e| VecoError::Radicle(format!("invalid Radicle default branch: {e}")))?;
+        let project = Project::new(proj_name, rec.description.clone(), branch_name)
+            .map_err(|errs| VecoError::Radicle(format!("invalid project payload: {errs:?}")))?;
+        let new_doc = identity
+            .doc()
+            .clone()
+            .with_edits(|raw| {
+                let _ = raw.payload.insert(
+                    radicle::identity::doc::PayloadId::project().clone(),
+                    radicle::identity::doc::Payload::from(
+                        serde_json::to_value(&project).unwrap_or_default(),
+                    ),
+                );
+            })
+            .map_err(|e| VecoError::Radicle(format!("invalid identity edit: {e}")))?;
+        if &new_doc != identity.doc() {
+            let title = Title::new("Update project metadata")
+                .map_err(|e| VecoError::Radicle(format!("invalid title: {e}")))?;
+            let _ = identity
+                .update(title, "Updated project metadata via veco", &new_doc)
+                .map_err(|e| VecoError::Radicle(format!("identity update failed: {e}")))?;
+            let _ = stored.set_identity_head_to(identity.head());
+            let _ = update_all_canonical_refs(&stored);
+            stored
+                .sign_refs(&signer)
+                .map_err(|e| VecoError::Radicle(format!("failed to sign refs: {e}")))?;
+            let mut node = Node::new(profile.home.node().join("control.sock"));
+            if node.is_running() {
+                let _ = node.announce_refs_for(rid, [profile.public_key]);
+            }
+        }
+        Ok(())
     }
 
     /// Spawns the in-process Tokio listener reacting to Git pushes and COB updates.
@@ -1175,14 +2109,15 @@ impl RadicleEngine {
         })
     }
 
-    /// Spawns a background listener reacting to inbound `radicle-node` P2P fetch events.
-    pub fn spawn_p2p_event_listener(self, _bus: EventBus) -> tokio::task::JoinHandle<()> {
+    /// Spawns a background listener reacting to inbound `radicle-node` P2P events and publishing them to `bus`.
+    pub fn spawn_p2p_event_listener(self, bus: EventBus) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             if !self.config.radicle.enabled || !self.config.radicle.node_enabled {
                 return;
             }
             loop {
                 let eng = self.clone();
+                let bus_cl = bus.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     let sock = eng.control_socket_path();
                     if !sock.exists() {
@@ -1206,10 +2141,17 @@ impl RadicleEngine {
                                     updated = updated.len(),
                                     "radicle peer refs fetched"
                                 );
+                                bus_cl.publish(VecoEvent::Radicle {
+                                    kind: "refs_fetched".to_string(),
+                                    rid: Some(rid_str.clone()),
+                                    remote: Some(remote.to_string()),
+                                    detail: format!("fetched {} refs", updated.len()),
+                                });
                                 if let Ok(repos) = eng.store.list_repos() {
                                     for rec in repos {
                                         let matches = rec.radicle.published
-                                            && !rec.private
+                                            && (!rec.private
+                                                || eng.config.radicle.allow_private_publish)
                                             && (rec.rid.as_deref() == Some(rid_str.as_str())
                                                 || rec.radicle.rid.as_deref()
                                                     == Some(rid_str.as_str()));
@@ -1218,9 +2160,74 @@ impl RadicleEngine {
                                                 r.radicle.last_sync_at = Some(Utc::now());
                                                 Ok(())
                                             });
+                                            if let Ok(rp) = RepoPath::parse(&rec.path)
+                                                && let Ok(profile) = ensure_profile(&eng.config)
+                                                && let Ok(stored) = profile.storage.repository(rid)
+                                            {
+                                                let bare = rp
+                                                    .parent_repo()
+                                                    .bare_disk_path(&eng.config.repos_dir);
+                                                let local_did =
+                                                    Did::from(profile.public_key).to_string();
+                                                let _ =
+                                                    crate::radicle::cob_bridge::pull_from_heartwood(
+                                                        &bare,
+                                                        &stored,
+                                                        &local_did,
+                                                        &eng.config.radicle.rad_home,
+                                                    );
+                                            }
                                         }
                                     }
                                 }
+                            }
+                            Ok(NodeEvent::RefsSynced { remote, rid, at }) => {
+                                bus_cl.publish(VecoEvent::Radicle {
+                                    kind: "refs_synced".to_string(),
+                                    rid: Some(rid.to_string()),
+                                    remote: Some(remote.to_string()),
+                                    detail: format!("synced at {at}"),
+                                });
+                            }
+                            Ok(NodeEvent::SeedDiscovered { rid, nid }) => {
+                                bus_cl.publish(VecoEvent::Radicle {
+                                    kind: "seed_discovered".to_string(),
+                                    rid: Some(rid.to_string()),
+                                    remote: Some(nid.to_string()),
+                                    detail: "seed discovered".to_string(),
+                                });
+                            }
+                            Ok(NodeEvent::SeedDropped { rid, nid }) => {
+                                bus_cl.publish(VecoEvent::Radicle {
+                                    kind: "seed_dropped".to_string(),
+                                    rid: Some(rid.to_string()),
+                                    remote: Some(nid.to_string()),
+                                    detail: "seed dropped".to_string(),
+                                });
+                            }
+                            Ok(NodeEvent::PeerConnected { nid }) => {
+                                bus_cl.publish(VecoEvent::Radicle {
+                                    kind: "peer_connected".to_string(),
+                                    rid: None,
+                                    remote: Some(nid.to_string()),
+                                    detail: "peer connected".to_string(),
+                                });
+                            }
+                            Ok(NodeEvent::PeerDisconnected { nid, reason }) => {
+                                bus_cl.publish(VecoEvent::Radicle {
+                                    kind: "peer_disconnected".to_string(),
+                                    rid: None,
+                                    remote: Some(nid.to_string()),
+                                    detail: reason,
+                                });
+                            }
+                            Ok(NodeEvent::LocalRefsAnnounced { rid, .. }) => {
+                                bus_cl.publish(VecoEvent::Radicle {
+                                    kind: "local_refs_announced".to_string(),
+                                    rid: Some(rid.to_string()),
+                                    remote: None,
+                                    detail: "local refs announced".to_string(),
+                                });
                             }
                             Ok(_) => {}
                             Err(_) => break,
@@ -1250,6 +2257,7 @@ fn init_radicle_repository(
     signer: &radicle::crypto::SigningKey,
     rec: &RepoRecord,
     parent: &RepoPath,
+    allow_private_publish: bool,
 ) -> Result<RepoId> {
     let raw_name = parent.name().as_str();
     let proj_name = ProjectName::try_from(raw_name.to_string()).map_err(|e| {
@@ -1265,13 +2273,18 @@ fn init_radicle_repository(
     let project = Project::new(proj_name, description, branch_name)
         .map_err(|errs| VecoError::Radicle(format!("invalid Radicle project payload: {errs:?}")))?;
 
-    if rec.private {
+    if rec.private && !allow_private_publish {
         return Err(VecoError::Forbidden(
             "private repositories cannot be initialized in Radicle".into(),
         ));
     }
     let local_did = Did::from(profile.public_key);
-    let doc = Doc::initial(project, local_did, Visibility::Public);
+    let visibility = if rec.private {
+        Visibility::private([local_did])
+    } else {
+        Visibility::Public
+    };
+    let doc = Doc::initial(project, local_did, visibility);
     let (stored, identity_oid) =
         RadRepository::init(&doc, &profile.storage, signer, ObjectFormat::Sha1).map_err(|e| {
             VecoError::Radicle(format!("failed to initialize Radicle repository: {e}"))
@@ -1290,16 +2303,40 @@ fn init_radicle_repository(
     Ok(stored.id)
 }
 
+fn update_all_canonical_refs(stored: &RadRepository) -> Result<()> {
+    let Ok(doc) = stored.identity_doc() else {
+        return Ok(());
+    };
+    let Ok(crefs) = doc.canonical_refs() else {
+        return Ok(());
+    };
+    let mut direct: Vec<(radicle::git::fmt::Qualified<'static>, radicle::git::Oid)> = Vec::new();
+    if let Ok((branch, head)) = stored.canonical_head() {
+        direct.push((branch.to_owned(), head));
+    }
+    if let Ok(raw_rules) = serde_json::to_value(crefs.rules())
+        && let Some(map) = raw_rules.as_object()
+    {
+        for pattern in map.keys() {
+            if !pattern.contains('*')
+                && let Ok(refstr) = radicle::git::fmt::RefString::try_from(pattern.as_str())
+                && let Ok((qualified, oid)) = stored.canonical_ref(&refstr)
+                && !direct.iter().any(|(q, _)| q == &qualified)
+            {
+                direct.push((qualified, oid));
+            }
+        }
+    }
+    let refs_view: Vec<(&radicle::git::fmt::Qualified<'_>, radicle::git::Oid)> =
+        direct.iter().map(|(q, o)| (q, *o)).collect();
+    let _ = stored.update_canonical_refs(crefs.symbolic(), refs_view, "set-canonical from veco");
+    Ok(())
+}
+
 fn push_refs_to_namespace(bare_dir: &Path, storage_dir: &Path, nid: &str) -> Result<bool> {
     let specs = [
         format!("+refs/heads/*:refs/namespaces/{nid}/refs/heads/*"),
         format!("+refs/tags/*:refs/namespaces/{nid}/refs/tags/*"),
-        format!(
-            "+refs/cobs/xyz.radicle.issue/*:refs/namespaces/{nid}/refs/cobs/xyz.radicle.issue/*"
-        ),
-        format!(
-            "+refs/cobs/xyz.radicle.patch/*:refs/namespaces/{nid}/refs/cobs/xyz.radicle.patch/*"
-        ),
     ];
 
     let mut pushed_any = false;
@@ -1309,6 +2346,7 @@ fn push_refs_to_namespace(bare_dir: &Path, storage_dir: &Path, nid: &str) -> Res
             .arg(bare_dir)
             .arg("push")
             .arg("--quiet")
+            .arg("--prune")
             .arg(storage_dir)
             .arg(spec)
             .output()?;
@@ -1318,6 +2356,12 @@ fn push_refs_to_namespace(bare_dir: &Path, storage_dir: &Path, nid: &str) -> Res
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains("src refspec") && stderr.contains("does not match any") {
+            // Prune stale refs in this namespace prefix when local bare repo has none left.
+            if let Some((_, dst_glob)) = spec.split_once(':')
+                && let Some(prefix) = dst_glob.strip_suffix('*')
+            {
+                prune_storage_prefix(storage_dir, prefix);
+            }
             continue;
         }
         return Err(VecoError::Radicle(format!(
@@ -1328,28 +2372,28 @@ fn push_refs_to_namespace(bare_dir: &Path, storage_dir: &Path, nid: &str) -> Res
     Ok(pushed_any)
 }
 
-fn pull_refs_from_namespace(storage_dir: &Path, bare_dir: &Path, nid: &str) -> Result<()> {
-    let specs = [
-        format!("refs/namespaces/{nid}/refs/heads/*:refs/heads/*"),
-        format!("refs/namespaces/{nid}/refs/tags/*:refs/tags/*"),
-        format!(
-            "refs/namespaces/{nid}/refs/cobs/xyz.radicle.issue/*:refs/cobs/xyz.radicle.issue/*"
-        ),
-        format!(
-            "refs/namespaces/{nid}/refs/cobs/xyz.radicle.patch/*:refs/cobs/xyz.radicle.patch/*"
-        ),
-    ];
-    for spec in &specs {
-        let _ = Command::new("git")
-            .arg("--git-dir")
-            .arg(bare_dir)
-            .arg("fetch")
-            .arg("--quiet")
-            .arg(storage_dir)
-            .arg(spec)
-            .status();
+fn prune_storage_prefix(storage_dir: &Path, prefix: &str) {
+    let Ok(out) = Command::new("git")
+        .arg("--git-dir")
+        .arg(storage_dir)
+        .args(["for-each-ref", "--format=%(refname)", prefix])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
     }
-    Ok(())
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let r = line.trim();
+        if !r.is_empty() {
+            let _ = Command::new("git")
+                .arg("--git-dir")
+                .arg(storage_dir)
+                .args(["update-ref", "-d", r])
+                .status();
+        }
+    }
 }
 
 fn address_mode_label(mode: RadicleAddressMode) -> &'static str {

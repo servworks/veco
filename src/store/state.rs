@@ -464,6 +464,9 @@ pub struct RadicleRepoConfig {
     /// Last synchronization timestamp with `radicle-node`.
     #[serde(default)]
     pub last_sync_at: Option<DateTime<Utc>>,
+    /// Explicit opt-in flag allowing `Visibility::Private` Radicle federation when server enables `allow_private_publish`.
+    #[serde(default)]
+    pub private_federation: bool,
 }
 
 /// CI check status recorded against a commit SHA.
@@ -1716,7 +1719,7 @@ impl StateStore {
 }
 
 fn enforce_private_radicle_invariant(record: &mut RepoRecord) {
-    if record.private {
+    if record.private && !record.radicle.private_federation {
         record.rid = None;
         record.radicle.published = false;
         record.radicle.rid = None;
@@ -1826,6 +1829,7 @@ mod tests {
                 rid: Some("rad:z3gqcJUoA1n9HaHKufZs5FCSGgv5".into()),
                 delegates: vec!["did:key:z6Mktest".into()],
                 last_sync_at: Some(now),
+                private_federation: false,
             },
             ci_statuses: Vec::new(),
             release_links: Vec::new(),

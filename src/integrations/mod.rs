@@ -1731,10 +1731,13 @@ pub struct RadiclePeerInfo {
     pub address: Option<String>,
     /// Peer role (`"seed"`, `"replica"`, or `"local"`).
     pub role: String,
-    /// Whether the peer is currently considered reachable via the local node.
+    /// Whether the peer is currently connected to the local node.
     pub connected: bool,
-    /// Whether refs for this peer exist in local Radicle storage.
+    /// Whether refs for this peer exist in local Radicle storage or are synced.
     pub replicated: bool,
+    /// Per-seed sync state reported by `radicle-node` (`synced`, `out_of_sync`, or `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_status: Option<String>,
 }
 
 /// Live Radicle replication and peer availability report for a repository.
@@ -1832,6 +1835,14 @@ pub fn radicle_availability(
         });
     }
 
+    let connected_sessions: HashSet<String> = engine
+        .list_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.connected)
+        .map(|s| s.nid)
+        .collect();
+
     let mut peers_by_nid: BTreeMap<String, RadiclePeerInfo> = BTreeMap::new();
     for raw_seed in &cfg.radicle.default_seeds {
         let trimmed = raw_seed.trim();
@@ -1843,16 +1854,60 @@ pub fn radicle_availability(
             None => (trimmed.to_string(), None),
         };
         if !nid.is_empty() {
+            let is_conn = node_online && connected_sessions.contains(&nid);
             peers_by_nid.insert(
                 nid.clone(),
                 RadiclePeerInfo {
                     nid,
                     address: addr,
                     role: "seed".to_string(),
-                    connected: node_online,
+                    connected: is_conn,
                     replicated: false,
+                    sync_status: Some("unknown".to_string()),
                 },
             );
+        }
+    }
+
+    if node_online
+        && let Some(ref rid_str) = rid_opt
+        && let Ok(rid) = RepoId::from_str(rid_str)
+    {
+        let sock = cfg.radicle.rad_home.join("node").join("control.sock");
+        let mut node = radicle::node::Node::new(sock);
+        if let Ok(our_nid) = radicle::node::Handle::nid(&node)
+            && let Ok(seeds) = radicle::node::Handle::seeds_for(&mut node, rid, [our_nid])
+        {
+            for seed in seeds.iter() {
+                let nid = seed.nid.to_string();
+                let addr = seed.addrs.first().map(|a| a.addr.to_string());
+                let is_conn = seed.is_connected();
+                let (sync_lbl, is_synced) = match &seed.sync {
+                    Some(radicle::node::SyncStatus::Synced { .. }) => ("synced", true),
+                    Some(radicle::node::SyncStatus::OutOfSync { .. }) => ("out_of_sync", false),
+                    None => ("unknown", false),
+                };
+                peers_by_nid
+                    .entry(nid.clone())
+                    .and_modify(|p| {
+                        p.connected = is_conn;
+                        if is_synced {
+                            p.replicated = true;
+                        }
+                        if p.address.is_none() {
+                            p.address = addr.clone();
+                        }
+                        p.sync_status = Some(sync_lbl.to_string());
+                    })
+                    .or_insert_with(|| RadiclePeerInfo {
+                        nid,
+                        address: addr,
+                        role: "seed".to_string(),
+                        connected: is_conn,
+                        replicated: is_synced,
+                        sync_status: Some(sync_lbl.to_string()),
+                    });
+            }
         }
     }
 
@@ -1880,6 +1935,7 @@ pub fn radicle_availability(
                 if is_local {
                     synced_refs_set.insert(inner_ref.to_string());
                 } else {
+                    let is_conn = node_online && connected_sessions.contains(ns_nid);
                     peers_by_nid
                         .entry(ns_nid.to_string())
                         .and_modify(|p| {
@@ -1889,8 +1945,9 @@ pub fn radicle_availability(
                             nid: ns_nid.to_string(),
                             address: None,
                             role: "replica".to_string(),
-                            connected: node_online,
+                            connected: is_conn,
                             replicated: true,
+                            sync_status: Some("synced".to_string()),
                         });
                 }
             }

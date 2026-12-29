@@ -90,6 +90,19 @@ pub enum VecoEvent {
         /// Check state (`pending`, `success`, `failure`, `error`).
         state: String,
     },
+    /// A Radicle P2P node event occurred.
+    Radicle {
+        /// Event subtype (`peer_connected`, `peer_disconnected`, `refs_fetched`, `refs_synced`, `seed_discovered`, `seed_dropped`, `local_refs_announced`).
+        kind: String,
+        /// Optional Radicle repository ID (`rad:z...`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rid: Option<String>,
+        /// Optional peer Node ID (`z6Mk...`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<String>,
+        /// Human-readable event detail.
+        detail: String,
+    },
 }
 
 impl VecoEvent {
@@ -103,6 +116,7 @@ impl VecoEvent {
             Self::RepoMoved { .. } => "repo_moved",
             Self::CobChanged { .. } => "cob_changed",
             Self::CiStatusUpdated { .. } => "ci_status_updated",
+            Self::Radicle { .. } => "radicle",
         }
     }
 
@@ -116,6 +130,7 @@ impl VecoEvent {
             | Self::RepoMoved { repo_uuid, .. }
             | Self::CobChanged { repo_uuid, .. }
             | Self::CiStatusUpdated { repo_uuid, .. } => *repo_uuid,
+            Self::Radicle { .. } => Uuid::nil(),
         }
     }
 
@@ -127,7 +142,7 @@ impl VecoEvent {
             | Self::RepoTrashed { repo_path, .. }
             | Self::RepoRestored { repo_path, .. } => Some(repo_path.as_str()),
             Self::RepoMoved { new_path, .. } => Some(new_path.as_str()),
-            Self::CobChanged { .. } | Self::CiStatusUpdated { .. } => None,
+            Self::CobChanged { .. } | Self::CiStatusUpdated { .. } | Self::Radicle { .. } => None,
         }
     }
 }

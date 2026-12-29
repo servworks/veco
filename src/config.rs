@@ -346,7 +346,7 @@ pub struct RadicleProxyConfig {
 }
 
 /// Resource and rate limits for the embedded `radicle-node`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RadicleLimitsConfig {
     /// Maximum Git pack size accepted per fetch in MiB (upstream default: 500).
@@ -405,6 +405,85 @@ pub struct RadicleLimitsConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub max_open_files: Option<usize>,
+    /// Maximum routing table entry age in seconds before pruning.
+    #[serde(
+        default,
+        alias = "routing-max-age-secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub routing_max_age_secs: Option<u64>,
+    /// Inbound peer rate limiter fill rate (tokens/sec).
+    #[serde(
+        default,
+        alias = "rate-inbound-fill",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate_inbound_fill: Option<f64>,
+    /// Inbound peer rate limiter burst capacity.
+    #[serde(
+        default,
+        alias = "rate-inbound-cap",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate_inbound_cap: Option<usize>,
+    /// Outbound peer rate limiter fill rate (tokens/sec).
+    #[serde(
+        default,
+        alias = "rate-outbound-fill",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate_outbound_fill: Option<f64>,
+    /// Outbound peer rate limiter burst capacity.
+    #[serde(
+        default,
+        alias = "rate-outbound-cap",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate_outbound_cap: Option<usize>,
+}
+
+/// Public HTTP seed (`radicle-httpd`-compatible) and explorer display configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadicleWebConfig {
+    /// Enable the `radicle-httpd`-compatible seed API and read-only RID Smart HTTP endpoints.
+    pub enabled: bool,
+    /// Allow unauthenticated read-only access to public repositories in `RAD_HOME/storage`.
+    #[serde(alias = "public-read")]
+    pub public_read: bool,
+    /// Curated RIDs highlighted under `?show=pinned`.
+    #[serde(default, alias = "pinned-repos")]
+    pub pinned_repos: Vec<String>,
+    /// Optional human-readable seed node description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional banner image URL for Radicle web explorers.
+    #[serde(default, alias = "banner-url", skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
+    /// Optional avatar image URL for Radicle web explorers.
+    #[serde(default, alias = "avatar-url", skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    /// Allowed CORS origins on public read-only `radicle-httpd` endpoints (defaults to `["*"]`).
+    #[serde(default = "default_radicle_cors", alias = "cors-allow-origins")]
+    pub cors_allow_origins: Vec<String>,
+}
+
+fn default_radicle_cors() -> Vec<String> {
+    vec!["*".to_string()]
+}
+
+impl Default for RadicleWebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            public_read: true,
+            pinned_repos: Vec::new(),
+            description: None,
+            banner_url: None,
+            avatar_url: None,
+            cors_allow_origins: default_radicle_cors(),
+        }
+    }
 }
 
 /// Radicle storage and embedded `radicle-node` P2P settings.
@@ -480,6 +559,12 @@ pub struct RadicleConfig {
     /// Declarative list of peer Node IDs to follow on startup (`z6Mk...` or `z6Mk...:alias`).
     #[serde(default, alias = "follow-nodes")]
     pub follow_nodes: Vec<String>,
+    /// Optional Radicle user-agent advertised to peers (e.g. `/veco:0.6.0/`).
+    #[serde(default, alias = "user-agent", skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// Public HTTP seed (`radicle-httpd`-compatible) and explorer display settings.
+    #[serde(default)]
+    pub web: RadicleWebConfig,
 }
 
 impl RadicleConfig {
@@ -1030,6 +1115,8 @@ impl Default for RadicleConfig {
             max_storage_mb: None,
             seed_repos: Vec::new(),
             follow_nodes: Vec::new(),
+            user_agent: None,
+            web: RadicleWebConfig::default(),
         }
     }
 }

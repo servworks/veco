@@ -256,7 +256,7 @@ pub(crate) fn spawn(
                 ev=rx.recv()=>match ev {
                     Err(RecvError::Closed)=>break,
                     Ok(VecoEvent::CobChanged{kind,..}) if kind!="patch"=>continue,
-                    Ok(VecoEvent::RepoCreated{..}|VecoEvent::RepoTrashed{..}|VecoEvent::RepoRestored{..}|VecoEvent::RepoMoved{..})=>continue,
+                    Ok(VecoEvent::RepoCreated{..}|VecoEvent::RepoTrashed{..}|VecoEvent::RepoRestored{..}|VecoEvent::RepoMoved{..}|VecoEvent::Radicle{..})=>continue,
                     _=>{}
                 }
             }

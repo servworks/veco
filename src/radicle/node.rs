@@ -16,11 +16,11 @@ use radicle::identity::RepoId;
 use radicle::node::config::{
     AddressConfig, ConnectAddress, DefaultSeedingPolicy, FetchPackSizeLimit, FetchTimeout,
     LimitConnectionsInbound, LimitConnectionsOutbound, LimitFetchConcurrency, LimitGossipMaxAge,
-    LimitMaxOpenFiles, LimitRoutingMaxSize, Network, PeerConfig, Relay, Scope as ConfigScope,
-    Workers,
+    LimitMaxOpenFiles, LimitRateInbound, LimitRateOutbound, LimitRoutingMaxAge,
+    LimitRoutingMaxSize, Network, PeerConfig, RateLimit, Relay, Scope as ConfigScope, Workers,
 };
 use radicle::node::policy::Scope as PolicyScope;
-use radicle::node::{Address, Alias, Handle as _, NodeId, PeerAddr};
+use radicle::node::{Address, Alias, Handle as _, NodeId, PeerAddr, UserAgent};
 use radicle::profile::{Config as ProfileConfig, Home};
 use radicle::storage::git::Storage;
 use radicle_node::runtime::Runtime;
@@ -85,6 +85,12 @@ impl EmbeddedRadicleNode {
         if let Some(workers) = cfg.radicle.workers {
             node_cfg.workers = Workers::from(workers);
         }
+        if let Some(ref ua) = cfg.radicle.user_agent
+            && !ua.trim().is_empty()
+            && let Ok(parsed) = UserAgent::from_str(ua.trim())
+        {
+            node_cfg.user_agent = Some(parsed);
+        }
         node_cfg.external_addresses.clear();
         for raw in &cfg.radicle.external_addresses {
             let trimmed = raw.trim();
@@ -109,6 +115,7 @@ impl EmbeddedRadicleNode {
 
         apply_limits(&mut node_cfg.limits, &cfg.radicle.limits)?;
 
+        node_cfg.connect.clear();
         for raw in &cfg.radicle.default_seeds {
             match PeerAddr::<NodeId, Address>::from_str(raw.trim()) {
                 Ok(addr) => {
@@ -118,6 +125,13 @@ impl EmbeddedRadicleNode {
                     tracing::warn!(seed = %raw, error = %err, "ignoring invalid radicle seed address");
                 }
             }
+        }
+
+        // Persist effective node config so external `rad` commands and `Profile::policies()` stay in sync.
+        let mut persisted_cfg = profile.config.clone();
+        persisted_cfg.node = node_cfg.clone();
+        if let Err(err) = persisted_cfg.write(&profile.home.config()) {
+            tracing::warn!(error = %err, "failed to persist effective radicle config.json");
         }
 
         let mut listen_addrs = Vec::new();
@@ -391,6 +405,24 @@ fn apply_limits(
     if let Some(n) = src.max_open_files {
         dst.max_open_files = LimitMaxOpenFiles::from(n);
     }
+    if let Some(secs) = src.routing_max_age_secs {
+        dst.routing_max_age = serde_json::from_value::<LimitRoutingMaxAge>(serde_json::json!(secs))
+            .map_err(|e| VecoError::InvalidInput(format!("invalid routing_max_age_secs: {e}")))?;
+    }
+    if src.rate_inbound_fill.is_some() || src.rate_inbound_cap.is_some() {
+        let cur: RateLimit = dst.rate.inbound.into();
+        dst.rate.inbound = LimitRateInbound::from(RateLimit {
+            fill_rate: src.rate_inbound_fill.unwrap_or(cur.fill_rate),
+            capacity: src.rate_inbound_cap.unwrap_or(cur.capacity),
+        });
+    }
+    if src.rate_outbound_fill.is_some() || src.rate_outbound_cap.is_some() {
+        let cur: RateLimit = dst.rate.outbound.into();
+        dst.rate.outbound = LimitRateOutbound::from(RateLimit {
+            fill_rate: src.rate_outbound_fill.unwrap_or(cur.fill_rate),
+            capacity: src.rate_outbound_cap.unwrap_or(cur.capacity),
+        });
+    }
     Ok(())
 }
 
@@ -434,12 +466,26 @@ pub fn parse_follow_node_spec(raw: &str) -> Result<(NodeId, Option<Alias>)> {
 
 fn apply_declarative_policies(cfg: &VecoConfig, handle: &mut NodeHandle) {
     let default_scope: PolicyScope = cfg.radicle.seeding_scope.into();
+    let storage_dir = cfg.radicle.rad_home.join("storage");
+    let over_cap = cfg.radicle.max_storage_mb.is_some_and(|max_mb| {
+        let cap = max_mb.saturating_mul(1024 * 1024);
+        dir_size_bytes(&storage_dir) >= cap
+    });
+    if over_cap {
+        tracing::warn!(
+            max_storage_mb = ?cfg.radicle.max_storage_mb,
+            "radicle storage cap reached; skipping new declarative seed_repos"
+        );
+    }
     for raw in &cfg.radicle.seed_repos {
         if raw.trim().is_empty() {
             continue;
         }
         match parse_seed_repo_spec(raw, default_scope) {
             Ok((rid, scope)) => {
+                if over_cap && !storage_dir.join(rid.canonical()).exists() {
+                    continue;
+                }
                 if let Err(err) = handle.seed(rid, scope) {
                     tracing::warn!(rid = %rid, error = %err, "failed to apply declarative radicle seed");
                 }
@@ -464,4 +510,20 @@ fn apply_declarative_policies(cfg: &VecoConfig, handle: &mut NodeHandle) {
             }
         }
     }
+}
+
+fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries.flatten().map(|e| dir_size_bytes(&e.path())).sum()
 }

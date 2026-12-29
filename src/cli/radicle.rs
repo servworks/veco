@@ -891,6 +891,9 @@ pub enum RadAction {
     Publish {
         /// Repository path.
         repo: String,
+        /// Optional seeding scope (`followed` or `all`).
+        #[arg(long)]
+        scope: Option<String>,
     },
     /// Unpublish a repository from public Radicle announcements.
     Unpublish {
@@ -901,9 +904,17 @@ pub enum RadAction {
     Sync {
         /// Repository path.
         repo: String,
+        /// Wait for connected seeds to confirm receipt of updated refs.
+        #[arg(long)]
+        confirm: bool,
     },
     /// List configured Radicle seeds.
     Seeds,
+    /// Show per-seed sync status for a repository path or Radicle RID.
+    RepoSeeds {
+        /// Repository path or Radicle RID (`rad:z...`).
+        target: String,
+    },
     /// List or update repository delegates.
     Delegates {
         /// Repository path.
@@ -915,6 +926,24 @@ pub enum RadAction {
         #[arg(long)]
         remove: Option<String>,
     },
+    /// Update the delegate quorum threshold on a published repository.
+    Threshold {
+        /// Repository path.
+        repo: String,
+        /// Minimum delegate approvals required.
+        threshold: usize,
+    },
+    /// List or act on identity revision proposals (`accept`, `reject`, `redact`).
+    Proposals {
+        /// Repository path.
+        repo: String,
+        /// Optional revision OID to act on.
+        #[arg(long)]
+        revision: Option<String>,
+        /// Action (`accept`, `reject`, or `redact`).
+        #[arg(long)]
+        action: Option<String>,
+    },
     /// Print the local Radicle node ID (`nid`).
     Nid,
     /// List live connected and attempting Radicle peer sessions.
@@ -924,6 +953,9 @@ pub enum RadAction {
     Connect {
         /// Peer address (`<nid>@<host>:<port>`).
         addr: String,
+        /// Maintain a persistent connection to this peer.
+        #[arg(long)]
+        persistent: bool,
     },
     /// Disconnect the Radicle node from a peer by Node ID.
     Disconnect {
@@ -979,6 +1011,30 @@ pub enum RadAction {
     },
     /// Announce this node's inventory to connected peers.
     Inventory,
+    /// Inspect the node routing table.
+    Routing {
+        /// Optional Radicle RID filter.
+        #[arg(long)]
+        rid: Option<String>,
+        /// Optional peer Node ID filter.
+        #[arg(long)]
+        nid: Option<String>,
+        /// Maximum entries to display.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show embedded `radicle-node` runtime diagnostics and listen addresses.
+    Debug,
+    /// Import an externally seeded Radicle repository into a local Veco repo.
+    Import {
+        /// Radicle repository ID (`rad:z...`).
+        rid: String,
+        /// Destination Veco repository path (`owner/repo`).
+        target: String,
+        /// Mark the imported Veco repository private.
+        #[arg(long)]
+        private: bool,
+    },
 }
 
 fn split_csv(raw: Option<String>) -> Vec<String> {
@@ -2055,9 +2111,19 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             Ok(())
         }
-        RadAction::Publish { repo } => {
+        RadAction::Publish { repo, scope } => {
+            let parsed_scope = match scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some("all") => Some(radicle::node::policy::Scope::All),
+                Some("followed") => Some(radicle::node::policy::Scope::Followed),
+                Some(other) => {
+                    return Err(VecoError::InvalidInput(format!(
+                        "invalid radicle scope '{other}' (expected 'followed' or 'all')"
+                    )));
+                }
+            };
             let rp = RepoPath::parse(&repo)?;
-            let rec = rad.publish(&rp)?;
+            let rec = rad.publish_with_scope(&rp, parsed_scope)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rec)?);
             } else {
@@ -2079,9 +2145,9 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             Ok(())
         }
-        RadAction::Sync { repo } => {
+        RadAction::Sync { repo, confirm } => {
             let rp = RepoPath::parse(&repo)?;
-            let report = rad.sync(&rp)?;
+            let report = rad.sync_with_options(&rp, None, confirm)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -2106,6 +2172,36 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             Ok(())
         }
+        RadAction::RepoSeeds { target } => {
+            let rid = if target.starts_with("rad:z") {
+                target
+            } else {
+                let rp = RepoPath::parse(&target)?;
+                let rec = store
+                    .get_repo_by_path(&rp)?
+                    .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+                rec.rid.or(rec.radicle.rid).ok_or_else(|| {
+                    VecoError::InvalidInput(format!(
+                        "repository '{rp}' is not published to Radicle"
+                    ))
+                })?
+            };
+            let list = rad.repo_seeds(&rid)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(());
+            }
+            for s in list {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    s.nid,
+                    if s.connected { "connected" } else { "offline" },
+                    s.sync_status,
+                    s.addrs.join(",")
+                );
+            }
+            Ok(())
+        }
         RadAction::Delegates { repo, add, remove } => {
             let rp = RepoPath::parse(&repo)?;
             let delegates = rad.update_delegates(&rp, add.as_deref(), remove.as_deref())?;
@@ -2115,6 +2211,41 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             for d in delegates {
                 println!("{d}");
+            }
+            Ok(())
+        }
+        RadAction::Threshold { repo, threshold } => {
+            let rp = RepoPath::parse(&repo)?;
+            let res = rad.update_threshold(&rp, threshold)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("threshold for {} -> {}", rp, res["threshold"]);
+            }
+            Ok(())
+        }
+        RadAction::Proposals {
+            repo,
+            revision,
+            action,
+        } => {
+            let rp = RepoPath::parse(&repo)?;
+            if let (Some(rev), Some(act)) = (revision.as_deref(), action.as_deref()) {
+                let prop = rad.act_identity_proposal(&rp, rev, act)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&prop)?);
+                } else {
+                    println!("proposal {} -> {}", prop.id, prop.state);
+                }
+            } else {
+                let list = rad.list_identity_proposals(&rp)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    for p in list {
+                        println!("{}\t{}\t{}\t{}", p.id, p.state, p.threshold, p.title);
+                    }
+                }
             }
             Ok(())
         }
@@ -2141,8 +2272,8 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             Ok(())
         }
-        RadAction::Connect { addr } => {
-            let sess = rad.connect_peer(&addr)?;
+        RadAction::Connect { addr, persistent } => {
+            let sess = rad.connect_peer_opts(&addr, persistent)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&sess)?);
             } else {
@@ -2295,6 +2426,41 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
                 );
             } else {
                 println!("announced inventory ({announced})");
+            }
+            Ok(())
+        }
+        RadAction::Routing { rid, nid, limit } => {
+            let entries = rad.routing_table(rid.as_deref(), nid.as_deref(), limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+                return Ok(());
+            }
+            for e in entries {
+                println!(
+                    "{}\t{}\t{}",
+                    e.rid,
+                    e.seed_count,
+                    if e.local { "local" } else { "remote" }
+                );
+            }
+            Ok(())
+        }
+        RadAction::Debug => {
+            let info = rad.debug_info()?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(())
+        }
+        RadAction::Import {
+            rid,
+            target,
+            private,
+        } => {
+            let rp = RepoPath::parse(&target)?;
+            let rec = rad.import_external_rid(&rid, &rp, private, EventBus::default())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rec)?);
+            } else {
+                println!("imported {} -> {}", rid, rec.path);
             }
             Ok(())
         }

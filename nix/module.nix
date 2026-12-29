@@ -130,7 +130,22 @@ let
           }
           // lib.optionalAttrs (cfg.radicle.limits.maxOpenFiles != null) {
             max_open_files = cfg.radicle.limits.maxOpenFiles;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.routingMaxAgeSecs != null) {
+            routing_max_age_secs = cfg.radicle.limits.routingMaxAgeSecs;
           };
+        web = {
+          enabled = cfg.radicle.web.enable;
+          public_read = cfg.radicle.web.publicRead;
+          pinned_repos = cfg.radicle.web.pinnedRepos;
+          cors_allow_origins = cfg.radicle.web.corsAllowOrigins;
+        } // lib.optionalAttrs (cfg.radicle.web.description != null) {
+          description = cfg.radicle.web.description;
+        } // lib.optionalAttrs (cfg.radicle.web.bannerUrl != null) {
+          banner_url = cfg.radicle.web.bannerUrl;
+        } // lib.optionalAttrs (cfg.radicle.web.avatarUrl != null) {
+          avatar_url = cfg.radicle.web.avatarUrl;
+        };
       } // lib.optionalAttrs (cfg.radicle.alias != null) {
         alias = cfg.radicle.alias;
       } // lib.optionalAttrs (cfg.radicle.passphraseFile != null) {
@@ -657,6 +672,49 @@ in
           type = lib.types.nullOr lib.types.ints.positive;
           default = null;
           description = "Maximum open file descriptors for radicle-node.";
+        };
+        routingMaxAgeSecs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum routing table entry age in seconds before pruning.";
+        };
+      };
+
+      web = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Enable radicle-httpd-compatible public seed JSON API and RID Smart HTTP clone.";
+        };
+        publicRead = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Allow anonymous read-only access to public repositories in RAD_HOME/storage.";
+        };
+        pinnedRepos = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Curated Radicle RIDs highlighted under ?show=pinned.";
+        };
+        description = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional public seed description.";
+        };
+        bannerUrl = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional banner URL for Radicle web explorers.";
+        };
+        avatarUrl = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional avatar URL for Radicle web explorers.";
+        };
+        corsAllowOrigins = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ "*" ];
+          description = "Allowed CORS origins on read-only radicle-httpd endpoints.";
         };
       };
     };

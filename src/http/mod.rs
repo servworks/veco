@@ -2,6 +2,7 @@
 
 pub mod api_auth;
 pub mod api_compat;
+pub mod api_radicle_seed;
 mod api_tracker;
 pub mod api_veco;
 pub mod api_workspace;
@@ -397,6 +398,7 @@ pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
         .route("/api/v1/schema", get(schema_handler))
         .merge(api_auth::router())
         .merge(api_veco::router())
+        .merge(api_radicle_seed::router(state.clone()))
         .merge(api_tracker::router())
         .layer(middleware::from_fn(api_timeout_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024));
@@ -456,10 +458,24 @@ async fn readyz_handler(State(state): State<AppState>) -> Response {
 
 async fn api_timeout_middleware(req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path();
-    if path.ends_with("/-/archive") || (path.contains("/releases/") && path.ends_with("/assets")) {
+    if path.ends_with("/-/archive")
+        || (path.contains("/releases/") && path.ends_with("/assets"))
+        || path.starts_with("/rad/")
+    {
         return next.run(req).await;
     }
-    match tokio::time::timeout(Duration::from_secs(API_REQUEST_TIMEOUT_SECS), next.run(req)).await {
+    let timeout_secs = if path.starts_with("/api/v1/veco/rad/connect")
+        || path.starts_with("/api/v1/veco/rad/seed")
+        || path.starts_with("/api/v1/veco/rad/fetch")
+        || path.ends_with("/-/rad/sync")
+        || path.ends_with("/-/rad/publish")
+        || path.ends_with("/import")
+    {
+        180
+    } else {
+        API_REQUEST_TIMEOUT_SECS
+    };
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), next.run(req)).await {
         Ok(resp) => resp,
         Err(_) => (
             StatusCode::GATEWAY_TIMEOUT,
