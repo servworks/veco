@@ -354,12 +354,108 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({ "get": { "summary": "radicle-httpd compatible seed repository stats" } }),
         ),
         (
+            "/api/v1/nodes/{nid}",
+            json!({ "get": { "summary": "radicle-httpd compatible peer node metadata" } }),
+        ),
+        (
+            "/api/v1/nodes/{nid}/inventory",
+            json!({ "get": { "summary": "radicle-httpd compatible peer inventory RIDs" } }),
+        ),
+        (
+            "/api/v1/delegates/{did}/repos",
+            json!({ "get": { "summary": "radicle-httpd compatible repositories by delegate DID" } }),
+        ),
+        (
+            "/api/v1/projects",
+            json!({ "get": { "summary": "radicle-httpd compatible projects list alias" } }),
+        ),
+        (
+            "/api/v1/projects/{rid}",
+            json!({ "get": { "summary": "radicle-httpd compatible project metadata alias" } }),
+        ),
+        (
             "/api/v1/radicle/repos",
             json!({ "get": { "summary": "radicle-httpd compatible seeded repository list" } }),
         ),
         (
             "/api/v1/radicle/repos/{rid}",
             json!({ "get": { "summary": "radicle-httpd compatible repository metadata" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/readme",
+            json!({ "get": { "summary": "radicle-httpd compatible repository HEAD README" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/readme/{sha}",
+            json!({ "get": { "summary": "radicle-httpd compatible repository README at commit" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/tree/{sha}",
+            json!({ "get": { "summary": "radicle-httpd compatible root tree listing" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/tree/{sha}/{path}",
+            json!({ "get": { "summary": "radicle-httpd compatible subdirectory tree listing" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/blob/{sha}/{path}",
+            json!({ "get": { "summary": "radicle-httpd compatible file blob payload" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/commits",
+            json!({ "get": { "summary": "radicle-httpd compatible commit history" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/commits/{sha}",
+            json!({ "get": { "summary": "radicle-httpd compatible commit detail" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/diff/{base}/{head}",
+            json!({ "get": { "summary": "radicle-httpd compatible revision diff" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/remotes",
+            json!({ "get": { "summary": "radicle-httpd compatible peer remotes list" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/remotes/{did}",
+            json!({ "get": { "summary": "radicle-httpd compatible single peer remote" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/issues",
+            json!({ "get": { "summary": "radicle-httpd compatible native Heartwood issues" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/issues/{id}",
+            json!({ "get": { "summary": "radicle-httpd compatible single Heartwood issue" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/patches",
+            json!({ "get": { "summary": "radicle-httpd compatible native Heartwood patches" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/patches/{id}",
+            json!({ "get": { "summary": "radicle-httpd compatible single Heartwood patch" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}/activity",
+            json!({ "get": { "summary": "radicle-httpd compatible commit activity timestamps" } }),
+        ),
+        (
+            "/raw/{rid}/head/{path}",
+            json!({ "get": { "summary": "Sandboxed raw file bytes from Radicle repository HEAD" } }),
+        ),
+        (
+            "/raw/{rid}/{sha}/{path}",
+            json!({ "get": { "summary": "Sandboxed raw file bytes from Radicle repository commit" } }),
+        ),
+        (
+            "/rad/{rid}/archive/{ref_spec}",
+            json!({ "get": { "summary": "Download tar.gz or zip archive for a Radicle repository ref" } }),
+        ),
+        (
+            "/api/v1/veco/acl/rules/{id}",
+            json!({ "delete": { "summary": "Delete an ACL rule by ID (admin)" } }),
         ),
         (
             "/api/v1/veco/mirrors",
@@ -568,7 +664,7 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({
                 "get": {
                     "summary": "Repository GET operations",
-                    "description": "info, summary, deploy-keys, branches, tags, commits, graph (?rev=...&limit=...&revset=...), commit, verify, tree, blob (?highlight=tokens|html), symbols (?rev=...&path=...), treemap (?rev=...), pulse (?rev=...&days=...), raw, blame, diff, compare, archive, releases, releases/links, releases/compare, wiki, issues, patches, patches/diff, patches/mergeable, patches/stack, patches/changes, patches/pending, patches/reviewers/suggest, patches/timeline, patches/readiness, patches/conflicts, related, reputation, evolution, ownership, deps, references, health, trace, deployments, artifacts, rad, rad/availability, mirrors, webhooks, webhooks/deliveries, ci, ci/runs, labels, milestones, commands, permalink, badge/ci.svg, badge/release.svg, badge/issues.svg, feed/commits.atom, feed/releases.atom, feed/issues.atom"
+                    "description": "info, summary, deploy-keys, branches, tags, commits, graph (?rev=...&limit=...&revset=...), commit, verify, tree, blob (?highlight=tokens|html), symbols (?rev=...&path=...), treemap (?rev=...), pulse (?rev=...&days=...), raw, blame, diff, compare, archive, releases, releases/links, releases/compare, wiki, issues, patches, patches/diff, patches/mergeable, patches/stack, patches/changes, patches/pending, patches/reviewers/suggest, patches/timeline, patches/readiness, patches/conflicts, related, reputation, evolution, ownership, deps, references, health, trace, deployments, artifacts, rad, rad/availability, rad/seeds, rad/proposals, watch/preset, mirrors, webhooks, webhooks/deliveries, ci, ci/runs, labels, milestones, commands, permalink, badge/ci.svg, badge/release.svg, badge/issues.svg, feed/commits.atom, feed/releases.atom, feed/issues.atom"
                 },
                 "post": {
                     "summary": "Repository POST operations",

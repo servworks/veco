@@ -26,10 +26,11 @@ use crate::auth::Principal;
 use crate::config::{RadicleRelayMode, RadicleSeedingPolicy, RadicleSeedingScope};
 use crate::error::{Result, VecoError};
 use crate::git::archive::{ArchiveFormat, build_archive_bytes, validate_archive_ref};
-use crate::git::read::{diff_revs, list_commits, list_tree, read_blob};
+use crate::git::read::{diff_revs, list_commits, list_tree, read_blob_with_limit};
 use crate::http::{ApiError, AppState, PeerIp, ViaUnixSocket, extract_principal_with_peer};
 use crate::radicle::node::ensure_profile;
 
+const MAX_SEED_README_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEED_BLOB_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SEED_RAW_BYTES: usize = 32 * 1024 * 1024;
 
@@ -215,6 +216,23 @@ fn ensure_seed_web_enabled(
             } => {
                 return Err(VecoError::Forbidden(
                     "scoped tokens cannot access node-wide radicle endpoints".into(),
+                ));
+            }
+            Principal::User {
+                token_scopes: Some(scopes),
+                ..
+            } if !scopes.iter().any(|s| {
+                matches!(
+                    s,
+                    crate::store::TokenScope::Admin
+                        | crate::store::TokenScope::RepoRead
+                        | crate::store::TokenScope::RepoWrite
+                        | crate::store::TokenScope::RadicleAdmin
+                )
+            }) =>
+            {
+                return Err(VecoError::Forbidden(
+                    "token lacks read scope for radicle endpoints".into(),
                 ));
             }
             _ => {}
@@ -432,9 +450,10 @@ async fn seed_stats(
     Extension(via_unix): Extension<ViaUnixSocket>,
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let caller = ensure_seed_web_enabled(&state, &headers, via_unix.0, peer_ip.0)?;
     let is_admin = caller.is_admin();
+    let is_public_cacheable = state.config.radicle.web.public_read && !is_admin;
     let cfg = state.config.clone();
     let count = tokio::task::spawn_blocking(move || -> Result<usize> {
         let profile = ensure_profile(&cfg)?;
@@ -446,9 +465,10 @@ async fn seed_stats(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(Json(json!({
-        "repos": { "total": count }
-    })))
+    Ok(json_with_privacy(
+        json!({ "repos": { "total": count } }),
+        is_public_cacheable,
+    ))
 }
 
 async fn seed_peer_node(
@@ -457,13 +477,15 @@ async fn seed_peer_node(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
     Path(nid_raw): Path<String>,
-) -> std::result::Result<Json<Value>, ApiError> {
-    let _ = ensure_seed_web_enabled(&state, &headers, via_unix.0, peer_ip.0)?;
+) -> std::result::Result<Response, ApiError> {
+    let caller = ensure_seed_web_enabled(&state, &headers, via_unix.0, peer_ip.0)?;
+    let is_admin = caller.is_admin();
+    let is_public_cacheable = state.config.radicle.web.public_read && !is_admin;
     let rad = state.radicle.clone();
-    let info = tokio::task::spawn_blocking(move || rad.peer_node_info(&nid_raw))
+    let info = tokio::task::spawn_blocking(move || rad.peer_node_info_for(&nid_raw, is_admin))
         .await
         .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(Json(info))
+    Ok(json_with_privacy(info, is_public_cacheable))
 }
 
 async fn seed_peer_inventory(
@@ -472,14 +494,15 @@ async fn seed_peer_inventory(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
     Path(nid_raw): Path<String>,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let caller = ensure_seed_web_enabled(&state, &headers, via_unix.0, peer_ip.0)?;
     let is_admin = caller.is_admin();
+    let is_public_cacheable = state.config.radicle.web.public_read && !is_admin;
     let rad = state.radicle.clone();
     let inv = tokio::task::spawn_blocking(move || rad.peer_inventory_for(&nid_raw, is_admin))
         .await
         .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(Json(json!(inv)))
+    Ok(json_with_privacy(json!(inv), is_public_cacheable))
 }
 
 #[derive(Deserialize, Default)]
@@ -500,9 +523,10 @@ async fn seed_list_repos(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
     Query(q): Query<RepoListQuery>,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let caller = ensure_seed_web_enabled(&state, &headers, via_unix.0, peer_ip.0)?;
     let is_admin = caller.is_admin();
+    let is_public_cacheable = state.config.radicle.web.public_read && !is_admin;
     let cfg = state.config.clone();
     let items = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
         let profile = ensure_profile(&cfg)?;
@@ -572,7 +596,7 @@ async fn seed_list_repos(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(Json(Value::Array(items)))
+    Ok(json_with_privacy(Value::Array(items), is_public_cacheable))
 }
 
 async fn seed_delegate_repos(
@@ -582,7 +606,7 @@ async fn seed_delegate_repos(
     headers: HeaderMap,
     Path(did): Path<String>,
     Query(mut q): Query<RepoListQuery>,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     q.delegate = Some(did);
     seed_list_repos(
         State(state),
@@ -606,6 +630,7 @@ async fn seed_get_repo(
     let rid = parse_rid(&rid_raw)?;
     let cfg = state.config.clone();
     let rad = state.radicle.clone();
+    let public_read = state.config.radicle.web.public_read;
     let (val, is_public) = tokio::task::spawn_blocking(move || -> Result<(Value, bool)> {
         let (_, stored, _, is_public) = open_authorized_storage_repo(&cfg, rid, is_admin)?;
         let count = rad.routing_seed_count(rid);
@@ -613,7 +638,7 @@ async fn seed_get_repo(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(val, public_read && is_public))
 }
 
 fn resolve_storage_rev(
@@ -704,7 +729,7 @@ async fn seed_repo_readme(
         let Some(entry) = readme else {
             return Err(VecoError::NotFound("README not found".into()));
         };
-        let blob = read_blob(&path, Some(&rev), &entry.path)?;
+        let blob = read_blob_with_limit(&path, Some(&rev), &entry.path, MAX_SEED_README_BYTES)?;
         Ok((
             json!({
                 "path": entry.path,
@@ -716,7 +741,10 @@ async fn seed_repo_readme(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_repo_tree_root(
@@ -763,7 +791,10 @@ async fn seed_repo_tree(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_repo_blob(
@@ -780,12 +811,12 @@ async fn seed_repo_blob(
     let (val, is_public) = tokio::task::spawn_blocking(move || -> Result<(Value, bool)> {
         let (_, stored, path, is_public) = open_authorized_storage_repo(&cfg, rid, is_admin)?;
         let rev = resolve_storage_rev(&stored, Some(&sha))?;
-        let blob = read_blob(&path, Some(&rev), subpath.trim_matches('/'))?;
-        if blob.size > MAX_SEED_BLOB_BYTES {
-            return Err(VecoError::InvalidInput(format!(
-                "blob exceeds maximum size of {MAX_SEED_BLOB_BYTES} bytes"
-            )));
-        }
+        let blob = read_blob_with_limit(
+            &path,
+            Some(&rev),
+            subpath.trim_matches('/'),
+            MAX_SEED_BLOB_BYTES,
+        )?;
         let content = blob.text.clone().unwrap_or_default();
         Ok((
             json!({
@@ -804,7 +835,10 @@ async fn seed_repo_blob(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -844,7 +878,10 @@ async fn seed_repo_commits(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_repo_commit_detail(
@@ -866,7 +903,10 @@ async fn seed_repo_commit_detail(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_repo_diff(
@@ -889,7 +929,10 @@ async fn seed_repo_diff(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_repo_remotes(
@@ -941,7 +984,10 @@ async fn seed_repo_remotes(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_repo_remote_one(
@@ -1003,7 +1049,10 @@ async fn seed_repo_remote_one(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(found, is_public))
+    Ok(json_with_privacy(
+        found,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 fn serialize_native_issue(
@@ -1120,7 +1169,10 @@ async fn seed_repo_issues(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_repo_issue_one(
@@ -1148,7 +1200,10 @@ async fn seed_repo_issue_one(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_repo_patches(
@@ -1176,7 +1231,10 @@ async fn seed_repo_patches(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_repo_patch_one(
@@ -1204,7 +1262,10 @@ async fn seed_repo_patch_one(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_repo_activity(
@@ -1227,7 +1288,10 @@ async fn seed_repo_activity(
     })
     .await
     .map_err(|e| VecoError::Internal(format!("join error: {e}")))??;
-    Ok(json_with_privacy(val, is_public))
+    Ok(json_with_privacy(
+        val,
+        state.config.radicle.web.public_read && is_public,
+    ))
 }
 
 async fn seed_raw_head(
@@ -1268,12 +1332,7 @@ async fn seed_raw_sha(
         let (_, stored, path, is_public) = open_authorized_storage_repo(&cfg, rid, is_admin)?;
         let rev = resolve_storage_rev(&stored, Some(&sha))?;
         let clean = subpath.trim_matches('/');
-        let blob = read_blob(&path, Some(&rev), clean)?;
-        if blob.bytes.len() > MAX_SEED_RAW_BYTES {
-            return Err(VecoError::InvalidInput(format!(
-                "raw blob exceeds maximum size of {MAX_SEED_RAW_BYTES} bytes"
-            )));
-        }
+        let blob = read_blob_with_limit(&path, Some(&rev), clean, MAX_SEED_RAW_BYTES)?;
         Ok((blob.bytes, clean.to_string(), is_public))
     })
     .await;
@@ -1297,7 +1356,7 @@ async fn seed_raw_sha(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if !is_public {
+    if !is_public || !state.config.radicle.web.public_read {
         resp.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
@@ -1317,7 +1376,7 @@ async fn seed_archive(
         Ok(p) => p,
         Err(e) => return ApiError(e).into_response(),
     };
-    let _permit = match state.archive_semaphore.clone().try_acquire_owned() {
+    let permit = match state.archive_semaphore.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
             return ApiError(VecoError::ServiceUnavailable(
@@ -1344,6 +1403,7 @@ async fn seed_archive(
     let res = tokio::time::timeout(
         Duration::from_secs(60),
         tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool)> {
+            let _permit = permit;
             let (_, stored, path, is_public) = open_authorized_storage_repo(&cfg, rid, is_admin)?;
             let rev = resolve_storage_rev(&stored, Some(&rev_raw))?;
             validate_archive_ref(&path, Some(&rev))?;
@@ -1380,7 +1440,7 @@ async fn seed_archive(
         HeaderValue::from_str(&format!("attachment; filename=\"{rid_label}.{ext}\""))
             .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
     );
-    if !is_public {
+    if !is_public || !state.config.radicle.web.public_read {
         resp.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),

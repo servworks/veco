@@ -296,13 +296,13 @@ async fn phase1_radicle_httpd_api_cors_private_guard_and_smart_http_clone() {
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["rid"], pub_rid);
 
-    // 3. Private RID is refused to anonymous callers.
+    // 3. Private RID is refused to anonymous callers with uniform 404 (no existence oracle).
     let priv_resp = http
         .get(format!("{base}/api/v1/radicle/repos/{priv_rid}"))
         .send()
         .await
         .unwrap();
-    assert!(priv_resp.status().as_u16() == 403 || priv_resp.status().as_u16() == 404);
+    assert_eq!(priv_resp.status().as_u16(), 404);
 
     // 4. Read-only code, remotes, signed Heartwood issues & patches, raw sandboxed file, archive.
     let readme: serde_json::Value = http
@@ -391,7 +391,7 @@ async fn phase1_radicle_httpd_api_cors_private_guard_and_smart_http_clone() {
         .unwrap();
     assert_eq!(push_info.status(), 403);
 
-    // Anonymous clone of private RID must be refused (401/403/404).
+    // Anonymous clone of private RID must return uniform 404 (no existence oracle).
     let priv_info = http
         .get(format!(
             "{base}/{priv_rid}.git/info/refs?service=git-upload-pack"
@@ -399,8 +399,9 @@ async fn phase1_radicle_httpd_api_cors_private_guard_and_smart_http_clone() {
         .send()
         .await
         .unwrap();
-    assert!(
-        priv_info.status() == 401 || priv_info.status() == 403 || priv_info.status() == 404,
+    assert_eq!(
+        priv_info.status(),
+        404,
         "unexpected status for anonymous private RID clone: {}",
         priv_info.status()
     );
@@ -678,7 +679,8 @@ async fn audit_security_auth_gc_backup_and_trash() {
         403
     );
 
-    // 3. Non-admin with RadicleAdmin PAT rejected (403) on ALL node-admin endpoints!
+    // 3. Non-admin with RadicleAdmin PAT rejected (403) on ALL 14 node-admin endpoints!
+    let dummy_nid = rad.nid().unwrap();
     for (method, path, body) in [
         ("GET", "/api/v1/veco/rad/sessions".to_string(), None),
         ("GET", "/api/v1/veco/rad/following".to_string(), None),
@@ -687,12 +689,43 @@ async fn audit_security_auth_gc_backup_and_trash() {
         (
             "POST",
             "/api/v1/veco/rad/connect".to_string(),
-            Some(serde_json::json!({ "addr": "z6Mk@127.0.0.1:8776" })),
+            Some(serde_json::json!({ "addr": format!("{dummy_nid}@127.0.0.1:8776") })),
+        ),
+        (
+            "POST",
+            "/api/v1/veco/rad/disconnect".to_string(),
+            Some(serde_json::json!({ "nid": dummy_nid })),
         ),
         (
             "POST",
             "/api/v1/veco/rad/seed".to_string(),
             Some(serde_json::json!({ "rid": pub_rid })),
+        ),
+        ("DELETE", format!("/api/v1/veco/rad/seed/{pub_rid}"), None),
+        (
+            "POST",
+            "/api/v1/veco/rad/fetch".to_string(),
+            Some(serde_json::json!({ "rid": pub_rid })),
+        ),
+        (
+            "POST",
+            "/api/v1/veco/rad/follow".to_string(),
+            Some(serde_json::json!({ "nid": dummy_nid })),
+        ),
+        (
+            "DELETE",
+            format!("/api/v1/veco/rad/follow/{dummy_nid}"),
+            None,
+        ),
+        (
+            "POST",
+            "/api/v1/veco/rad/block".to_string(),
+            Some(serde_json::json!({ "nid": dummy_nid })),
+        ),
+        (
+            "POST",
+            "/api/v1/veco/rad/inventory".to_string(),
+            Some(serde_json::json!({})),
         ),
         (
             "POST",
@@ -705,6 +738,9 @@ async fn audit_security_auth_gc_backup_and_trash() {
                 .post(format!("{base}{path}"))
                 .json(&body.unwrap())
                 .bearer_auth(&bob_rad_token),
+            "DELETE" => http
+                .delete(format!("{base}{path}"))
+                .bearer_auth(&bob_rad_token),
             _ => http
                 .get(format!("{base}{path}"))
                 .bearer_auth(&bob_rad_token),
@@ -716,7 +752,7 @@ async fn audit_security_auth_gc_backup_and_trash() {
         );
     }
 
-    // 4. Private RID returns uniform 404 (not 403 existence oracle) for non-admin bob.
+    // 4. Private RID returns uniform 404 (or identical 200 [] on seeds) for non-admin bob.
     assert_eq!(
         http.get(format!("{base}/api/v1/radicle/repos/{priv_rid}"))
             .bearer_auth(&bob_rad_token)
@@ -726,14 +762,32 @@ async fn audit_security_auth_gc_backup_and_trash() {
             .status(),
         404
     );
+    let priv_seeds_resp = http
+        .get(format!("{base}/api/v1/veco/rad/repos/{priv_rid}/seeds"))
+        .bearer_auth(&bob_rad_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(priv_seeds_resp.status(), 200);
     assert_eq!(
-        http.get(format!("{base}/api/v1/veco/rad/repos/{priv_rid}/seeds"))
-            .bearer_auth(&bob_rad_token)
-            .send()
+        priv_seeds_resp.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!([])
+    );
+    let unknown_seeds_resp = http
+        .get(format!(
+            "{base}/api/v1/veco/rad/repos/rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5/seeds"
+        ))
+        .bearer_auth(&bob_rad_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_seeds_resp.status(), 200);
+    assert_eq!(
+        unknown_seeds_resp
+            .json::<serde_json::Value>()
             .await
-            .unwrap()
-            .status(),
-        404
+            .unwrap(),
+        serde_json::json!([])
     );
     assert_eq!(
         http.get(format!(
@@ -1414,4 +1468,223 @@ fn audit_cob_bridge_roundtrip_scope_preservation_and_specs() {
         .seed_external("rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5", None, false)
         .unwrap_err();
     assert!(err.to_string().contains("storage cap"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_round2_redaction_cache_privacy_disabled_web_and_bridge_integrity() {
+    use veco::auth::AuthService;
+    use veco::store::TokenScope;
+
+    let tmp = tempdir().unwrap();
+    let mut cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    cfg.radicle.allow_private_publish = true;
+    cfg.radicle.web.enabled = true;
+    cfg.radicle.web.public_read = true;
+    cfg.radicle.proxy = Some("127.0.0.1:9050".to_string());
+    cfg.radicle.default_seeds =
+        vec!["z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7@127.0.0.1:18776".to_string()];
+
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store.create_user("admin", None, None, true, false).unwrap();
+    store.create_user("bob", None, None, false, false).unwrap();
+    let auth = AuthService::new(store.clone());
+    let (admin_token, _) = auth
+        .create_token("admin", "admin-pat", vec![TokenScope::Admin], None)
+        .unwrap();
+    let (bob_token, _) = auth
+        .create_token("bob", "bob-pat", vec![TokenScope::RepoRead], None)
+        .unwrap();
+
+    let mgr = RepoManager::new(cfg.clone(), store.clone(), EventBus::default());
+    let pub_rp = RepoPath::parse("admin/r2-pub").unwrap();
+    let priv_rp = RepoPath::parse("admin/r2-priv").unwrap();
+    mgr.create_repo(&pub_rp, Some(false), Some("pub"), None)
+        .unwrap();
+    mgr.create_repo(&priv_rp, Some(true), Some("priv"), None)
+        .unwrap();
+    for rp in [&pub_rp, &priv_rp] {
+        write_file_in_bare_repo(
+            &rp.bare_disk_path(&cfg.repos_dir),
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "README.md".into(),
+                content: b"# r2\n".to_vec(),
+                message: "init".into(),
+                author: alice(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let rad = RadicleEngine::new(cfg.clone(), store.clone());
+    let pub_rid_str = rad.publish(&pub_rp).unwrap().rid.unwrap();
+    let pub_rid: RepoId = pub_rid_str.parse().unwrap();
+    let _priv_rid_str = rad.publish(&priv_rp).unwrap().rid.unwrap();
+    let local_nid = rad.nid().unwrap();
+
+    // 1. Re-seeding a previously blocked RID succeeds during sync.
+    {
+        let profile = ensure_profile(&cfg).unwrap();
+        let mut policies = profile.policies_mut().unwrap();
+        policies
+            .set_seed_policy(&pub_rid, radicle::node::policy::Policy::Block)
+            .unwrap();
+    }
+    rad.sync(&pub_rp).unwrap();
+    {
+        let profile = ensure_profile(&cfg).unwrap();
+        let policy = profile.policies().unwrap().seed_policy(&pub_rid).unwrap();
+        assert!(
+            matches!(
+                policy.policy,
+                radicle::node::policy::SeedingPolicy::Allow { .. }
+            ),
+            "sync must re-enable Allow policy when RID was previously blocked"
+        );
+    }
+
+    // 2. Corrupt COB bridge map returns an error instead of silently resetting.
+    let map_path = cfg
+        .radicle
+        .rad_home
+        .join("cobs")
+        .join(format!("veco-bridge-{}.json", pub_rid.canonical()));
+    if let Some(parent) = map_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let prev_map = std::fs::read(&map_path).ok();
+    std::fs::write(&map_path, b"{corrupt-json").unwrap();
+    let profile = ensure_profile(&cfg).unwrap();
+    let stored = profile.storage.repository(pub_rid).unwrap();
+    let bare = pub_rp.bare_disk_path(&cfg.repos_dir);
+    let local_did = Did::from(profile.public_key).to_string();
+    assert!(
+        cob_bridge::pull_from_heartwood(&bare, &stored, &local_did, &cfg.radicle.rad_home).is_err(),
+        "corrupt bridge map must fail loudly"
+    );
+    assert!(
+        !profile
+            .storage
+            .path_of(&pub_rid)
+            .join("FETCH_HEAD")
+            .exists(),
+        "RAD_HOME storage must not accumulate FETCH_HEAD"
+    );
+    match prev_map {
+        Some(bytes) => std::fs::write(&map_path, bytes).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(&map_path);
+        }
+    }
+
+    // Start HTTP server with web.enabled = true.
+    let state = AppState::try_new(cfg.clone(), store.clone(), EventBus::default()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = serve_tcp(state, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 3. GET /api/v1/veco/repo/{rp}/-/rad redacts admin fields for non-admin bob.
+    let repo_rad: serde_json::Value = http
+        .get(format!("{base}/api/v1/veco/repo/admin/r2-pub/-/rad"))
+        .bearer_auth(&bob_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for field in [
+        "rad_home",
+        "proxy",
+        "listen_addrs",
+        "storage_bytes",
+        "max_storage_bytes",
+    ] {
+        assert!(
+            repo_rad.get(field).is_none(),
+            "non-admin /-/rad must omit {field}, got {:?}",
+            repo_rad.get(field)
+        );
+    }
+    assert_eq!(repo_rad["seeds"], serde_json::json!([]));
+    assert_eq!(repo_rad["followed_peers"], 0);
+
+    // 4. GET /api/v1/nodes/{nid} redacts session & banned for non-admins.
+    let peer_resp: serde_json::Value = http
+        .get(format!("{base}/api/v1/nodes/{local_nid}"))
+        .bearer_auth(&bob_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(peer_resp["session"].is_null());
+    assert_eq!(peer_resp["banned"], false);
+
+    // 5. Admin list on /api/v1/radicle/repos must be private/no-store and must NOT emit ACAO: *.
+    let admin_list = http
+        .get(format!("{base}/api/v1/radicle/repos"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_list.status(), 200);
+    assert!(
+        admin_list
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("private") && v.contains("no-store"))
+    );
+    assert_ne!(
+        admin_list
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+
+    // 6. Trashing a published repo marks published = false in TrashEntry.
+    let trash_entry = mgr.trash_repo(&pub_rp, "admin").unwrap();
+    assert!(!trash_entry.repo.radicle.published);
+
+    server.abort();
+
+    // 7. When radicle.web.enabled = false, GET and OPTIONS return 404.
+    let mut cfg_off = cfg.clone();
+    cfg_off.radicle.web.enabled = false;
+    let state_off = AppState::try_new(cfg_off, store, EventBus::default()).unwrap();
+    let listener_off = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_off = listener_off.local_addr().unwrap();
+    let server_off = tokio::spawn(async move {
+        let _ = serve_tcp(state_off, listener_off).await;
+    });
+    let base_off = format!("http://{addr_off}");
+    assert_eq!(
+        http.get(format!("{base_off}/api/v1/radicle"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.request(
+            reqwest::Method::OPTIONS,
+            format!("{base_off}/api/v1/radicle")
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        404
+    );
+    server_off.abort();
 }

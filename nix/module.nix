@@ -1032,12 +1032,22 @@ in
         message = "services.veco secret file paths (*SecretFile, passphraseFile, sshKeyFile, environmentFile) must be absolute runtime paths outside /nix/store/.";
       }
       {
-        assertion = cfg.radicle.onion.mode != "proxy" || cfg.radicle.onion.address != null;
-        message = "services.veco.radicle.onion.address must be set when services.veco.radicle.onion.mode = \"proxy\".";
+        assertion = cfg.radicle.onion.mode != "proxy"
+          || (cfg.radicle.onion.address != null && builtins.stringLength (lib.trim cfg.radicle.onion.address) > 0);
+        message = "services.veco.radicle.onion.address must be a non-empty address when services.veco.radicle.onion.mode = \"proxy\".";
       }
       {
-        assertion = cfg.radicle.i2p.mode != "proxy" || cfg.radicle.i2p.address != null;
-        message = "services.veco.radicle.i2p.address must be set when services.veco.radicle.i2p.mode = \"proxy\".";
+        assertion = cfg.radicle.i2p.mode != "proxy"
+          || (cfg.radicle.i2p.address != null && builtins.stringLength (lib.trim cfg.radicle.i2p.address) > 0);
+        message = "services.veco.radicle.i2p.address must be a non-empty address when services.veco.radicle.i2p.mode = \"proxy\".";
+      }
+      {
+        assertion = cfg.radicle.limits.rateInboundFill == null || cfg.radicle.limits.rateInboundFill > 0;
+        message = "services.veco.radicle.limits.rateInboundFill must be > 0.";
+      }
+      {
+        assertion = cfg.radicle.limits.rateOutboundFill == null || cfg.radicle.limits.rateOutboundFill > 0;
+        message = "services.veco.radicle.limits.rateOutboundFill must be > 0.";
       }
     ];
 
@@ -1063,7 +1073,11 @@ in
           -p User=${lib.escapeShellArg cfg.user} -p Group=${lib.escapeShellArg cfg.group} \
           -p ReadWritePaths=${lib.escapeShellArg (toString cfg.stateDir)} \
           -p ReadWritePaths=${lib.escapeShellArg (toString cfg.reposDir)} \
+          ${lib.optionalString cfg.radicle.enable "-p ReadWritePaths=${lib.escapeShellArg (toString cfg.radicle.home)}"} \
+          ${lib.optionalString (cfg.environmentFile != null) "-p EnvironmentFile=${lib.escapeShellArg (toString cfg.environmentFile)}"} \
+          --setenv=PATH=${lib.escapeShellArg (lib.makeBinPath ([ pkgs.git pkgs.coreutils pkgs.sqlite ] ++ cfg.extraPackages))} \
           --setenv=VECO_SERVER_CONFIG=${lib.escapeShellArg "${configToml}"} \
+          ${lib.optionalString cfg.radicle.enable "--setenv=RAD_HOME=${lib.escapeShellArg (toString cfg.radicle.home)}"} \
           ${lib.concatMapStringsSep " " (c: "-p LoadCredential=${lib.escapeShellArg c}") (lib.mapAttrsToList (n: p: "${n}:${p}") cfg.credentials)} \
           -- ${cfg.package}/bin/veco admin "$@"
       '')

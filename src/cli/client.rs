@@ -1690,11 +1690,22 @@ impl RemoteClient {
             }
             RadAction::Nid => self.get_json("/api/v1/veco/rad/nid").await,
             RadAction::Delegates { repo, add, remove } => {
-                self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/rad/delegates"),
-                    &json!({ "add": add, "remove": remove }),
-                )
-                .await
+                if add.is_none() && remove.is_none() {
+                    let status = self
+                        .get_json(&format!("/api/v1/veco/repo/{repo}/-/rad"))
+                        .await?;
+                    Ok(status
+                        .get("repo")
+                        .and_then(|r| r.get("delegates"))
+                        .cloned()
+                        .unwrap_or_else(|| json!([])))
+                } else {
+                    self.post_json(
+                        &format!("/api/v1/veco/repo/{repo}/-/rad/delegates"),
+                        &json!({ "add": add, "remove": remove }),
+                    )
+                    .await
+                }
             }
             RadAction::Threshold { repo, threshold } => {
                 self.post_json(

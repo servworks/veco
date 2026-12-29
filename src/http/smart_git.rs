@@ -884,6 +884,19 @@ async fn handle_radicle_smart_git(
                     repo_grants: Some(_),
                     ..
                 }
+            )
+            || matches!(
+                ctx.principal,
+                Principal::User {
+                    token_scopes: Some(ref scopes),
+                    ..
+                } if !scopes.iter().any(|s| matches!(
+                    s,
+                    crate::store::TokenScope::Admin
+                        | crate::store::TokenScope::RepoRead
+                        | crate::store::TokenScope::RepoWrite
+                        | crate::store::TokenScope::RadicleAdmin
+                ))
             );
         if restricted && !is_admin {
             return (StatusCode::FORBIDDEN, "node-wide radicle read denied").into_response();
@@ -910,12 +923,10 @@ async fn handle_radicle_smart_git(
             let profile = crate::radicle::node::ensure_profile(&cfg)?;
             let storage_path = profile.storage.path_of(&rid);
             if !storage_path.exists() {
-                return Err(VecoError::NotFound(format!(
-                    "radicle repo not found: {rid}"
-                )));
+                return Err(VecoError::NotFound("radicle repo not found".into()));
             }
             let repo = radicle::storage::ReadStorage::repository(&profile.storage, rid)
-                .map_err(|e| VecoError::NotFound(format!("radicle repo not readable: {e}")))?;
+                .map_err(|_| VecoError::NotFound("radicle repo not found".into()))?;
             let doc = radicle::storage::ReadRepository::identity_doc(&repo)
                 .map_err(|e| VecoError::Radicle(format!("radicle identity doc unreadable: {e}")))?;
             Ok((storage_path, doc.is_public()))
@@ -925,7 +936,9 @@ async fn handle_radicle_smart_git(
 
     let (storage_dir, is_public) = match check_res {
         Ok(Ok(pair)) => pair,
-        Ok(Err(VecoError::NotFound(msg))) => return (StatusCode::NOT_FOUND, msg).into_response(),
+        Ok(Err(VecoError::NotFound(_))) => {
+            return (StatusCode::NOT_FOUND, "radicle repo not found").into_response();
+        }
         Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };

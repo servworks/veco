@@ -1939,15 +1939,19 @@ pub fn radicle_availability(
                     peers_by_nid
                         .entry(ns_nid.to_string())
                         .and_modify(|p| {
-                            p.replicated = true;
+                            if p.sync_status.as_deref() != Some("out_of_sync") {
+                                p.replicated = true;
+                            }
                         })
                         .or_insert_with(|| RadiclePeerInfo {
                             nid: ns_nid.to_string(),
                             address: None,
                             role: "replica".to_string(),
                             connected: is_conn,
-                            replicated: true,
-                            sync_status: Some("synced".to_string()),
+                            replicated: node_online,
+                            sync_status: Some(
+                                if node_online { "synced" } else { "unknown" }.to_string(),
+                            ),
                         });
                 }
             }

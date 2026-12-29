@@ -83,20 +83,29 @@ fn lock_file_path(rad_home: &Path, rid_canonical: &str) -> PathBuf {
         .join(format!(".veco-bridge-{rid_canonical}.lock"))
 }
 
-/// Removes the persisted bridge map and lock file for a repository on unpublish/unseed.
+/// Removes the persisted bridge map for a repository under its exclusive bridge lock.
 pub fn remove_bridge_map(rad_home: &Path, rid_canonical: &str) {
+    let lock_path = lock_file_path(rad_home, rid_canonical);
+    let _guard = if lock_path.parent().is_some_and(Path::exists) {
+        FileLock::exclusive(&lock_path).ok()
+    } else {
+        None
+    };
     let _ = fs::remove_file(map_file_path(rad_home, rid_canonical));
-    let _ = fs::remove_file(lock_file_path(rad_home, rid_canonical));
 }
 
-fn load_map(path: &Path) -> CobBridgeMap {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn load_map(path: &Path) -> Result<CobBridgeMap> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+            VecoError::Radicle(format!("corrupt cob bridge map '{}': {e}", path.display()))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CobBridgeMap::default()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn save_map(path: &Path, map: &CobBridgeMap) -> Result<()> {
+    use std::io::Write as _;
     let parent = path
         .parent()
         .ok_or_else(|| VecoError::Internal("invalid cob bridge map path".into()))?;
@@ -106,7 +115,10 @@ fn save_map(path: &Path, map: &CobBridgeMap) -> Result<()> {
         uuid::Uuid::new_v4().simple()
     ));
     let data = serde_json::to_vec_pretty(map)?;
-    fs::write(&tmp, data)?;
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(&data)?;
+    f.sync_all()?;
+    drop(f);
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -140,7 +152,13 @@ fn ensure_commit_in_storage(bare_dir: &Path, stored: &RadRepository, oid_hex: &s
         .env("LC_ALL", "C")
         .arg("--git-dir")
         .arg(stored.path())
-        .args(["fetch", "--quiet", "--no-tags"])
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+        ])
         .arg(bare_dir)
         .arg(oid_hex.trim())
         .status()
@@ -167,7 +185,7 @@ pub fn sync_to_heartwood(
     let _lock = FileLock::exclusive(&lock_path)?;
 
     let map_path = map_file_path(rad_home, &rid_canon);
-    let mut map = load_map(&map_path);
+    let mut map = load_map(&map_path)?;
     let report = CobBridgeReport {
         issues_pushed: sync_issues_to_heartwood(bare_dir, stored, signer, &mut map)?,
         patches_pushed: sync_patches_to_heartwood(bare_dir, stored, signer, &mut map)?,
@@ -630,7 +648,7 @@ pub fn pull_from_heartwood(
     let _lock = FileLock::exclusive(&lock_path)?;
 
     let map_path = map_file_path(rad_home, &rid_canon);
-    let mut map = load_map(&map_path);
+    let mut map = load_map(&map_path)?;
     let known_cob_ids: BTreeMap<String, String> = map
         .issues
         .iter()
@@ -701,8 +719,8 @@ pub fn pull_from_heartwood(
             continue;
         };
 
-        // Reconcile remote peer title/state/label edits on peer-authored issues.
-        if author_did != local_did {
+        // Reconcile remote title/state/label edits (including co-delegate edits).
+        {
             let peer_author = CommitAuthor {
                 name: author_did.clone(),
                 email: format!("{author_did}@radicle.local"),
@@ -731,14 +749,17 @@ pub fn pull_from_heartwood(
                     pulled += 1;
                 }
             }
-            if entry.labels != remote_labels {
+            let normalized_entry_labels: Vec<String> = to_labels(&entry.labels)
+                .into_iter()
+                .map(|l| l.to_string())
+                .collect();
+            if normalized_entry_labels != remote_labels {
                 let add: Vec<String> = remote_labels
                     .iter()
-                    .filter(|l| !entry.labels.contains(l))
+                    .filter(|l| !normalized_entry_labels.contains(l))
                     .cloned()
                     .collect();
-                let remove: Vec<String> = entry
-                    .labels
+                let remove: Vec<String> = normalized_entry_labels
                     .iter()
                     .filter(|l| !remote_labels.contains(l))
                     .cloned()
@@ -768,10 +789,19 @@ pub fn pull_from_heartwood(
                 name: comment_did.clone(),
                 email: format!("{comment_did}@radicle.local"),
             };
+            let before_ids: BTreeSet<String> = CobStore::get_issue(bare_dir, &veco_id)
+                .map(|i| i.comments.into_iter().map(|c| c.id).collect())
+                .unwrap_or_default();
             if let Ok(updated) =
                 CobStore::comment_issue(bare_dir, &veco_id, comment.body(), None, &peer_author)
             {
-                if let Some(last) = updated.comments.last() {
+                if let Some(added) = updated.comments.iter().find(|c| {
+                    !before_ids.contains(&c.id)
+                        && c.author == peer_author.name
+                        && c.body == comment.body()
+                }) {
+                    entry.synced_comments.insert(added.id.clone());
+                } else if let Some(last) = updated.comments.last() {
                     entry.synced_comments.insert(last.id.clone());
                 }
                 entry.pulled_comments.insert(cid_str);

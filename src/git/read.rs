@@ -565,6 +565,25 @@ pub fn list_tree(
 
 /// Reads a single blob on-demand with binary safety and no artificial size blanking.
 pub fn read_blob(bare_dir: &Path, rev: Option<&str>, file_path: &str) -> Result<BlobContent> {
+    read_blob_inner(bare_dir, rev, file_path, None)
+}
+
+/// Reads a single blob on-demand, rejecting blobs larger than `max_bytes` before loading their payload into memory.
+pub fn read_blob_with_limit(
+    bare_dir: &Path,
+    rev: Option<&str>,
+    file_path: &str,
+    max_bytes: usize,
+) -> Result<BlobContent> {
+    read_blob_inner(bare_dir, rev, file_path, Some(max_bytes))
+}
+
+fn read_blob_inner(
+    bare_dir: &Path,
+    rev: Option<&str>,
+    file_path: &str,
+    max_bytes: Option<usize>,
+) -> Result<BlobContent> {
     let repo = open_gix(bare_dir)?;
     let oid = resolve_commit_oid(&repo, rev)?
         .ok_or_else(|| VecoError::NotFound("repository is empty".to_string()))?;
@@ -591,6 +610,17 @@ pub fn read_blob(bare_dir: &Path, rev: Option<&str>, file_path: &str) -> Result<
             )));
         }
     };
+
+    if let Some(limit) = max_bytes {
+        let hdr = repo
+            .find_header(entry.oid())
+            .map_err(|e| VecoError::Git(format!("failed to read blob header: {e}")))?;
+        if hdr.size() > limit as u64 {
+            return Err(VecoError::InvalidInput(format!(
+                "blob exceeds maximum size of {limit} bytes"
+            )));
+        }
+    }
 
     let blob = entry
         .object()

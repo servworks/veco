@@ -2182,11 +2182,13 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
                 let rec = store
                     .get_repo_by_path(&rp)?
                     .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
-                rec.rid.or(rec.radicle.rid).ok_or_else(|| {
-                    VecoError::InvalidInput(format!(
-                        "repository '{rp}' is not published to Radicle"
-                    ))
-                })?
+                let Some(rid) = rec.rid.or(rec.radicle.rid) else {
+                    if json {
+                        println!("[]");
+                    }
+                    return Ok(());
+                };
+                rid
             };
             let list = rad.repo_seeds(&rid)?;
             if json {
@@ -2365,12 +2367,13 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
                     report.peer.as_deref().unwrap_or("-"),
                     report.updated_refs
                 );
-            } else {
-                println!(
+            }
+            if !report.ok {
+                return Err(VecoError::Radicle(format!(
                     "fetch failed for {}: {}",
                     report.rid,
                     report.error.as_deref().unwrap_or("unknown error")
-                );
+                )));
             }
             Ok(())
         }

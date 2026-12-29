@@ -2492,10 +2492,11 @@ async fn handle_repo(
                     )));
                 }
             }
-            if private && (rec.radicle.published || rec.radicle.rid.is_some() || rec.rid.is_some())
+            let visibility_changed = (private && !rec.private) || (public && rec.private);
+            if visibility_changed
+                && (rec.radicle.published || rec.radicle.rid.is_some() || rec.rid.is_some())
             {
-                let _ =
-                    crate::radicle::RadicleEngine::new(cfg.clone(), store.clone()).unpublish(&rp);
+                crate::radicle::RadicleEngine::new(cfg.clone(), store.clone()).unpublish(&rp)?;
             }
             let updated = store.update_repo(rec.uuid, |r| {
                 if let Some(ref d) = description {

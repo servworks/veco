@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use radicle::cob::Title;
@@ -36,7 +37,29 @@ use crate::error::{Result, VecoError};
 use crate::events::{EventBus, VecoEvent};
 use crate::path::RepoPath;
 use crate::radicle::node::{ensure_profile, load_signing_key};
-use crate::store::{RepoRecord, StateStore};
+use crate::store::{FileLock, RepoRecord, StateStore};
+
+const METRICS_CACHE_TTL: Duration = Duration::from_secs(15);
+const RID_VISIBILITY_CACHE_TTL: Duration = Duration::from_secs(5);
+
+type MetricsCache = Mutex<BTreeMap<PathBuf, (Instant, RadicleMetricsSummary)>>;
+type RidVisibilityCache = Mutex<BTreeMap<(PathBuf, RepoId), (Instant, bool)>>;
+
+static METRICS_CACHE: OnceLock<MetricsCache> = OnceLock::new();
+static RID_VISIBILITY_CACHE: OnceLock<RidVisibilityCache> = OnceLock::new();
+
+fn sync_lock_for_rid(rad_home: &Path, rid: RepoId) -> Result<FileLock> {
+    std::fs::create_dir_all(rad_home)?;
+    FileLock::exclusive(&rad_home.join(format!(".veco-sync-{}.lock", rid.canonical())))
+}
+
+fn invalidate_rid_visibility_cache(rad_home: &Path, rid: RepoId) {
+    if let Some(cache) = RID_VISIBILITY_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.remove(&(rad_home.to_path_buf(), rid));
+    }
+}
 
 /// Global or per-repository Radicle status snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,10 +500,14 @@ impl RadicleEngine {
         } else {
             Vec::new()
         };
-        let storage_bytes: u64 = all_seeded.iter().map(|r| r.disk_bytes).sum();
+        let storage_bytes: u64 = if is_admin {
+            all_seeded.iter().map(|r| r.disk_bytes).sum()
+        } else {
+            0
+        };
         let visible_seeded: Vec<&RadicleSeededRepo> = all_seeded
             .iter()
-            .filter(|r| is_admin || r.visibility != "private")
+            .filter(|r| r.policy != "block" && (is_admin || r.visibility != "private"))
             .collect();
         let seeded_repos = visible_seeded.len();
         let external_seeded_repos = visible_seeded
@@ -488,24 +515,35 @@ impl RadicleEngine {
             .filter(|r| r.kind == "external_seeded")
             .count();
 
-        let followed_peers = if self.config.radicle.enabled {
+        let followed_peers = if is_admin && self.config.radicle.enabled {
             self.list_followed_peers()
                 .map(|v| v.iter().filter(|f| f.policy == "allow").count())
                 .unwrap_or(0)
         } else {
             0
         };
-        let max_storage_bytes = self
-            .config
-            .radicle
-            .max_storage_mb
-            .map(|mb| mb.saturating_mul(1024 * 1024));
+        let max_storage_bytes = if is_admin {
+            self.config
+                .radicle
+                .max_storage_mb
+                .map(|mb| mb.saturating_mul(1024 * 1024))
+        } else {
+            None
+        };
         let routing_entries = profile
             .as_ref()
             .and_then(|p| p.routing().ok())
-            .and_then(|r| r.len().ok())
+            .map(|r| {
+                if is_admin {
+                    r.len().unwrap_or(0)
+                } else {
+                    r.entries()
+                        .map(|iter| iter.filter(|(rid, _)| self.is_rid_public(*rid)).count())
+                        .unwrap_or(0)
+                }
+            })
             .unwrap_or(0);
-        let listen_addrs = if self.config.radicle.enabled && node_online {
+        let listen_addrs = if is_admin && self.config.radicle.enabled && node_online {
             Node::new(self.control_socket_path())
                 .listen_addrs()
                 .map(|addrs| addrs.into_iter().map(|a| a.to_string()).collect())
@@ -516,10 +554,18 @@ impl RadicleEngine {
 
         Ok(RadicleStatus {
             enabled: self.config.radicle.enabled,
-            rad_home: self.config.radicle.rad_home.clone(),
+            rad_home: if is_admin {
+                self.config.radicle.rad_home.clone()
+            } else {
+                PathBuf::new()
+            },
             nid,
             node_online,
-            seeds: self.config.radicle.default_seeds.clone(),
+            seeds: if is_admin {
+                self.config.radicle.default_seeds.clone()
+            } else {
+                Vec::new()
+            },
             repo,
             seeding_policy: match self.config.radicle.seeding_policy {
                 RadicleSeedingPolicy::Block => "block".to_string(),
@@ -537,7 +583,11 @@ impl RadicleEngine {
             },
             onion_mode: address_mode_label(self.config.radicle.onion.mode).to_string(),
             i2p_mode: address_mode_label(self.config.radicle.i2p.mode).to_string(),
-            proxy: self.config.radicle.proxy.clone(),
+            proxy: if is_admin {
+                self.config.radicle.proxy.clone()
+            } else {
+                None
+            },
             connected_peers,
             inbound_peers,
             outbound_peers,
@@ -552,10 +602,18 @@ impl RadicleEngine {
         })
     }
 
-    /// Collects lightweight Prometheus counters for Radicle without duplicate storage scans.
+    /// Collects lightweight Prometheus counters for Radicle with a short cache to avoid repeated storage walks.
     pub fn metrics_summary(&self) -> RadicleMetricsSummary {
         if !self.config.radicle.enabled {
             return RadicleMetricsSummary::default();
+        }
+        let cache = METRICS_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let cache_key = self.config.radicle.rad_home.clone();
+        if let Ok(guard) = cache.lock()
+            && let Some((ts, cached)) = guard.get(&cache_key)
+            && ts.elapsed() < METRICS_CACHE_TTL
+        {
+            return cached.clone();
         }
         let node_online = self.node_online();
         let sessions = if node_online {
@@ -572,18 +630,20 @@ impl RadicleEngine {
             .filter(|s| s.connected && s.link == "outbound")
             .count();
         let seeded = self.list_seeded_repos().unwrap_or_default();
-        let external_seeded_repos = seeded
+        let active: Vec<&RadicleSeededRepo> =
+            seeded.iter().filter(|r| r.policy != "block").collect();
+        let external_seeded_repos = active
             .iter()
             .filter(|r| r.kind == "external_seeded")
             .count();
-        let local_seeded_repos = seeded.len().saturating_sub(external_seeded_repos);
+        let local_seeded_repos = active.len().saturating_sub(external_seeded_repos);
         let storage_bytes: u64 = seeded.iter().map(|r| r.disk_bytes).sum();
         let routing_entries = ensure_profile(&self.config)
             .ok()
             .and_then(|p| p.routing().ok())
             .and_then(|r| r.len().ok())
             .unwrap_or(0);
-        RadicleMetricsSummary {
+        let summary = RadicleMetricsSummary {
             node_online,
             inbound_peers,
             outbound_peers,
@@ -591,10 +651,14 @@ impl RadicleEngine {
             external_seeded_repos,
             storage_bytes,
             routing_entries,
+        };
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(cache_key, (Instant::now(), summary.clone()));
         }
+        summary
     }
 
-    /// Returns `true` unless `rid` corresponds to a locally stored or hosted private repository.
+    /// Returns `true` unless `rid` corresponds to a locally stored, hosted, or trashed private repository.
     pub(crate) fn is_rid_public(&self, rid: RepoId) -> bool {
         if let Ok(profile) = ensure_profile(&self.config)
             && profile.storage.path_of(&rid).exists()
@@ -615,7 +679,35 @@ impl RadicleEngine {
         {
             return !rec.private;
         }
+        if let Ok(trashed) = self.store.list_trash()
+            && let Some(entry) = trashed.into_iter().find(|e| {
+                e.repo.rid.as_deref() == Some(rid_str.as_str())
+                    || e.repo.radicle.rid.as_deref() == Some(rid_str.as_str())
+            })
+        {
+            return !entry.repo.private;
+        }
         true
+    }
+
+    /// Cached variant of `is_rid_public` for high-frequency SSE event filtering.
+    pub(crate) fn is_rid_public_cached(&self, rid: RepoId) -> bool {
+        let cache = RID_VISIBILITY_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let key = (self.config.radicle.rad_home.clone(), rid);
+        if let Ok(guard) = cache.lock()
+            && let Some((ts, vis)) = guard.get(&key)
+            && ts.elapsed() < RID_VISIBILITY_CACHE_TTL
+        {
+            return *vis;
+        }
+        let vis = self.is_rid_public(rid);
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 2048 {
+                guard.retain(|_, (ts, _)| ts.elapsed() < RID_VISIBILITY_CACHE_TTL);
+            }
+            guard.insert(key, (Instant::now(), vis));
+        }
+        vis
     }
 
     /// Computes total disk usage of `RAD_HOME/storage` in bytes.
@@ -878,6 +970,15 @@ impl RadicleEngine {
 
         let eff_scope = scope.unwrap_or_else(|| self.config.radicle.seeding_scope.into());
         let mut node = Node::new(self.control_socket_path());
+        if profile.policies().ok().is_some_and(|p| {
+            p.seed_policies().ok().is_some_and(|iter| {
+                iter.flatten()
+                    .any(|e| e.rid == rid && matches!(e.policy, SeedingPolicy::Block))
+            })
+        }) && let Ok(mut policies) = profile.policies_mut()
+        {
+            let _ = policies.set_seed_policy(&rid, RadPolicy::Allow);
+        }
         profile
             .seed(rid, eff_scope, &mut node)
             .map_err(|e| VecoError::Radicle(format!("failed to seed {rid}: {e}")))?;
@@ -1180,9 +1281,7 @@ impl RadicleEngine {
             VecoError::InvalidInput(format!("invalid Radicle RID '{rid_raw}': {e}"))
         })?;
         if !is_admin && !self.is_rid_public(rid) {
-            return Err(VecoError::NotFound(format!(
-                "radicle repository not found: {rid}"
-            )));
+            return Ok(Vec::new());
         }
         let profile = ensure_profile(&self.config)?;
         let db = profile.home.database(profile.config.node.database).ok();
@@ -1373,8 +1472,13 @@ impl RadicleEngine {
         Ok(rids)
     }
 
-    /// Returns address-book and session metadata for a peer Node ID.
+    /// Returns address-book and session metadata for a peer Node ID (admin view).
     pub fn peer_node_info(&self, nid_raw: &str) -> Result<serde_json::Value> {
+        self.peer_node_info_for(nid_raw, true)
+    }
+
+    /// Returns address-book metadata for a peer Node ID, redacting private fields for non-admins.
+    pub fn peer_node_info_for(&self, nid_raw: &str, is_admin: bool) -> Result<serde_json::Value> {
         if !self.config.radicle.enabled {
             return Err(VecoError::InvalidInput(
                 "radicle integration is disabled".into(),
@@ -1389,13 +1493,21 @@ impl RadicleEngine {
         let node_info = AddressStore::get(&db, &nid)
             .map_err(|e| VecoError::Radicle(format!("failed to read peer info: {e}")))?;
         let inventory_count = RoutingStore::get_inventory(&db, &nid)
-            .map(|s| s.len())
+            .map(|s| {
+                s.into_iter()
+                    .filter(|rid| is_admin || self.is_rid_public(*rid))
+                    .count()
+            })
             .unwrap_or(0);
-        let session = Node::new(self.control_socket_path())
-            .session(nid)
-            .ok()
-            .flatten()
-            .map(session_to_view);
+        let session = if is_admin {
+            Node::new(self.control_socket_path())
+                .session(nid)
+                .ok()
+                .flatten()
+                .map(session_to_view)
+        } else {
+            None
+        };
 
         match node_info {
             Some(info) => Ok(serde_json::json!({
@@ -1406,7 +1518,7 @@ impl RadicleEngine {
                 "features": info.features.to_string(),
                 "addrs": info.addrs.iter().map(|a| a.addr.to_string()).collect::<Vec<_>>(),
                 "timestamp": info.timestamp.to_local_time().as_secs(),
-                "banned": info.banned,
+                "banned": if is_admin { info.banned } else { false },
                 "inventory_count": inventory_count,
                 "session": session,
             })),
@@ -1785,7 +1897,7 @@ impl RadicleEngine {
         )?;
         let bare_dir = target_path.bare_disk_path(&self.config.repos_dir);
 
-        let fetch_result = (|| -> Result<()> {
+        let fetch_result = (|| -> Result<String> {
             for spec in ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"] {
                 run_import_git_fetch(&bare_dir, &storage_dir, spec)?;
             }
@@ -1833,19 +1945,41 @@ impl RadicleEngine {
             } else {
                 desired_head
             };
-            let _ = Command::new("git")
+            let head_out = Command::new("git")
                 .env("LC_ALL", "C")
                 .arg("--git-dir")
                 .arg(&bare_dir)
                 .args(["symbolic-ref", "HEAD", &chosen_head])
-                .status();
-            Ok(())
+                .output()?;
+            if !head_out.status.success() {
+                return Err(VecoError::Radicle(format!(
+                    "failed to set imported HEAD to {chosen_head}: {}",
+                    String::from_utf8_lossy(&head_out.stderr).trim()
+                )));
+            }
+            Ok(chosen_head)
         })();
 
-        if let Err(err) = fetch_result {
-            let _ = std::fs::remove_dir_all(&bare_dir);
-            let _ = self.store.delete_repo_meta(rec.uuid);
-            return Err(err);
+        let chosen_head = match fetch_result {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = self.store.delete_repo_meta(rec.uuid);
+                let _ = std::fs::remove_dir_all(&bare_dir);
+                return Err(err);
+            }
+        };
+
+        let chosen_branch = chosen_head
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&default_branch)
+            .to_string();
+        if chosen_branch != rec.default_branch
+            && let Ok(updated) = self.store.update_repo_silent(rec.uuid, |r| {
+                r.default_branch = chosen_branch.clone();
+                Ok(())
+            })
+        {
+            return Ok(updated);
         }
 
         Ok(rec)
@@ -1943,8 +2077,17 @@ impl RadicleEngine {
             }
             Ok(())
         })?;
+        invalidate_rid_visibility_cache(&self.config.radicle.rad_home, rid);
 
-        let _ = self.sync_with_options(&parent, scope, false)?;
+        if let Err(err) = self.sync_with_options(&parent, scope, false) {
+            let _ = self.store.update_repo(updated.uuid, |r| {
+                r.radicle.published = false;
+                r.radicle.private_federation = false;
+                Ok(())
+            });
+            invalidate_rid_visibility_cache(&self.config.radicle.rad_home, rid);
+            return Err(err);
+        }
         self.store
             .get_repo_by_uuid(updated.uuid)?
             .ok_or_else(|| VecoError::Internal("repo vanished after publish".into()))
@@ -1958,17 +2101,26 @@ impl RadicleEngine {
             .get_repo_by_path(&parent)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
 
+        let updated = self.store.update_repo(rec.uuid, |r| {
+            r.radicle.published = false;
+            r.radicle.private_federation = false;
+            Ok(())
+        })?;
+
         if let Some(rid) = rec
             .rid
             .as_deref()
             .or(rec.radicle.rid.as_deref())
             .and_then(|s| RepoId::from_str(s).ok())
         {
-            if self.config.radicle.enabled
+            let _lock = sync_lock_for_rid(&self.config.radicle.rad_home, rid)?;
+            if self.config.radicle.rad_home.exists()
                 && let Ok(profile) = ensure_profile(&self.config)
             {
                 let mut node = Node::new(profile.home.node().join("control.sock"));
-                let _ = profile.unseed(rid, &mut node);
+                if let Err(err) = profile.unseed(rid, &mut node) {
+                    tracing::warn!(rid = %rid, error = %err, "failed to unseed repository policy during unpublish");
+                }
                 let _ = profile.storage.clean(rid);
                 let storage_dir = profile.storage.path_of(&rid);
                 if storage_dir.exists() {
@@ -1989,13 +2141,10 @@ impl RadicleEngine {
                 &self.config.radicle.rad_home,
                 &rid.canonical(),
             );
+            invalidate_rid_visibility_cache(&self.config.radicle.rad_home, rid);
         }
 
-        self.store.update_repo(rec.uuid, |r| {
-            r.radicle.published = false;
-            r.radicle.private_federation = false;
-            Ok(())
-        })
+        Ok(updated)
     }
 
     /// Synchronizes branches, tags, and native COBs between the bare repo and signed `RAD_HOME/storage/<rid>`.
@@ -2020,7 +2169,9 @@ impl RadicleEngine {
             .store
             .get_repo_by_path(&parent)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
-        if rec.private && !self.config.radicle.allow_private_publish {
+        if rec.private
+            && !(self.config.radicle.allow_private_publish && rec.radicle.private_federation)
+        {
             return Err(VecoError::Forbidden(
                 "private repositories cannot be synced to Radicle".into(),
             ));
@@ -2037,6 +2188,7 @@ impl RadicleEngine {
         let rid = RepoId::from_str(&rid_str)
             .map_err(|e| VecoError::Radicle(format!("invalid Radicle RepoId '{rid_str}': {e}")))?;
 
+        let _lock = sync_lock_for_rid(&self.config.radicle.rad_home, rid)?;
         let profile = ensure_profile(&self.config)?;
         let signer = load_signing_key(&self.config, &profile)?;
         let nid_str = profile.public_key.to_string();
@@ -2051,6 +2203,14 @@ impl RadicleEngine {
             .storage
             .repository_mut(rid)
             .map_err(|e| VecoError::Radicle(format!("failed to open Radicle repository: {e}")))?;
+        let doc = stored
+            .identity_doc()
+            .map_err(|e| VecoError::Radicle(format!("failed to read identity doc: {e}")))?;
+        if doc.is_public() != !rec.private {
+            return Err(VecoError::InvalidInput(format!(
+                "Radicle storage visibility for {rid} does not match repository visibility; unpublish and republish"
+            )));
+        }
         let bare_dir = parent.bare_disk_path(&self.config.repos_dir);
 
         let push_ok = push_refs_to_namespace(&bare_dir, stored.path(), &nid_str)?;
@@ -2070,54 +2230,75 @@ impl RadicleEngine {
         let mut announced = false;
         if rec.radicle.published {
             let mut node = Node::new(profile.home.node().join("control.sock"));
-            let has_explicit_policy = profile.policies().ok().is_some_and(|p| {
-                p.seed_policies()
-                    .ok()
-                    .is_some_and(|iter| iter.flatten().any(|e| e.rid == rid))
-            });
+            let (has_allow_policy, has_block_policy) = profile
+                .policies()
+                .ok()
+                .map(|p| {
+                    let mut allow = false;
+                    let mut blocked = false;
+                    if let Ok(iter) = p.seed_policies() {
+                        for e in iter.flatten() {
+                            if e.rid == rid {
+                                match e.policy {
+                                    SeedingPolicy::Allow { .. } => allow = true,
+                                    SeedingPolicy::Block => blocked = true,
+                                }
+                            }
+                        }
+                    }
+                    (allow, blocked)
+                })
+                .unwrap_or((false, false));
+            if has_block_policy && let Ok(mut policies) = profile.policies_mut() {
+                let _ = policies.set_seed_policy(&rid, RadPolicy::Allow);
+            }
             if let Some(explicit_scope) = scope {
                 let _ = profile.seed(rid, explicit_scope, &mut node);
-            } else if !has_explicit_policy {
+            } else if !has_allow_policy {
                 let _ = profile.seed(rid, Scope::All, &mut node);
             }
             let _ = profile.add_inventory(rid, &mut node);
             if node.is_running() {
                 if confirm_announce {
-                    let timeout = Duration::from_secs(
-                        self.config
-                            .radicle
-                            .limits
-                            .fetch_timeout_secs
-                            .unwrap_or(15)
-                            .min(60),
-                    );
-                    if let Ok(seeds) = node.seeds_for(rid, [profile.public_key]) {
-                        let synced: BTreeSet<NodeId> = seeds
-                            .iter()
-                            .filter(|s| s.is_synced())
-                            .map(|s| s.nid)
-                            .collect();
-                        let unsynced: BTreeSet<NodeId> = seeds
-                            .iter()
-                            .filter(|s| !s.is_synced())
-                            .map(|s| s.nid)
-                            .collect();
-                        let target = radicle::node::sync::AnnouncerConfig::public(
-                            profile.public_key,
-                            radicle::node::sync::ReplicationFactor::default(),
-                            BTreeSet::new(),
-                            synced,
-                            unsynced,
+                    if !rec.private {
+                        let timeout = Duration::from_secs(
+                            self.config
+                                .radicle
+                                .limits
+                                .fetch_timeout_secs
+                                .unwrap_or(15)
+                                .min(60),
                         );
-                        if let Ok(announcer) = radicle::node::sync::Announcer::new(target) {
-                            announced = node
-                                .announce(rid, [profile.public_key], timeout, announcer, |_, _| {})
-                                .is_ok();
-                        } else {
-                            announced = node.announce_refs_for(rid, [profile.public_key]).is_ok();
+                        if let Ok(seeds) = node.seeds_for(rid, [profile.public_key]) {
+                            let synced: BTreeSet<NodeId> = seeds
+                                .iter()
+                                .filter(|s| s.is_synced())
+                                .map(|s| s.nid)
+                                .collect();
+                            let unsynced: BTreeSet<NodeId> = seeds
+                                .iter()
+                                .filter(|s| !s.is_synced())
+                                .map(|s| s.nid)
+                                .collect();
+                            let target = radicle::node::sync::AnnouncerConfig::public(
+                                profile.public_key,
+                                radicle::node::sync::ReplicationFactor::default(),
+                                BTreeSet::new(),
+                                synced,
+                                unsynced,
+                            );
+                            if let Ok(announcer) = radicle::node::sync::Announcer::new(target) {
+                                announced = node
+                                    .announce(
+                                        rid,
+                                        [profile.public_key],
+                                        timeout,
+                                        announcer,
+                                        |_, _| {},
+                                    )
+                                    .is_ok();
+                            }
                         }
-                    } else {
-                        announced = node.announce_refs_for(rid, [profile.public_key]).is_ok();
                     }
                 } else {
                     announced = node.announce_refs_for(rid, [profile.public_key]).is_ok();
@@ -2267,7 +2448,10 @@ impl RadicleEngine {
         let Some(rec) = self.store.get_repo_by_path(&parent)? else {
             return Ok(());
         };
-        if !rec.radicle.published || (rec.private && !self.config.radicle.allow_private_publish) {
+        if !rec.radicle.published
+            || (rec.private
+                && !(self.config.radicle.allow_private_publish && rec.radicle.private_federation))
+        {
             return Ok(());
         }
         let Some(rid) = rec
@@ -2278,6 +2462,7 @@ impl RadicleEngine {
         else {
             return Ok(());
         };
+        let _lock = sync_lock_for_rid(&self.config.radicle.rad_home, rid)?;
         let profile = ensure_profile(&self.config)?;
         if !profile.storage.path_of(&rid).exists() {
             return Ok(());
@@ -2289,6 +2474,9 @@ impl RadicleEngine {
             .map_err(|e| VecoError::Radicle(format!("failed to open Radicle repository: {e}")))?;
         let mut identity = Identity::load_mut(&stored, &signer)
             .map_err(|e| VecoError::Radicle(format!("failed to load Radicle identity COB: {e}")))?;
+        if identity.doc().is_public() != !rec.private {
+            return Ok(());
+        }
         let proj_name = ProjectName::try_from(parent.name().as_str().to_string())
             .map_err(|e| VecoError::Radicle(format!("invalid Radicle project name: {e}")))?;
         let branch_name = BranchName::try_from(rec.default_branch.as_str())
@@ -2360,12 +2548,14 @@ impl RadicleEngine {
                     && let Ok(rp) = RepoPath::parse(&rec.path)
                 {
                     let eng = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(err) = eng.sync(&rp) {
-                            tracing::warn!(repo = %rp, error = %err, "automatic radicle sync failed");
-                        }
-                    })
-                    .await;
+                    tokio::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(err) = eng.sync(&rp) {
+                                tracing::warn!(repo = %rp, error = %err, "automatic radicle sync failed");
+                            }
+                        })
+                        .await;
+                    });
                 }
             }
         })
@@ -2377,9 +2567,12 @@ impl RadicleEngine {
             if !self.config.radicle.enabled || !self.config.radicle.node_enabled {
                 return;
             }
+            let rt_handle = tokio::runtime::Handle::current();
             loop {
+                let started = Instant::now();
                 let eng = self.clone();
                 let bus_cl = bus.clone();
+                let handle = rt_handle.clone();
                 let res = tokio::task::spawn_blocking(move || -> bool {
                     let sock = eng.control_socket_path();
                     if !sock.exists() {
@@ -2409,47 +2602,55 @@ impl RadicleEngine {
                                     remote: Some(remote.to_string()),
                                     detail: format!("fetched {} refs", updated.len()),
                                 });
-                                if let Ok(repos) = eng.store.list_repos() {
-                                    for rec in repos {
-                                        let matches = rec.radicle.published
-                                            && (!rec.private
-                                                || (eng.config.radicle.allow_private_publish
-                                                    && rec.radicle.private_federation))
-                                            && (rec.rid.as_deref() == Some(rid_str.as_str())
-                                                || rec.radicle.rid.as_deref()
-                                                    == Some(rid_str.as_str()));
-                                        if matches {
-                                            let _ = eng.store.update_repo_silent(rec.uuid, |r| {
-                                                r.radicle.last_sync_at = Some(Utc::now());
-                                                Ok(())
-                                            });
-                                            if let Ok(rp) = RepoPath::parse(&rec.path)
-                                                && let Ok(profile) = ensure_profile(&eng.config)
-                                                && let Ok(stored) = profile.storage.repository(rid)
-                                            {
-                                                let bare = rp
-                                                    .parent_repo()
-                                                    .bare_disk_path(&eng.config.repos_dir);
-                                                let local_did =
-                                                    Did::from(profile.public_key).to_string();
-                                                if let Err(err) =
-                                                    crate::radicle::cob_bridge::pull_from_heartwood(
-                                                        &bare,
-                                                        &stored,
-                                                        &local_did,
-                                                        &eng.config.radicle.rad_home,
-                                                    )
+                                let pull_eng = eng.clone();
+                                handle.spawn_blocking(move || {
+                                    if let Ok(repos) = pull_eng.store.list_repos() {
+                                        for rec in repos {
+                                            let matches = rec.radicle.published
+                                                && (!rec.private
+                                                    || (pull_eng.config.radicle.allow_private_publish
+                                                        && rec.radicle.private_federation))
+                                                && (rec.rid.as_deref() == Some(rid_str.as_str())
+                                                    || rec.radicle.rid.as_deref()
+                                                        == Some(rid_str.as_str()));
+                                            if matches {
+                                                let _ = pull_eng.store.update_repo_silent(
+                                                    rec.uuid,
+                                                    |r| {
+                                                        r.radicle.last_sync_at = Some(Utc::now());
+                                                        Ok(())
+                                                    },
+                                                );
+                                                if let Ok(rp) = RepoPath::parse(&rec.path)
+                                                    && let Ok(profile) =
+                                                        ensure_profile(&pull_eng.config)
+                                                    && let Ok(stored) =
+                                                        profile.storage.repository(rid)
                                                 {
-                                                    tracing::warn!(
-                                                        rid = %rid_str,
-                                                        error = %err,
-                                                        "radicle COB bridge pull failed"
-                                                    );
+                                                    let bare = rp
+                                                        .parent_repo()
+                                                        .bare_disk_path(&pull_eng.config.repos_dir);
+                                                    let local_did =
+                                                        Did::from(profile.public_key).to_string();
+                                                    if let Err(err) =
+                                                        crate::radicle::cob_bridge::pull_from_heartwood(
+                                                            &bare,
+                                                            &stored,
+                                                            &local_did,
+                                                            &pull_eng.config.radicle.rad_home,
+                                                        )
+                                                    {
+                                                        tracing::warn!(
+                                                            rid = %rid_str,
+                                                            error = %err,
+                                                            "radicle COB bridge pull failed"
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
+                                });
                             }
                             Ok(NodeEvent::RefsSynced { remote, rid, at }) => {
                                 bus_cl.publish(VecoEvent::Radicle {
@@ -2502,7 +2703,11 @@ impl RadicleEngine {
                             Ok(_) => {}
                             Err(err) => {
                                 let msg = err.to_string().to_ascii_lowercase();
-                                if msg.contains("timed out") || msg.contains("would block") {
+                                if msg.contains("timed out")
+                                    || msg.contains("would block")
+                                    || msg.contains("temporarily unavailable")
+                                    || msg.contains("os error 11")
+                                {
                                     return true;
                                 }
                                 tracing::debug!(error = %err, "radicle P2P event stream ended");
@@ -2514,7 +2719,12 @@ impl RadicleEngine {
                 })
                 .await;
                 match res {
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        if started.elapsed() < Duration::from_secs(5) {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        continue;
+                    }
                     Ok(false) => tokio::time::sleep(Duration::from_secs(5)).await,
                     Err(_) => break,
                 }
@@ -2660,14 +2870,31 @@ fn update_all_canonical_refs(stored: &RadRepository) -> Result<()> {
     Ok(())
 }
 
-fn glob_matches(pattern: &str, text: &str) -> bool {
-    if let Some((prefix, suffix)) = pattern.split_once('*') {
-        text.starts_with(prefix)
-            && text.ends_with(suffix)
-            && text.len() >= prefix.len() + suffix.len()
-    } else {
-        pattern == text
+pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
     }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn run_import_git_fetch(bare_dir: &Path, storage_dir: &Path, spec: &str) -> Result<()> {
@@ -2853,4 +3080,21 @@ pub(crate) fn dir_size_bytes(path: &Path) -> u64 {
         total = total.saturating_add(dir_size_bytes(&entry.path()));
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_matches;
+
+    #[test]
+    fn glob_matches_supports_multi_wildcard_patterns() {
+        assert!(glob_matches("refs/heads/*", "refs/heads/main"));
+        assert!(glob_matches(
+            "refs/heads/*/release/*",
+            "refs/heads/team/release/v1"
+        ));
+        assert!(glob_matches("a*b*c", "axxxbyyyc"));
+        assert!(!glob_matches("refs/heads/*/release/*", "refs/tags/v1"));
+        assert!(!glob_matches("a*b*c", "axxxbyyy"));
+    }
 }

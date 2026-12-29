@@ -64,8 +64,7 @@ impl EmbeddedRadicleNode {
         let profile = ensure_profile(cfg)?;
         let signing_key = load_signing_key(cfg, &profile)?;
 
-        let mut node_cfg = profile.config.node.clone();
-        node_cfg.alias = resolve_alias(cfg);
+        let mut node_cfg = radicle::node::Config::new(resolve_alias(cfg));
         node_cfg.network = network;
         node_cfg.seeding_policy = match cfg.radicle.seeding_policy {
             RadicleSeedingPolicy::Block => DefaultSeedingPolicy::Block,
@@ -244,6 +243,9 @@ impl Drop for EmbeddedRadicleNode {
 
 /// Ensures a valid Radicle profile, Ed25519 keystore, and storage exist under `cfg.radicle.rad_home`.
 pub fn ensure_profile(cfg: &VecoConfig) -> Result<Profile> {
+    fs::create_dir_all(&cfg.radicle.rad_home)?;
+    let _init_lock =
+        crate::store::FileLock::exclusive(&cfg.radicle.rad_home.join(".veco-profile.lock"))?;
     let home = Home::new(&cfg.radicle.rad_home)
         .map_err(|e| VecoError::Radicle(format!("failed to open RAD_HOME: {e}")))?;
     let keystore = Keystore::new(&home.keys());
@@ -310,9 +312,12 @@ fn load_passphrase(cfg: &VecoConfig) -> Result<Option<Passphrase>> {
                 resolved.display()
             ))
         })?;
-        let trimmed = raw.trim().to_string();
+        let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
         if trimmed.is_empty() {
-            return Ok(None);
+            return Err(VecoError::InvalidInput(format!(
+                "radicle passphrase file '{}' is empty",
+                resolved.display()
+            )));
         }
         return Ok(Some(Passphrase::from(trimmed)));
     }

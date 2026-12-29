@@ -518,14 +518,14 @@ impl RepoManager {
     /// Soft-deletes a repository into `state_dir/trash/`, revoking its deploy keys.
     pub fn trash_repo(&self, repo_path: &RepoPath, deleted_by: &str) -> Result<TrashEntry> {
         let parent = repo_path.parent_repo();
-        let rec = self
+        let mut rec = self
             .store
             .get_repo_by_path(&parent)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
 
         if rec.radicle.published || rec.rid.is_some() || rec.radicle.rid.is_some() {
             let rad = crate::radicle::RadicleEngine::new(self.config.clone(), self.store.clone());
-            let _ = rad.unpublish(&parent);
+            rec = rad.unpublish(&parent)?;
         }
 
         let now = Utc::now();

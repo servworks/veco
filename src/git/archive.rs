@@ -177,6 +177,17 @@ fn collect_archive_files(
     for item in tree.iter() {
         let entry = item.map_err(|e| VecoError::Git(e.to_string()))?;
         let name = entry.filename().to_str_lossy();
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return Err(VecoError::InvalidInput(format!(
+                "archive contains unsafe tree entry name: {name:?}"
+            )));
+        }
         let full = if prefix.is_empty() {
             name.into_owned()
         } else {

@@ -370,6 +370,10 @@ fn run_radicle_git_maint_op(
             continue;
         }
         let out = Command::new("git")
+            .env_remove("VECO_PROXY_SECRET")
+            .env_remove("VECO_CAST_TOKEN")
+            .env_remove("VECO_MUROS_TOKEN")
+            .env_remove("VECO_LFS_TOKEN")
             .arg("--git-dir")
             .arg(&repo_dir)
             .args(git_args)
@@ -542,14 +546,32 @@ pub fn create_verified_backup(cfg: &VecoConfig, output: &Path) -> Result<BackupR
         let mut tar = tar::Builder::new(encoder);
         tar.follow_symlinks(false);
 
+        let state_dir_canon = fs::canonicalize(&cfg.state_dir).ok();
         let rad_home_canon = fs::canonicalize(&cfg.radicle.rad_home).ok();
+        let has_sqlite3 = sqlite3_available();
+        let mut sqlite_snapshots = std::collections::BTreeMap::new();
+        if has_sqlite3 && let Some(ref rh) = rad_home_canon {
+            for rel_db in RADICLE_SQLITE_ALLOWLIST {
+                let db_path = rh.join(rel_db);
+                if db_path.is_file()
+                    && let Ok(canon_db) = fs::canonicalize(&db_path)
+                {
+                    if let Some(snap) = snapshot_sqlite_db(&canon_db, sqlite_scratch.path()) {
+                        sqlite_snapshots.insert(canon_db, snap);
+                    } else {
+                        tracing::warn!(
+                            db = %canon_db.display(),
+                            "sqlite3 VACUUM INTO failed; archiving raw db alongside WAL"
+                        );
+                    }
+                }
+            }
+        }
         let ctx = BackupWalkCtx {
-            sqlite_scratch: sqlite_scratch.path(),
-            rad_home: rad_home_canon.as_deref(),
             backups_dir: backups_dir.as_deref(),
             output_path: canonical_output.as_deref(),
             tmp_out_path: fs::canonicalize(&tmp_out).ok(),
-            has_sqlite3: sqlite3_available(),
+            sqlite_snapshots,
         };
 
         if cfg.state_dir.exists() {
@@ -558,10 +580,11 @@ pub fn create_verified_backup(cfg: &VecoConfig, output: &Path) -> Result<BackupR
         if cfg.repos_dir.exists() {
             append_dir_filtered(&mut tar, &cfg.repos_dir, Path::new("repos"), &ctx)?;
         }
-        if cfg.radicle.enabled
-            && cfg.radicle.rad_home.exists()
-            && !cfg.radicle.rad_home.starts_with(&cfg.state_dir)
-        {
+        let rad_inside_state = match (rad_home_canon.as_deref(), state_dir_canon.as_deref()) {
+            (Some(rh), Some(sd)) => rh.starts_with(sd),
+            _ => cfg.radicle.rad_home.starts_with(&cfg.state_dir),
+        };
+        if cfg.radicle.enabled && cfg.radicle.rad_home.exists() && !rad_inside_state {
             append_dir_filtered(&mut tar, &cfg.radicle.rad_home, Path::new("radicle"), &ctx)?;
         }
 
@@ -718,12 +741,10 @@ pub fn spawn_scheduler(cfg: VecoConfig, store: StateStore) -> tokio::task::JoinH
 }
 
 struct BackupWalkCtx<'a> {
-    sqlite_scratch: &'a Path,
-    rad_home: Option<&'a Path>,
     backups_dir: Option<&'a Path>,
     output_path: Option<&'a Path>,
     tmp_out_path: Option<PathBuf>,
-    has_sqlite3: bool,
+    sqlite_snapshots: std::collections::BTreeMap<PathBuf, PathBuf>,
 }
 
 const RADICLE_SQLITE_ALLOWLIST: &[&str] = &[
@@ -733,22 +754,6 @@ const RADICLE_SQLITE_ALLOWLIST: &[&str] = &[
     "node/notifications.db",
     "cobs/cache.db",
 ];
-
-fn is_allowlisted_radicle_sqlite(path: &Path, rad_home: Option<&Path>) -> bool {
-    let Some(rh) = rad_home else {
-        return false;
-    };
-    let Ok(canon) = fs::canonicalize(path) else {
-        return false;
-    };
-    let Ok(rel) = canon.strip_prefix(rh) else {
-        return false;
-    };
-    let rel_str = rel.to_string_lossy();
-    RADICLE_SQLITE_ALLOWLIST
-        .iter()
-        .any(|allowed| *allowed == rel_str)
-}
 
 fn append_dir_filtered<W: std::io::Write>(
     tar: &mut tar::Builder<W>,
@@ -768,10 +773,11 @@ fn append_dir_filtered<W: std::io::Write>(
             continue;
         }
         let path = entry.path();
-        if let Ok(canon) = fs::canonicalize(&path)
-            && (ctx.backups_dir.is_some_and(|b| canon == b)
-                || ctx.output_path.is_some_and(|o| canon == o)
-                || ctx.tmp_out_path.as_deref().is_some_and(|t| canon == t))
+        let canon = fs::canonicalize(&path).ok();
+        if let Some(ref c) = canon
+            && (ctx.backups_dir.is_some_and(|b| c == b)
+                || ctx.output_path.is_some_and(|o| c == o)
+                || ctx.tmp_out_path.as_deref().is_some_and(|t| c == t))
         {
             continue;
         }
@@ -793,27 +799,21 @@ fn append_dir_filtered<W: std::io::Write>(
             }
             append_dir_filtered(tar, &path, &rel, ctx)?;
         } else if meta.is_file() {
-            if is_allowlisted_radicle_sqlite(&path, ctx.rad_home) {
-                if ctx.has_sqlite3 {
-                    if let Some(snap) = snapshot_sqlite_db(&path, ctx.sqlite_scratch) {
-                        tar.append_path_with_name(&snap, &rel)?;
-                        let _ = fs::remove_file(&snap);
-                        continue;
-                    }
-                    tracing::warn!(
-                        db = %path.display(),
-                        "sqlite3 VACUUM INTO failed; archiving raw db alongside WAL"
-                    );
-                }
-            } else if (name_str.ends_with(".db-wal") || name_str.ends_with(".db-shm"))
-                && ctx.has_sqlite3
+            if let Some(ref c) = canon
+                && let Some(snap) = ctx.sqlite_snapshots.get(c)
             {
+                tar.append_path_with_name(snap, &rel)?;
+                continue;
+            }
+            if name_str.ends_with(".db-wal") || name_str.ends_with(".db-shm") {
                 let base_name = name_str
                     .strip_suffix("-wal")
                     .or_else(|| name_str.strip_suffix("-shm"))
                     .unwrap_or(&name_str);
                 let parent_db = path.with_file_name(base_name);
-                if is_allowlisted_radicle_sqlite(&parent_db, ctx.rad_home) {
+                if let Ok(canon_parent) = fs::canonicalize(&parent_db)
+                    && ctx.sqlite_snapshots.contains_key(&canon_parent)
+                {
                     continue;
                 }
             }

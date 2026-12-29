@@ -304,17 +304,39 @@ async fn sse_events(
             let public_allowed = state.config.radicle.enabled
                 && state.config.radicle.web.enabled
                 && state.config.radicle.web.public_read;
-            if matches!(principal, Principal::Anonymous) && !public_allowed {
-                return None;
+            if !public_allowed {
+                match &principal {
+                    Principal::Anonymous
+                    | Principal::DeployKey { .. }
+                    | Principal::User {
+                        repo_grants: Some(_),
+                        ..
+                    } => return None,
+                    Principal::User {
+                        token_scopes: Some(scopes),
+                        ..
+                    } if !scopes.iter().any(|s| {
+                        matches!(
+                            s,
+                            TokenScope::Admin
+                                | TokenScope::RepoRead
+                                | TokenScope::RepoWrite
+                                | TokenScope::RadicleAdmin
+                        )
+                    }) =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
             }
             if !principal.is_admin() {
                 if matches!(rad_kind.as_str(), "peer_connected" | "peer_disconnected") {
                     return None;
                 }
-                if let Some(rid_str) = rid.as_deref()
-                    && let Ok(parsed_rid) = std::str::FromStr::from_str(rid_str)
-                    && !state.radicle.is_rid_public(parsed_rid)
-                {
+                let rid_str = rid.as_deref()?;
+                let parsed_rid = std::str::FromStr::from_str(rid_str).ok()?;
+                if !state.radicle.is_rid_public_cached(parsed_rid) {
                     return None;
                 }
             }
@@ -2043,10 +2065,58 @@ fn ensure_radicle_read_access(
                     "scoped tokens cannot access node-wide radicle endpoints".into(),
                 ));
             }
+            Principal::User {
+                token_scopes: Some(scopes),
+                ..
+            } if !scopes.iter().any(|s| {
+                matches!(
+                    s,
+                    TokenScope::Admin
+                        | TokenScope::RepoRead
+                        | TokenScope::RepoWrite
+                        | TokenScope::RadicleAdmin
+                )
+            }) =>
+            {
+                return Err(VecoError::Forbidden(
+                    "token lacks read scope for radicle endpoints".into(),
+                ));
+            }
             _ => {}
         }
     }
     Ok(caller)
+}
+
+fn serialize_radicle_status_for_caller(
+    status: &crate::radicle::RadicleStatus,
+    is_admin: bool,
+) -> Result<Value> {
+    if is_admin {
+        Ok(serde_json::to_value(status)?)
+    } else {
+        Ok(json!({
+            "enabled": status.enabled,
+            "nid": status.nid,
+            "node_online": status.node_online,
+            "seeds": Vec::<String>::new(),
+            "repo": status.repo,
+            "seeding_policy": status.seeding_policy,
+            "seeding_scope": status.seeding_scope,
+            "external_addresses": status.external_addresses,
+            "relay": status.relay,
+            "onion_mode": status.onion_mode,
+            "i2p_mode": status.i2p_mode,
+            "connected_peers": status.connected_peers,
+            "inbound_peers": status.inbound_peers,
+            "outbound_peers": status.outbound_peers,
+            "seeded_repos": status.seeded_repos,
+            "external_seeded_repos": status.external_seeded_repos,
+            "followed_peers": 0,
+            "routing_entries": status.routing_entries,
+            "pinned_repos": status.pinned_repos,
+        }))
+    }
 }
 
 async fn rad_status(
@@ -2061,30 +2131,9 @@ async fn rad_status(
     let status = tokio::task::spawn_blocking(move || rad.status_for_caller(None, is_admin))
         .await
         .map_err(|e| VecoError::Internal(format!("radicle status join error: {e}")))??;
-    if is_admin {
-        Ok(Json(serde_json::to_value(status)?))
-    } else {
-        Ok(Json(json!({
-            "enabled": status.enabled,
-            "nid": status.nid,
-            "node_online": status.node_online,
-            "seeds": status.seeds,
-            "seeding_policy": status.seeding_policy,
-            "seeding_scope": status.seeding_scope,
-            "external_addresses": status.external_addresses,
-            "relay": status.relay,
-            "onion_mode": status.onion_mode,
-            "i2p_mode": status.i2p_mode,
-            "connected_peers": status.connected_peers,
-            "inbound_peers": status.inbound_peers,
-            "outbound_peers": status.outbound_peers,
-            "seeded_repos": status.seeded_repos,
-            "external_seeded_repos": status.external_seeded_repos,
-            "followed_peers": status.followed_peers,
-            "routing_entries": status.routing_entries,
-            "pinned_repos": status.pinned_repos,
-        })))
-    }
+    Ok(Json(serialize_radicle_status_for_caller(
+        &status, is_admin,
+    )?))
 }
 
 fn require_radicle_node_admin(
@@ -2544,7 +2593,11 @@ async fn maint_gc(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let repo_str = body.and_then(|b| b.0.repo);
     let rp = authorize_maint_repo(&state, &headers, via_unix.0, peer_ip.0, repo_str.as_deref())?;
-    let res = crate::maint::run_gc(&state.config, &state.store, rp.as_ref())?;
+    let cfg = state.config.clone();
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || crate::maint::run_gc(&cfg, &store, rp.as_ref()))
+        .await
+        .map_err(|e| VecoError::Internal(format!("gc join error: {e}")))??;
     Ok(Json(serde_json::to_value(res)?))
 }
 
@@ -2557,7 +2610,12 @@ async fn maint_fsck(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let repo_str = body.and_then(|b| b.0.repo);
     let rp = authorize_maint_repo(&state, &headers, via_unix.0, peer_ip.0, repo_str.as_deref())?;
-    let res = crate::maint::run_fsck(&state.config, &state.store, rp.as_ref())?;
+    let cfg = state.config.clone();
+    let store = state.store.clone();
+    let res =
+        tokio::task::spawn_blocking(move || crate::maint::run_fsck(&cfg, &store, rp.as_ref()))
+            .await
+            .map_err(|e| VecoError::Internal(format!("fsck join error: {e}")))??;
     Ok(Json(serde_json::to_value(res)?))
 }
 
@@ -2570,7 +2628,13 @@ async fn maint_commit_graph(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let repo_str = body.and_then(|b| b.0.repo);
     let rp = authorize_maint_repo(&state, &headers, via_unix.0, peer_ip.0, repo_str.as_deref())?;
-    let res = crate::maint::run_commit_graph(&state.config, &state.store, rp.as_ref())?;
+    let cfg = state.config.clone();
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::maint::run_commit_graph(&cfg, &store, rp.as_ref())
+    })
+    .await
+    .map_err(|e| VecoError::Internal(format!("commit-graph join error: {e}")))??;
     Ok(Json(serde_json::to_value(res)?))
 }
 
@@ -2963,7 +3027,7 @@ async fn repo_ops_get(
             Ok(Json(compare_revs(&bare, base, head)?).into_response())
         }
         "archive" => {
-            let _permit = state
+            let permit = state
                 .archive_semaphore
                 .clone()
                 .try_acquire_owned()
@@ -2977,6 +3041,7 @@ async fn repo_ops_get(
             let bytes = tokio::time::timeout(
                 Duration::from_secs(60),
                 tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     validate_archive_ref(&bare_owned, rev_owned.as_deref())?;
                     build_archive_bytes(&bare_owned, rev_owned.as_deref(), &repo_name, fmt)
                 }),
@@ -3080,6 +3145,12 @@ async fn repo_ops_get(
             Ok(Json(CobStore::check_mergeable(&bare, id)?).into_response())
         }
         "rad" => {
+            let public_allowed = state.config.radicle.enabled
+                && state.config.radicle.web.enabled
+                && state.config.radicle.web.public_read;
+            if !public_allowed && matches!(principal, Principal::Anonymous) {
+                return Err(VecoError::Unauthorized("authentication required".into()).into());
+            }
             let rad = state.radicle.clone();
             let rp_c = rp.clone();
             let is_admin = principal.is_admin();
@@ -3089,7 +3160,7 @@ async fn repo_ops_get(
                     .map_err(|e| {
                         VecoError::Internal(format!("radicle status join error: {e}"))
                     })??;
-            Ok(Json(st).into_response())
+            Ok(Json(serialize_radicle_status_for_caller(&st, is_admin)?).into_response())
         }
         "mirrors" => {
             authorize(&state, &principal, "mirror:admin", &rp, None)?;
@@ -4024,8 +4095,8 @@ async fn repo_ops_post(
                     .into());
                 }
             }
-            if !rec.private
-                && body.get("private").and_then(Value::as_bool) == Some(true)
+            if let Some(new_priv) = body.get("private").and_then(Value::as_bool)
+                && new_priv != rec.private
                 && (rec.radicle.published || rec.radicle.rid.is_some() || rec.rid.is_some())
             {
                 let rad = state.radicle.clone();

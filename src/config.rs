@@ -1298,7 +1298,10 @@ impl VecoConfig {
             self.radicle.rad_home = PathBuf::from(v);
         }
         if let Ok(v) = std::env::var("VECO_RADICLE_NODE_ENABLED") {
-            self.radicle.node_enabled = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+            self.radicle.node_enabled = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
         }
         if let Ok(v) = std::env::var("VECO_MIRROR_SSH_AUTH_SOCK")
             && !v.is_empty()
