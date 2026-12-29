@@ -79,6 +79,9 @@ pub struct StorageStats {
     /// Total disk bytes under `<state_dir>/jj`.
     #[serde(default)]
     pub jj_storage_bytes: u64,
+    /// Total disk bytes under `<state_dir>/attachments`.
+    #[serde(default)]
+    pub attachments_bytes: u64,
 }
 
 /// Verified backup archive summary.
@@ -353,6 +356,50 @@ pub fn run_doctor(cfg: &VecoConfig, store: &StateStore) -> Result<DoctorReport> 
         }
     }
 
+    // 7. Attachments storage consistency check.
+    let att_root = cfg.state_dir.join("attachments");
+    if att_root.exists() {
+        let known_uuids: std::collections::HashSet<String> = repos
+            .iter()
+            .map(|r| r.uuid.to_string())
+            .chain(
+                store
+                    .list_trash()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| t.repo.uuid.to_string()),
+            )
+            .collect();
+        let mut active_dirs = 0usize;
+        let mut orphaned = Vec::new();
+        if let Ok(entries) = fs::read_dir(&att_root) {
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if known_uuids.contains(&name) {
+                    active_dirs += 1;
+                } else {
+                    orphaned.push(name);
+                }
+            }
+        }
+        if orphaned.is_empty() {
+            checks.push(DoctorCheck {
+                name: "attachments".into(),
+                status: "ok".into(),
+                detail: format!("{active_dirs} attachment dir(s) consistent"),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "attachments".into(),
+                status: "warn".into(),
+                detail: format!("{} orphaned attachment dir(s)", orphaned.len()),
+            });
+        }
+    }
+
     let ok = !checks.iter().any(|c| c.status == "fail");
     Ok(DoctorReport { ok, checks })
 }
@@ -540,6 +587,7 @@ pub fn compute_stats(cfg: &VecoConfig, store: &StateStore) -> Result<StorageStat
         state_bytes: dir_size_bytes(&cfg.state_dir),
         radicle_storage_bytes: dir_size_bytes(&cfg.radicle.rad_home.join("storage")),
         jj_storage_bytes: dir_size_bytes(&cfg.state_dir.join("jj")),
+        attachments_bytes: dir_size_bytes(&cfg.state_dir.join("attachments")),
     })
 }
 
@@ -923,17 +971,53 @@ mod tests {
             .create_user("bresilla", None, None, false, false)
             .unwrap();
         let repos = RepoManager::new(cfg.clone(), store.clone(), EventBus::default());
-        repos
-            .create_repo(
-                &RepoPath::parse("bresilla/tools/demo").unwrap(),
-                Some(false),
-                None,
-                Some("main"),
-            )
+        let rp = RepoPath::parse("bresilla/tools/demo").unwrap();
+        let rec = repos
+            .create_repo(&rp, Some(false), None, Some("main"))
             .unwrap();
+        let bare = rp.bare_disk_path(&cfg.repos_dir);
+        crate::git::write::write_file_in_bare_repo(
+            &bare,
+            &crate::git::write::FileWriteRequest {
+                branch: "main".into(),
+                file_path: "README.md".into(),
+                content: b"# demo\n".to_vec(),
+                message: "init".into(),
+                author: crate::git::write::CommitAuthor::default(),
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        // Populate JJ sidecar, LFS lock, and attachment state to verify doctor, stats, backup, and purge.
+        crate::jj::sync_from_git(
+            &cfg.state_dir,
+            &bare,
+            rec.uuid,
+            "bresilla",
+            "bresilla@localhost",
+        )
+        .unwrap();
+        let _ = store
+            .create_lfs_lock(rec.uuid, "assets/model.bin", "bresilla")
+            .unwrap();
+        let att_dir = cfg.state_dir.join("attachments").join(rec.uuid.to_string());
+        fs::create_dir_all(&att_dir).unwrap();
+        fs::write(att_dir.join("abc-note.txt"), b"hello attachment").unwrap();
 
         let doc = run_doctor(&cfg, &store).unwrap();
         assert!(doc.ok);
+        assert!(
+            doc.checks
+                .iter()
+                .any(|c| c.name == "jj-sidecar" && c.status == "ok")
+        );
+        assert!(
+            doc.checks
+                .iter()
+                .any(|c| c.name == "attachments" && c.status == "ok")
+        );
 
         let gc = run_gc(&cfg, &store, None).unwrap();
         assert_eq!(gc.len(), 1);
@@ -947,8 +1031,30 @@ mod tests {
         assert!(rep.entries_verified > 0);
         assert_eq!(rep.sha256.len(), 64);
 
+        let mut tar_paths = Vec::new();
+        let mut archive = tar::Archive::new(GzDecoder::new(fs::File::open(&backup_file).unwrap()));
+        for entry in archive.entries().unwrap() {
+            let e = entry.unwrap();
+            tar_paths.push(e.path().unwrap().to_string_lossy().into_owned());
+        }
+        assert!(tar_paths.iter().any(|p| p.starts_with("state/jj/")));
+        assert!(tar_paths.iter().any(|p| p == "state/lfs_locks.json"));
+        assert!(
+            tar_paths
+                .iter()
+                .any(|p| p.starts_with("state/attachments/"))
+        );
+
         let stats = compute_stats(&cfg, &store).unwrap();
         assert_eq!(stats.repos, 1);
         assert_eq!(stats.users, 1);
+        assert!(stats.jj_storage_bytes > 0);
+        assert!(stats.attachments_bytes > 0);
+
+        let trashed = repos.trash_repo(&rp, "bresilla").unwrap();
+        repos.purge_trash(&trashed.id).unwrap();
+        assert!(!cfg.state_dir.join("jj").join(rec.uuid.to_string()).exists());
+        assert!(!att_dir.exists());
+        assert!(store.list_lfs_locks(rec.uuid).unwrap().is_empty());
     }
 }
