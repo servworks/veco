@@ -667,6 +667,14 @@ impl RepoManager {
         }
         let _ = crate::jj::store::remove_sidecar(&self.config.state_dir, entry.repo.uuid);
         let _ = self.store.clear_repo_lfs_locks(entry.repo.uuid);
+        let att_dir = self
+            .config
+            .state_dir
+            .join("attachments")
+            .join(entry.repo.uuid.to_string());
+        if att_dir.exists() {
+            let _ = fs::remove_dir_all(&att_dir);
+        }
         self.store.delete_trash_meta(&entry.id)?;
         Ok(entry)
     }
@@ -1274,6 +1282,7 @@ mod tests {
                 requirements: Default::default(),
                 approvals: 0,
                 ci_statuses: Vec::new(),
+                signature_store: None,
             },
         )
         .unwrap();
@@ -1324,6 +1333,7 @@ mod tests {
                 requirements: Default::default(),
                 approvals: 0,
                 ci_statuses: Vec::new(),
+                signature_store: None,
             },
         )
         .unwrap_err();

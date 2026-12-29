@@ -49,6 +49,9 @@ pub struct TagInfo {
     pub tagger: String,
     /// Tag or commit timestamp.
     pub timestamp: DateTime<Utc>,
+    /// Optional cryptographic signature verification result for signed annotated tags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<crate::git::verify::CommitSignature>,
 }
 
 /// Commit summary returned by `list_commits` and `compare`.
@@ -457,6 +460,7 @@ pub fn list_tags(bare_dir: &Path) -> Result<Vec<TagInfo>> {
                 tagger
             },
             timestamp: tag_ts.unwrap_or(commit_info.authored_at),
+            signature: None,
         });
     }
 

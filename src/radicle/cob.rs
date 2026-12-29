@@ -333,6 +333,9 @@ pub struct PatchMergeRecord {
     pub merged_by: String,
     /// Merge timestamp.
     pub merged_at: DateTime<Utc>,
+    /// Number of commits created on the target branch when known (`> 1` for multi-commit rebases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits_created: Option<usize>,
 }
 
 /// Opt-in automatic merge configuration stored on a patch COB.
@@ -423,6 +426,8 @@ enum PatchOp {
     Merge {
         commit_oid: String,
         strategy: MergeStrategy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commits_created: Option<usize>,
     },
     Lifecycle {
         state: PatchState,
@@ -1291,6 +1296,30 @@ impl CobStore {
         ci_statuses: Vec<CiStatusRecord>,
         delete_branch: bool,
     ) -> Result<(Patch, MergeResult)> {
+        Self::merge_patch_with_store(
+            bare_dir,
+            id_or_num,
+            strategy,
+            author,
+            requirements,
+            ci_statuses,
+            delete_branch,
+            None,
+        )
+    }
+
+    /// Merges a patch into its target base branch using an optional `StateStore` for SSH/OpenPGP signature verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_patch_with_store(
+        bare_dir: &Path,
+        id_or_num: &str,
+        strategy: MergeStrategy,
+        author: &CommitAuthor,
+        requirements: BranchRequirements,
+        ci_statuses: Vec<CiStatusRecord>,
+        delete_branch: bool,
+        signature_store: Option<&crate::store::StateStore>,
+    ) -> Result<(Patch, MergeResult)> {
         let patch = Self::get_patch(bare_dir, id_or_num)?;
         if patch.state == PatchState::Merged {
             return Err(VecoError::Conflict("patch is already merged".into()));
@@ -1315,6 +1344,7 @@ impl CobStore {
                 requirements,
                 approvals,
                 ci_statuses,
+                signature_store: signature_store.cloned(),
             },
         )?;
 
@@ -1325,6 +1355,7 @@ impl CobStore {
             &PatchOp::Merge {
                 commit_oid: merge_res.commit_oid.clone(),
                 strategy,
+                commits_created: Some(merge_res.commits_created),
             },
             author,
         )?;
@@ -1604,6 +1635,7 @@ impl CobStore {
         let merge = PatchOp::Merge {
             commit_oid: entry.candidate_oid.clone(),
             strategy: entry.strategy,
+            commits_created: None,
         };
         let merged = write_cob_commit(bare, PATCH_TYPE_NAME, Some(tip), &merge, author)?;
         let completed = PatchOp::SetMergeQueue {
@@ -2179,6 +2211,7 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
             PatchOp::Merge {
                 commit_oid,
                 strategy,
+                commits_created,
             } => {
                 auto_merge = None;
                 state = PatchState::Merged;
@@ -2187,6 +2220,7 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     strategy,
                     merged_by: ev.author,
                     merged_at: ev.timestamp,
+                    commits_created,
                 });
             }
             PatchOp::Lifecycle { state: st } => {

@@ -4046,6 +4046,16 @@ fn eval_branch_requirements(
             || push_dec.requirements.require_signed_commits,
         require_codeowners: merge_dec.requirements.require_codeowners
             || push_dec.requirements.require_codeowners,
+        commit_message_regex: merge_dec
+            .requirements
+            .commit_message_regex
+            .or(push_dec.requirements.commit_message_regex),
+        commit_message_regexes: merge_dec
+            .requirements
+            .commit_message_regexes
+            .into_iter()
+            .chain(push_dec.requirements.commit_message_regexes)
+            .collect(),
     })
 }
 

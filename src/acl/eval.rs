@@ -66,6 +66,38 @@ pub struct BranchRequirements {
     /// Whether approval from matched CODEOWNERS is required.
     #[serde(default)]
     pub require_codeowners: bool,
+    /// Optional commit-message regex lint enforced on matching pushes (last matched rule for compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_message_regex: Option<String>,
+    /// All commit-message regex patterns aggregated monotonically across matching rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_message_regexes: Vec<String>,
+}
+
+impl BranchRequirements {
+    /// Returns all effective commit-message regex patterns (rule patterns + optional global limit).
+    pub fn all_commit_message_regexes<'a>(&'a self, global: Option<&'a str>) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::new();
+        for pat in &self.commit_message_regexes {
+            let trimmed = pat.trim();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        if let Some(pat) = self.commit_message_regex.as_deref().map(str::trim)
+            && !pat.is_empty()
+            && !out.contains(&pat)
+        {
+            out.push(pat);
+        }
+        if let Some(pat) = global.map(str::trim)
+            && !pat.is_empty()
+            && !out.contains(&pat)
+        {
+            out.push(pat);
+        }
+        out
+    }
 }
 
 /// Primary reason classifying the final authorization decision.
@@ -384,6 +416,20 @@ impl AclEngine {
                         detail: "requires CODEOWNERS approval".to_string(),
                     });
                 }
+                if let Some(ref pat) = rule.commit_message_regex
+                    && !pat.trim().is_empty()
+                {
+                    let trimmed = pat.trim().to_string();
+                    requirements.commit_message_regex = Some(trimmed.clone());
+                    if !requirements.commit_message_regexes.contains(&trimmed) {
+                        requirements.commit_message_regexes.push(trimmed);
+                    }
+                    trace.push(TraceStep {
+                        source: format!("rule:{}", rule.id),
+                        outcome: "require".to_string(),
+                        detail: format!("requires commit message matching '{pat}'"),
+                    });
+                }
             }
 
             match rule.effect {
@@ -408,7 +454,8 @@ impl AclEngine {
                     let req_only = rule.require_approvals.is_some()
                         || rule.require_ci.is_some()
                         || rule.require_signed_commits.is_some()
-                        || rule.require_codeowners.is_some();
+                        || rule.require_codeowners.is_some()
+                        || rule.commit_message_regex.is_some();
                     if !req_only {
                         explicit_allow = true;
                         trace.push(TraceStep {

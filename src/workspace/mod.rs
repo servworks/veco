@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod dx;
+pub mod notify;
 pub mod personal;
 pub mod snippets;
 

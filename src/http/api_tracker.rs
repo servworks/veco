@@ -392,6 +392,7 @@ fn update_patch_branch(scope: &Scope<'_>, id: &str, rebase: bool) -> Result<Patc
         requirements: BranchRequirements::default(),
         approvals: 0,
         ci_statuses: Vec::new(),
+        signature_store: Some(scope.state.store.clone()),
     };
     let new_head = if rebase {
         let req = merge(&patch.base_branch, &patch.head_oid, MergeStrategy::Rebase);

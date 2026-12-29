@@ -670,6 +670,162 @@ pub fn retarget_stack_children(
     Ok(retargeted)
 }
 
+/// Generates a deterministic-prefix unique branch name for reverting a merged patch.
+pub fn generate_revert_branch_name(patch: &Patch) -> Result<String> {
+    if patch.state != PatchState::Merged {
+        return Err(VecoError::Conflict(format!(
+            "patch !{} is not merged (state: {:?})",
+            patch.number, patch.state
+        )));
+    }
+    let merge_rec = patch
+        .merges
+        .last()
+        .ok_or_else(|| VecoError::Conflict("merged patch has no merge commit record".into()))?;
+    let short_sha: String = merge_rec.commit_oid.chars().take(7).collect();
+    Ok(format!(
+        "revert-patch-{}-{short_sha}-{}",
+        patch.number,
+        &Uuid::new_v4().simple().to_string()[..6]
+    ))
+}
+
+/// Reverts a merged patch by creating a revert branch off `base_branch`, reverting the merged commit(s)
+/// worktree-free with fresh JJ `change-id`s, and opening a new revert patch COB.
+pub fn revert_merged_patch(
+    bare_dir: &Path,
+    patch_id: &str,
+    title_override: Option<&str>,
+    draft: bool,
+    author: &CommitAuthor,
+) -> Result<Patch> {
+    let patch = CobStore::get_patch(bare_dir, patch_id)?;
+    let revert_branch = generate_revert_branch_name(&patch)?;
+    revert_merged_patch_on_branch(
+        bare_dir,
+        &patch,
+        &revert_branch,
+        title_override,
+        draft,
+        author,
+    )
+}
+
+/// Reverts a merged patch onto a caller-specified (ACL-checked) `revert_branch` and opens a revert patch COB.
+pub fn revert_merged_patch_on_branch(
+    bare_dir: &Path,
+    patch: &Patch,
+    revert_branch: &str,
+    title_override: Option<&str>,
+    draft: bool,
+    author: &CommitAuthor,
+) -> Result<Patch> {
+    if patch.state != PatchState::Merged {
+        return Err(VecoError::Conflict(format!(
+            "patch !{} is not merged (state: {:?})",
+            patch.number, patch.state
+        )));
+    }
+    let merge_rec = patch
+        .merges
+        .last()
+        .ok_or_else(|| VecoError::Conflict("merged patch has no merge commit record".into()))?;
+
+    let commits_to_revert: Vec<String> = if merge_rec.strategy == MergeStrategy::Rebase {
+        let count = merge_rec.commits_created.unwrap_or(1).max(1);
+        if count > 1 {
+            let out = std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(bare_dir)
+                .args([
+                    "rev-list",
+                    "--first-parent",
+                    &format!("--max-count={count}"),
+                    &merge_rec.commit_oid,
+                ])
+                .output()?;
+            if !out.status.success() {
+                return Err(VecoError::Git(format!(
+                    "failed to enumerate rebased commits for revert: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            let list: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if list.is_empty() {
+                vec![merge_rec.commit_oid.clone()]
+            } else {
+                list
+            }
+        } else {
+            vec![merge_rec.commit_oid.clone()]
+        }
+    } else {
+        vec![merge_rec.commit_oid.clone()]
+    };
+
+    crate::git::write::create_branch(bare_dir, revert_branch, &patch.base_branch)?;
+    let total = commits_to_revert.len();
+    for (idx, oid) in commits_to_revert.iter().enumerate() {
+        let revert_msg = if total == 1 {
+            format!(
+                "Revert \"{}\"\n\nReverts patch !{} (commit {oid}).",
+                patch.title, patch.number
+            )
+        } else {
+            format!(
+                "Revert \"{}\" ({}/{})\n\nReverts commit {oid} from patch !{}.",
+                patch.title,
+                idx + 1,
+                total,
+                patch.number
+            )
+        };
+        if let Err(err) = crate::git::write::revert_commit_in_bare_repo(
+            bare_dir,
+            oid,
+            revert_branch,
+            Some(&revert_msg),
+            author,
+        ) {
+            let _ = crate::git::write::delete_branch(bare_dir, revert_branch);
+            return Err(err);
+        }
+    }
+
+    let title = title_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("Revert \"{}\"", patch.title));
+    let description = format!(
+        "Reverts patch !{} (`{}`).",
+        patch.number, merge_rec.commit_oid
+    );
+    match CobStore::create_patch(
+        bare_dir,
+        &crate::radicle::NewPatchRequest {
+            title,
+            description,
+            base_branch: patch.base_branch.clone(),
+            head_branch: revert_branch.to_string(),
+            labels: Vec::new(),
+            draft,
+            author: author.clone(),
+        },
+    ) {
+        Ok(created) => Ok(created),
+        Err(err) => {
+            let _ = crate::git::write::delete_branch(bare_dir, revert_branch);
+            Err(err)
+        }
+    }
+}
+
 /// Rebases all open/draft patches in a stack onto their respective base branches atomically in
 /// topological order via `jj-lib`, preserving every commit's `change-id` and appending a new `PatchRevision`.
 pub fn restack_patch_stack(
@@ -836,7 +992,8 @@ pub fn merge_patch_stack(
             .cloned()
             .unwrap_or_default();
 
-        match CobStore::merge_patch_with_options(
+        let sig_store = StateStore::open(state_dir).ok();
+        match CobStore::merge_patch_with_store(
             bare_dir,
             &patch.id,
             strategy,
@@ -844,6 +1001,7 @@ pub fn merge_patch_stack(
             reqs,
             ci_statuses.to_vec(),
             delete_branches,
+            sig_store.as_ref(),
         ) {
             Ok((merged_patch, merge_res)) => {
                 merged.push(MergedStackItem {
@@ -2333,6 +2491,16 @@ fn eval_live_merge_policy(
             || push_dec.requirements.require_signed_commits,
         require_codeowners: merge_dec.requirements.require_codeowners
             || push_dec.requirements.require_codeowners,
+        commit_message_regex: merge_dec
+            .requirements
+            .commit_message_regex
+            .or(push_dec.requirements.commit_message_regex),
+        commit_message_regexes: merge_dec
+            .requirements
+            .commit_message_regexes
+            .into_iter()
+            .chain(push_dec.requirements.commit_message_regexes)
+            .collect(),
     };
 
     Ok((merge_dec.allowed, requirements))
@@ -3703,6 +3871,7 @@ mod tests {
                 require_ci: Some(true),
                 require_signed_commits: None,
                 require_codeowners: None,
+                commit_message_regex: None,
             })
             .unwrap();
         policy.save(&cfg.policy_path()).unwrap();

@@ -367,6 +367,7 @@ async fn phase1_jj_sidecar_revsets_change_id_resolution_and_preservation() {
             requirements: veco::acl::BranchRequirements::default(),
             approvals: 0,
             ci_statuses: Vec::new(),
+            signature_store: None,
         },
     )
     .unwrap();

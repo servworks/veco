@@ -1737,6 +1737,7 @@ async fn acl_grant(
         require_ci: None,
         require_signed_commits: None,
         require_codeowners: None,
+        commit_message_regex: None,
     };
     Policy::mutate_locked(&state.config.state_dir, &state.config.policy_path(), |p| {
         p.upsert_rule(rule.clone())
@@ -2829,6 +2830,8 @@ struct RepoOpQuery {
     to_head: Option<String>,
     #[serde(default)]
     change_id: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
 }
 
 fn split_repo_op(rest: &str) -> Result<(RepoPath, &str)> {
@@ -3064,7 +3067,19 @@ async fn repo_ops_get(
             Ok(Json(keys).into_response())
         }
         "branches" => Ok(Json(list_branches(&bare)?).into_response()),
-        "tags" => Ok(Json(list_tags(&bare)?).into_response()),
+        "tags" => {
+            let bare_c = bare.clone();
+            let store_c = state.store.clone();
+            let tags =
+                tokio::task::spawn_blocking(move || -> Result<Vec<crate::git::read::TagInfo>> {
+                    let mut tags = list_tags(&bare_c)?;
+                    crate::git::verify::verify_tags_in_bare_repo(&bare_c, &mut tags, &store_c)?;
+                    Ok(tags)
+                })
+                .await
+                .map_err(|e| VecoError::Internal(format!("tags verification join error: {e}")))??;
+            Ok(Json(tags).into_response())
+        }
         "commits" => {
             let limit = q.limit.unwrap_or(30).clamp(1, 500);
             let skip = q.skip.unwrap_or(0);
@@ -3250,7 +3265,7 @@ async fn repo_ops_get(
         }
         "verify" => {
             let rev = q.rev.as_deref().unwrap_or("HEAD");
-            let sig = crate::git::verify::verify_commit_at_rev(&bare, rev, &state.store)?;
+            let sig = crate::git::verify::verify_object_at_rev(&bare, rev, &state.store)?;
             Ok(Json(sig).into_response())
         }
         "tree" => Ok(Json(list_tree(&bare, q.rev.as_deref(), q.path.as_deref())?).into_response()),
@@ -3426,6 +3441,83 @@ async fn repo_ops_get(
             } else {
                 Ok(Json(wiki_list(&wiki_dir)?).into_response())
             }
+        }
+        "wiki/history" => {
+            let slug = q
+                .slug
+                .as_deref()
+                .or(q.path.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?slug=<page>".into()))?
+                .to_string();
+            let limit = q.limit.unwrap_or(30).clamp(1, 200);
+            let diff_commit = q.commit.clone().or(q.rev.clone());
+            let wiki_dir = rp
+                .parent_repo()
+                .wiki_repo()
+                .bare_disk_path(&state.config.repos_dir);
+            let report = tokio::task::spawn_blocking(move || {
+                crate::git::write::wiki_page_history(
+                    &wiki_dir,
+                    &slug,
+                    limit,
+                    diff_commit.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("wiki history join error: {e}")))??;
+            Ok(Json(report).into_response())
+        }
+        other if other.starts_with("attachments/") => {
+            let rest_att = &other["attachments/".len()..];
+            let Some((att_id, att_name)) = rest_att.split_once('/') else {
+                return Err(VecoError::InvalidInput("invalid attachment path".into()).into());
+            };
+            let uid = Uuid::parse_str(att_id)
+                .map_err(|_| VecoError::InvalidInput("invalid attachment id".into()))?;
+            let safe_name = sanitize_attachment_filename(att_name)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let disk_path = state
+                .config
+                .state_dir
+                .join("attachments")
+                .join(rec.uuid.to_string())
+                .join(format!("{}-{safe_name}", uid.simple()));
+            if !disk_path.is_file() {
+                return Err(VecoError::NotFound("attachment not found".into()).into());
+            }
+            let data = tokio::fs::read(&disk_path).await.map_err(VecoError::from)?;
+            let ct = guess_safe_attachment_mime(&safe_name);
+            let disp = if ct.starts_with("image/") {
+                format!("inline; filename=\"{safe_name}\"")
+            } else {
+                format!("attachment; filename=\"{safe_name}\"")
+            };
+            let mut resp = axum::response::Response::new(axum::body::Body::from(data));
+            let hdrs = resp.headers_mut();
+            if let Ok(v) = axum::http::HeaderValue::from_str(ct) {
+                hdrs.insert(axum::http::header::CONTENT_TYPE, v);
+            }
+            if let Ok(v) = axum::http::HeaderValue::from_str(&disp) {
+                hdrs.insert(axum::http::header::CONTENT_DISPOSITION, v);
+            }
+            hdrs.insert(
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                axum::http::HeaderValue::from_static("default-src 'none'; sandbox"),
+            );
+            hdrs.insert(
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            );
+            hdrs.insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, no-store"),
+            );
+            Ok(resp)
         }
         "issues" => {
             if let Some(id) = q.id {
@@ -4556,6 +4648,421 @@ async fn repo_ops_post(
             publish_api_cob(&state, &rp, "patch", &patch.id, "react", &actor);
             Ok(Json(serde_json::to_value(patch)?))
         }
+        "patches/revert" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let patch = CobStore::get_patch(&bare, &id)?;
+            let revert_branch = crate::review::generate_revert_branch_name(&patch)?;
+            authorize(
+                &state,
+                &principal,
+                "ref:push",
+                &rp,
+                Some(&format!("refs/heads/{revert_branch}")),
+            )?;
+            let title = body
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
+            let bare_c = bare.clone();
+            let author_c = author.clone();
+            let branch_c = revert_branch.clone();
+            let revert_patch = tokio::task::spawn_blocking(move || {
+                crate::review::revert_merged_patch_on_branch(
+                    &bare_c,
+                    &patch,
+                    &branch_c,
+                    title.as_deref(),
+                    draft,
+                    &author_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("patch revert join error: {e}")))??;
+            publish_api_push(
+                &state,
+                &rp,
+                &actor,
+                &format!("refs/heads/{}", revert_patch.head_branch),
+                &revert_patch.head_oid,
+            );
+            publish_api_cob(&state, &rp, "patch", &revert_patch.id, "create", &actor);
+            Ok(Json(serde_json::to_value(revert_patch)?))
+        }
+        "commit/cherry-pick" => {
+            let rev = str_field(&body, "rev")?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let target_branch = body
+                .get("target_branch")
+                .or_else(|| body.get("branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.default_branch)
+                .to_string();
+            let dec = authorize(
+                &state,
+                &principal,
+                "ref:push",
+                &rp,
+                Some(&format!("refs/heads/{target_branch}")),
+            )?;
+            if dec.requirements.require_approvals > 0
+                || dec.requirements.require_ci
+                || dec.requirements.require_signed_commits
+                || dec.requirements.require_codeowners
+            {
+                return Err(VecoError::Forbidden(
+                    "cannot cherry-pick directly onto protected branch".into(),
+                )
+                .into());
+            }
+            let message = body
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let lint_pats: Vec<String> = dec
+                .requirements
+                .all_commit_message_regexes(state.config.limits.commit_message_regex.as_deref())
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+            let bare_c = bare.clone();
+            let target_c = target_branch.clone();
+            let author_c = author.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                if !lint_pats.is_empty() {
+                    let effective_subject = message
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|m| m.lines().next())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            crate::git::read::get_commit_detail(&bare_c, &rev)
+                                .map(|d| d.commit.subject)
+                                .unwrap_or_default()
+                        });
+                    enforce_commit_subject_regexes(&effective_subject, &lint_pats)?;
+                }
+                crate::git::write::cherry_pick_commit_in_bare_repo(
+                    &bare_c,
+                    &rev,
+                    &target_c,
+                    message.as_deref(),
+                    &author_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("cherry-pick join error: {e}")))??;
+            publish_api_push(
+                &state,
+                &rp,
+                &actor,
+                &format!("refs/heads/{}", res.branch),
+                &res.commit_oid,
+            );
+            Ok(Json(serde_json::to_value(res)?))
+        }
+        "commit/revert" => {
+            let rev = str_field(&body, "rev")?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let target_branch = body
+                .get("target_branch")
+                .or_else(|| body.get("branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.default_branch)
+                .to_string();
+            let dec = authorize(
+                &state,
+                &principal,
+                "ref:push",
+                &rp,
+                Some(&format!("refs/heads/{target_branch}")),
+            )?;
+            if dec.requirements.require_approvals > 0
+                || dec.requirements.require_ci
+                || dec.requirements.require_signed_commits
+                || dec.requirements.require_codeowners
+            {
+                return Err(VecoError::Forbidden(
+                    "cannot revert directly onto protected branch".into(),
+                )
+                .into());
+            }
+            let message = body
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let lint_pats: Vec<String> = dec
+                .requirements
+                .all_commit_message_regexes(state.config.limits.commit_message_regex.as_deref())
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+            let bare_c = bare.clone();
+            let target_c = target_branch.clone();
+            let author_c = author.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                if !lint_pats.is_empty() {
+                    let effective_subject = message
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|m| m.lines().next())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            let orig = crate::git::read::get_commit_detail(&bare_c, &rev)
+                                .map(|d| d.commit.subject)
+                                .unwrap_or_else(|_| "commit".to_string());
+                            format!("Revert \"{orig}\"")
+                        });
+                    enforce_commit_subject_regexes(&effective_subject, &lint_pats)?;
+                }
+                crate::git::write::revert_commit_in_bare_repo(
+                    &bare_c,
+                    &rev,
+                    &target_c,
+                    message.as_deref(),
+                    &author_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("commit revert join error: {e}")))??;
+            publish_api_push(
+                &state,
+                &rp,
+                &actor,
+                &format!("refs/heads/{}", res.branch),
+                &res.commit_oid,
+            );
+            Ok(Json(serde_json::to_value(res)?))
+        }
+        "commit-files" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let branch = body
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.default_branch)
+                .to_string();
+            let dec = authorize(
+                &state,
+                &principal,
+                "ref:push",
+                &rp,
+                Some(&format!("refs/heads/{branch}")),
+            )?;
+            if dec.requirements.require_approvals > 0
+                || dec.requirements.require_ci
+                || dec.requirements.require_signed_commits
+                || dec.requirements.require_codeowners
+            {
+                return Err(VecoError::Forbidden(
+                    "cannot commit files directly to protected branch".into(),
+                )
+                .into());
+            }
+            let message = body
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let expected_old_oid = body
+                .get("expected_old_oid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let raw_ops = body
+                .get("operations")
+                .and_then(Value::as_array)
+                .ok_or_else(|| VecoError::InvalidInput("missing 'operations' array".into()))?;
+            let lint_pats: Vec<String> = dec
+                .requirements
+                .all_commit_message_regexes(state.config.limits.commit_message_regex.as_deref())
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+            if !lint_pats.is_empty() {
+                let effective_subject = if message.trim().is_empty() {
+                    format!("Update {} file(s)", raw_ops.len())
+                } else {
+                    message.lines().next().unwrap_or("").trim().to_string()
+                };
+                enforce_commit_subject_regexes(&effective_subject, &lint_pats)?;
+            }
+            let mut ops = Vec::with_capacity(raw_ops.len());
+            for item in raw_ops {
+                let action = str_field(item, "action")?;
+                let path = str_field(item, "path")?;
+                let old_path = item
+                    .get("old_path")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let mode = item
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let content = match item.get("content").and_then(Value::as_str) {
+                    Some(raw_c) => {
+                        let enc = item
+                            .get("encoding")
+                            .and_then(Value::as_str)
+                            .unwrap_or("utf8")
+                            .trim();
+                        if enc.eq_ignore_ascii_case("base64") {
+                            let clean: String =
+                                raw_c.chars().filter(|c| !c.is_whitespace()).collect();
+                            Some(
+                                base64::Engine::decode(
+                                    &base64::engine::general_purpose::STANDARD,
+                                    clean,
+                                )
+                                .map_err(|e| {
+                                    VecoError::InvalidInput(format!("invalid base64: {e}"))
+                                })?,
+                            )
+                        } else if enc.eq_ignore_ascii_case("utf8")
+                            || enc.eq_ignore_ascii_case("utf-8")
+                        {
+                            Some(raw_c.as_bytes().to_vec())
+                        } else {
+                            return Err(VecoError::InvalidInput(format!(
+                                "unsupported encoding '{enc}' (expected 'utf8' or 'base64')"
+                            ))
+                            .into());
+                        }
+                    }
+                    None => None,
+                };
+                ops.push(crate::git::write::MultiFileOp {
+                    action,
+                    path,
+                    old_path,
+                    content,
+                    mode,
+                });
+            }
+            let bare_c = bare.clone();
+            let branch_c = branch.clone();
+            let author_c = author.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::git::write::write_files_in_bare_repo(
+                    &bare_c,
+                    &branch_c,
+                    &message,
+                    &ops,
+                    &author_c,
+                    expected_old_oid.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("commit-files join error: {e}")))??;
+            publish_api_push(
+                &state,
+                &rp,
+                &actor,
+                &format!("refs/heads/{}", res.branch),
+                &res.commit_oid,
+            );
+            Ok(Json(serde_json::to_value(res)?))
+        }
+        "attachments" => {
+            if matches!(principal, Principal::Anonymous) {
+                return Err(VecoError::Unauthorized(
+                    "authentication required to upload attachments".into(),
+                )
+                .into());
+            }
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            if rec.archived {
+                return Err(VecoError::Locked("repository is archived".into()).into());
+            }
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let engine = AclEngine::new(policy, state.store.clone());
+            let mut permitted_action: Option<&'static str> = None;
+            for act in ["issue:write", "patch:write", "wiki:write", "repo:write"] {
+                let dec = engine.evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: act.to_string(),
+                    path: rp.clone(),
+                    ref_name: None,
+                    repo: Some(rec.clone()),
+                })?;
+                if dec.allowed {
+                    permitted_action = Some(act);
+                    break;
+                }
+            }
+            if let Some(act) = permitted_action {
+                authorize(&state, &principal, act, &rp, None)?;
+            } else {
+                authorize(&state, &principal, "issue:write", &rp, None)?;
+            }
+            let raw_name = str_field(&body, "filename")?;
+            let safe_name = sanitize_attachment_filename(&raw_name)?;
+            let b64 = str_field(&body, "content_base64")?;
+            let clean_b64: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+            let bytes =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, clean_b64)
+                    .map_err(|e| {
+                        VecoError::InvalidInput(format!("invalid base64 attachment: {e}"))
+                    })?;
+            const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+            if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+                return Err(VecoError::InvalidInput(
+                    "attachment size must be between 1 byte and 10 MiB".into(),
+                )
+                .into());
+            }
+            let requested_ct = body
+                .get("content_type")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            let ct = resolve_safe_attachment_mime(&safe_name, requested_ct.as_deref())?;
+            let digest = {
+                use sha2::Digest as _;
+                hex::encode(sha2::Sha256::digest(&bytes))
+            };
+            let id = Uuid::new_v4();
+            let dir = state
+                .config
+                .state_dir
+                .join("attachments")
+                .join(rec.uuid.to_string());
+            std::fs::create_dir_all(&dir).map_err(VecoError::from)?;
+            let disk_path = dir.join(format!("{}-{safe_name}", id.simple()));
+            crate::store::write_atomic(&disk_path, &bytes, false)?;
+            let url = format!(
+                "/api/v1/veco/repo/{}/-/attachments/{id}/{safe_name}",
+                rec.path
+            );
+            Ok(Json(json!({
+                "id": id.to_string(),
+                "filename": safe_name,
+                "content_type": ct,
+                "size": bytes.len(),
+                "sha256": digest,
+                "url": url,
+            })))
+        }
         "patches/review" => {
             authorize(&state, &principal, "patch:review", &rp, None)?;
             let verdict = ReviewVerdict::parse(&str_field(&body, "verdict")?)?;
@@ -4714,7 +5221,7 @@ async fn repo_ops_post(
                     Some(&format!("refs/heads/{}", preview.head_branch)),
                 )?;
             }
-            let (merged, res) = CobStore::merge_patch_with_options(
+            let (merged, res) = CobStore::merge_patch_with_store(
                 &bare,
                 &id,
                 strat,
@@ -4722,6 +5229,7 @@ async fn repo_ops_post(
                 dec.requirements,
                 rec.ci_statuses.clone(),
                 delete_branch,
+                Some(&state.store),
             )?;
             let _ = crate::review::retarget_stack_children(&bare, &merged, &author);
             let _ =
@@ -5174,6 +5682,7 @@ async fn repo_ops_post(
                         require_ci: None,
                         require_signed_commits: None,
                         require_codeowners: None,
+                        commit_message_regex: None,
                     });
                     Ok(())
                 },
@@ -5228,11 +5737,23 @@ async fn repo_ops_post(
                 .get("require_codeowners")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let commit_message_regex = body
+                .get("commit_message_regex")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref pat) = commit_message_regex {
+                regex::Regex::new(pat).map_err(|e| {
+                    VecoError::InvalidInput(format!("invalid commit_message_regex '{pat}': {e}"))
+                })?;
+            }
             if !block_force_push
                 && require_approvals == 0
                 && !require_ci
                 && !require_signed_commits
                 && !require_codeowners
+                && commit_message_regex.is_none()
             {
                 return Err(VecoError::InvalidInput(
                     "branch protection must enable at least one enforcement option".into(),
@@ -5249,6 +5770,7 @@ async fn repo_ops_post(
             let id = format!("protect:{canonical}:{slug}");
             let deny_id = format!("protect-deny:{canonical}:{slug}");
             let req_id = format!("protect-req:{canonical}:{slug}");
+            let regex_for_rule = commit_message_regex.clone();
             Policy::mutate_locked(
                 &state.config.state_dir,
                 &state.config.policy_path(),
@@ -5267,12 +5789,14 @@ async fn repo_ops_post(
                             require_ci: None,
                             require_signed_commits: None,
                             require_codeowners: None,
+                            commit_message_regex: None,
                         });
                     }
                     if require_approvals > 0
                         || require_ci
                         || require_signed_commits
                         || require_codeowners
+                        || regex_for_rule.is_some()
                     {
                         policy.rules.push(PolicyRule {
                             id: req_id,
@@ -5290,6 +5814,7 @@ async fn repo_ops_post(
                             require_ci: require_ci.then_some(true),
                             require_signed_commits: require_signed_commits.then_some(true),
                             require_codeowners: require_codeowners.then_some(true),
+                            commit_message_regex: regex_for_rule,
                         });
                     }
                     Ok(())
@@ -5303,6 +5828,7 @@ async fn repo_ops_post(
                 "require_ci": require_ci,
                 "require_signed_commits": require_signed_commits,
                 "require_codeowners": require_codeowners,
+                "commit_message_regex": commit_message_regex,
             })))
         }
         "ci/trigger" => {
@@ -6669,10 +7195,121 @@ fn sanitize_protection_slug(pattern: &str) -> Result<String> {
     Ok(slug)
 }
 
+fn sanitize_attachment_filename(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(VecoError::InvalidInput(format!(
+            "invalid attachment filename: '{raw}'"
+        )));
+    }
+    let clean: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return Err(VecoError::InvalidInput(
+            "invalid attachment filename".into(),
+        ));
+    }
+    Ok(clean)
+}
+
+fn guess_safe_attachment_mime(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".txt") || lower.ends_with(".log") {
+        "text/plain; charset=utf-8"
+    } else if lower.ends_with(".md") {
+        "text/markdown; charset=utf-8"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn resolve_safe_attachment_mime(filename: &str, requested: Option<&str>) -> Result<&'static str> {
+    if let Some(req) = requested {
+        let base = req.split(';').next().unwrap_or(req).trim();
+        if matches!(
+            base,
+            "text/html"
+                | "application/xhtml+xml"
+                | "image/svg+xml"
+                | "application/javascript"
+                | "text/javascript"
+        ) {
+            return Err(VecoError::InvalidInput(format!(
+                "disallowed active content type for attachment: {base}"
+            )));
+        }
+    }
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".xhtml")
+        || lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+    {
+        return Err(VecoError::InvalidInput(format!(
+            "disallowed active file extension for attachment: {filename}"
+        )));
+    }
+    Ok(guess_safe_attachment_mime(filename))
+}
+
+fn enforce_commit_subject_regexes(subject: &str, patterns: &[String]) -> Result<()> {
+    for pat in patterns {
+        let re = regex::Regex::new(pat).map_err(|e| {
+            VecoError::InvalidInput(format!("invalid commit_message_regex '{pat}': {e}"))
+        })?;
+        if !re.is_match(subject) {
+            return Err(VecoError::Forbidden(format!(
+                "commit subject '{subject}' does not match policy regex '{pat}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+struct BranchProtectionEntry {
+    pattern: String,
+    block_force_push: bool,
+    require_approvals: u32,
+    require_ci: bool,
+    require_signed: bool,
+    require_codeowners: bool,
+    commit_message_regex: Option<String>,
+}
+
 fn list_repo_branch_protections(policy: &Policy, canonical: &str) -> Vec<Value> {
     let deny_prefix = format!("protect-deny:{canonical}:");
     let req_prefix = format!("protect-req:{canonical}:");
-    let mut grouped: std::collections::BTreeMap<String, (String, bool, u32, bool, bool, bool)> =
+    let mut grouped: std::collections::BTreeMap<String, BranchProtectionEntry> =
         std::collections::BTreeMap::new();
     for rule in &policy.rules {
         if let Some(slug) = rule.id.strip_prefix(&deny_prefix) {
@@ -6683,8 +7320,16 @@ fn list_repo_branch_protections(policy: &Policy, canonical: &str) -> Vec<Value> 
                 .unwrap_or_else(|| slug.to_string());
             let entry = grouped
                 .entry(slug.to_string())
-                .or_insert((pat, false, 0, false, false, false));
-            entry.1 = true;
+                .or_insert_with(|| BranchProtectionEntry {
+                    pattern: pat,
+                    block_force_push: false,
+                    require_approvals: 0,
+                    require_ci: false,
+                    require_signed: false,
+                    require_codeowners: false,
+                    commit_message_regex: None,
+                });
+            entry.block_force_push = true;
         } else if let Some(slug) = rule.id.strip_prefix(&req_prefix) {
             let pat = rule
                 .refs
@@ -6693,38 +7338,40 @@ fn list_repo_branch_protections(policy: &Policy, canonical: &str) -> Vec<Value> 
                 .unwrap_or_else(|| slug.to_string());
             let entry = grouped
                 .entry(slug.to_string())
-                .or_insert((pat, false, 0, false, false, false));
-            entry.2 = entry.2.max(rule.require_approvals.unwrap_or(0));
-            entry.3 |= rule.require_ci == Some(true);
-            entry.4 |= rule.require_signed_commits == Some(true);
-            entry.5 |= rule.require_codeowners == Some(true);
+                .or_insert_with(|| BranchProtectionEntry {
+                    pattern: pat,
+                    block_force_push: false,
+                    require_approvals: 0,
+                    require_ci: false,
+                    require_signed: false,
+                    require_codeowners: false,
+                    commit_message_regex: None,
+                });
+            entry.require_approvals = entry
+                .require_approvals
+                .max(rule.require_approvals.unwrap_or(0));
+            entry.require_ci |= rule.require_ci == Some(true);
+            entry.require_signed |= rule.require_signed_commits == Some(true);
+            entry.require_codeowners |= rule.require_codeowners == Some(true);
+            if let Some(ref re) = rule.commit_message_regex {
+                entry.commit_message_regex = Some(re.clone());
+            }
         }
     }
     grouped
         .into_iter()
-        .map(
-            |(
-                slug,
-                (
-                    pat,
-                    block_force_push,
-                    require_approvals,
-                    require_ci,
-                    require_signed,
-                    require_codeowners,
-                ),
-            )| {
-                json!({
-                    "id": format!("protect:{canonical}:{slug}"),
-                    "branch_pattern": pat,
-                    "block_force_push": block_force_push,
-                    "require_approvals": require_approvals,
-                    "require_ci": require_ci,
-                    "require_signed_commits": require_signed,
-                    "require_codeowners": require_codeowners,
-                })
-            },
-        )
+        .map(|(slug, e)| {
+            json!({
+                "id": format!("protect:{canonical}:{slug}"),
+                "branch_pattern": e.pattern,
+                "block_force_push": e.block_force_push,
+                "require_approvals": e.require_approvals,
+                "require_ci": e.require_ci,
+                "require_signed_commits": e.require_signed,
+                "require_codeowners": e.require_codeowners,
+                "commit_message_regex": e.commit_message_regex,
+            })
+        })
         .collect()
 }
 

@@ -178,6 +178,7 @@ async fn phase1_dashboard_inbox_restart_reconcile_and_acl_revocation() {
         require_ci: None,
         require_signed_commits: None,
         require_codeowners: None,
+        commit_message_regex: None,
     });
     policy.save(&cfg.policy_path()).unwrap();
 
@@ -512,6 +513,7 @@ async fn phase3_patch_stacks_review_delta_suggestions_and_merge_queue_invariants
         require_ci: None,
         require_signed_commits: None,
         require_codeowners: None,
+        commit_message_regex: None,
     });
     policy.rules.push(PolicyRule {
         id: "protect-main-ci".into(),
@@ -525,6 +527,7 @@ async fn phase3_patch_stacks_review_delta_suggestions_and_merge_queue_invariants
         require_ci: Some(true),
         require_signed_commits: None,
         require_codeowners: None,
+        commit_message_regex: None,
     });
     policy.save(&cfg.policy_path()).unwrap();
 

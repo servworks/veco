@@ -172,6 +172,8 @@ mod tests {
             require_ci: false,
             require_signed_commits: false,
             require_codeowners: false,
+            commit_message_regex: None,
+            commit_message_regexes: Vec::new(),
         };
         assert!(
             CobStore::merge_patch(

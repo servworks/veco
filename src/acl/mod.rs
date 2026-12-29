@@ -91,6 +91,9 @@ pub struct PolicyRule {
     /// Whether approval from matched CODEOWNERS is required for matching ref/action.
     #[serde(default)]
     pub require_codeowners: Option<bool>,
+    /// Optional commit-message regex lint enforced on pushes matching this rule.
+    #[serde(default)]
+    pub commit_message_regex: Option<String>,
 }
 
 fn default_allow() -> Effect {
@@ -134,6 +137,7 @@ impl Policy {
                     require_ci: None,
                     require_signed_commits: None,
                     require_codeowners: None,
+                    commit_message_regex: None,
                 },
                 PolicyRule {
                     id: "owner-own-namespace".to_string(),
@@ -159,6 +163,7 @@ impl Policy {
                     require_ci: None,
                     require_signed_commits: None,
                     require_codeowners: None,
+                    commit_message_regex: None,
                 },
                 PolicyRule {
                     id: "protect-main".to_string(),
@@ -172,6 +177,7 @@ impl Policy {
                     require_ci: None,
                     require_signed_commits: None,
                     require_codeowners: None,
+                    commit_message_regex: None,
                 },
             ],
         }
@@ -332,6 +338,16 @@ impl Policy {
             }
             for pat in &rule.refs {
                 compile_glob(pat)?;
+            }
+            if let Some(ref re_pat) = rule.commit_message_regex
+                && !re_pat.trim().is_empty()
+            {
+                regex::Regex::new(re_pat.trim()).map_err(|e| {
+                    VecoError::InvalidInput(format!(
+                        "rule '{}' has invalid commit_message_regex '{}': {e}",
+                        rule.id, re_pat
+                    ))
+                })?;
             }
             for pat in &rule.actions {
                 compile_glob(pat)?;

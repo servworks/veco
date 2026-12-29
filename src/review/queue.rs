@@ -133,6 +133,7 @@ impl MergeQueueEngine {
                 requirements: BranchRequirements::default(),
                 approvals: patch.approval_count(),
                 ci_statuses: vec![],
+                signature_store: Some(store.clone()),
             },
         )?;
         let entry = MergeQueueEntry {

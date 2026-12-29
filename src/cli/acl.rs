@@ -274,6 +274,7 @@ pub fn handle_acl(cmd: AclCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
                 require_ci: None,
                 require_signed_commits: None,
                 require_codeowners: None,
+                commit_message_regex: None,
             };
             Policy::mutate_locked(&cfg.state_dir, &policy_path, |policy| {
                 policy.upsert_rule(rule.clone())

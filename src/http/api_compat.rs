@@ -1303,6 +1303,16 @@ async fn repo_wildcard_post(
                 || push_dec.requirements.require_signed_commits,
             require_codeowners: dec.requirements.require_codeowners
                 || push_dec.requirements.require_codeowners,
+            commit_message_regex: dec
+                .requirements
+                .commit_message_regex
+                .or(push_dec.requirements.commit_message_regex),
+            commit_message_regexes: dec
+                .requirements
+                .commit_message_regexes
+                .into_iter()
+                .chain(push_dec.requirements.commit_message_regexes)
+                .collect(),
         };
         if merged_reqs.require_signed_commits {
             let repo = open_gix(&bare)?;
@@ -1357,7 +1367,7 @@ async fn repo_wildcard_post(
                 false,
             )?;
         }
-        let (merged, res) = CobStore::merge_patch_with_options(
+        let (merged, res) = CobStore::merge_patch_with_store(
             &bare,
             &preview.id,
             strat,
@@ -1365,6 +1375,7 @@ async fn repo_wildcard_post(
             merged_reqs,
             rec.ci_statuses.clone(),
             delete_branch,
+            Some(&state.store),
         )?;
         let _ = crate::review::retarget_stack_children(&bare, &merged, &author);
         crate::http::api_veco::publish_api_push(

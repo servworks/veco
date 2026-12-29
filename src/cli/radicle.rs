@@ -1987,7 +1987,7 @@ pub fn handle_patch(
                     )));
                 }
             }
-            let (merged, res) = CobStore::merge_patch_with_options(
+            let (merged, res) = CobStore::merge_patch_with_store(
                 &bare,
                 &id,
                 strat,
@@ -1995,6 +1995,7 @@ pub fn handle_patch(
                 dec.requirements,
                 rec.ci_statuses.clone(),
                 delete_branch,
+                Some(store),
             )?;
             let _ = crate::review::retarget_stack_children(&bare, &merged, &author);
             bus.publish(VecoEvent::CobChanged {

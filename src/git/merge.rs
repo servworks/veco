@@ -61,6 +61,8 @@ pub struct MergeRequest {
     pub approvals: u32,
     /// Known CI statuses for the repository.
     pub ci_statuses: Vec<CiStatusRecord>,
+    /// Optional `StateStore` used to verify SSH and OpenPGP commit signatures against registered user keys.
+    pub signature_store: Option<crate::store::StateStore>,
 }
 
 /// Outcome of a successful merge, squash, or rebase.
@@ -126,9 +128,14 @@ pub(crate) fn prepare_merge(bare_dir: &Path, req: &MergeRequest) -> Result<(Stri
     if req.requirements.require_signed_commits {
         let to_check = list_commits_to_replay(bare_dir, &base_oid, &head_oid)?;
         for cid in &to_check {
-            if !commit_has_signature(&repo, cid)? {
+            let sig = match req.signature_store.as_ref() {
+                Some(store) => crate::git::verify::verify_commit_signature(&repo, cid, store)?,
+                None => crate::git::verify::verify_commit_signature_self(&repo, cid)?,
+            };
+            if !sig.verified {
                 return Err(VecoError::Forbidden(format!(
-                    "branch requires signed commits; unsigned commit {cid}"
+                    "branch requires signed commits; commit {cid} rejected ({})",
+                    sig.reason
                 )));
             }
         }

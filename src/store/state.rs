@@ -923,40 +923,65 @@ impl StateStore {
         Ok(removed)
     }
 
-    /// Adds a GPG public key to a user record.
+    /// Adds a validated OpenPGP public key to a user record, enforcing global key uniqueness across all users.
     pub fn add_user_gpg_key(
         &self,
         username: &str,
         key_id: &str,
         public_key: &str,
     ) -> Result<GpgKeyRecord> {
-        let key_id_clean = key_id.trim().to_string();
-        if key_id_clean.is_empty() || public_key.trim().is_empty() {
+        let public_key_clean = public_key.trim();
+        if public_key_clean.is_empty() {
             return Err(VecoError::InvalidInput(
-                "GPG key_id and public_key must be non-empty".to_string(),
+                "GPG public_key must be non-empty".to_string(),
             ));
         }
-        let mut created = None;
-        self.update_user(username, |u| {
-            if u.gpg_keys
-                .iter()
-                .any(|k| k.key_id.eq_ignore_ascii_case(&key_id_clean))
-            {
-                return Err(VecoError::Conflict(format!(
-                    "GPG key already registered: {key_id_clean}"
-                )));
+        let (canonical_fp, new_fps) =
+            crate::git::verify::parse_and_validate_pgp_public_key(public_key_clean)?;
+        let requested_id = key_id.trim();
+        let key_id_clean = if requested_id.is_empty() {
+            canonical_fp.clone()
+        } else {
+            requested_id.to_string()
+        };
+
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "namespaces"))?;
+        let mut users: Vec<UserRecord> = read_json_or_default(&self.users_path())?;
+        let needle = username.trim().to_ascii_lowercase();
+
+        for existing_user in &users {
+            for k in &existing_user.gpg_keys {
+                if k.key_id.eq_ignore_ascii_case(&key_id_clean)
+                    || k.key_id.eq_ignore_ascii_case(&canonical_fp)
+                {
+                    return Err(VecoError::Conflict(format!(
+                        "GPG key already registered: {key_id_clean}"
+                    )));
+                }
+                if let Ok((_, existing_fps)) =
+                    crate::git::verify::parse_and_validate_pgp_public_key(&k.public_key)
+                    && !existing_fps.is_disjoint(&new_fps)
+                {
+                    return Err(VecoError::Conflict(format!(
+                        "GPG key fingerprint {canonical_fp} is already registered"
+                    )));
+                }
             }
-            let rec = GpgKeyRecord {
-                id: Uuid::new_v4(),
-                key_id: key_id_clean,
-                public_key: public_key.trim().to_string(),
-                created_at: Utc::now(),
-            };
-            u.gpg_keys.push(rec.clone());
-            created = Some(rec);
-            Ok(())
-        })?;
-        Ok(created.expect("created GPG key"))
+        }
+
+        let target = users
+            .iter_mut()
+            .find(|u| u.username == needle)
+            .ok_or_else(|| VecoError::NotFound(format!("user not found: {username}")))?;
+        let rec = GpgKeyRecord {
+            id: Uuid::new_v4(),
+            key_id: key_id_clean,
+            public_key: public_key_clean.to_string(),
+            created_at: Utc::now(),
+        };
+        target.gpg_keys.push(rec.clone());
+        write_json_atomic(&self.users_path(), &users, false)?;
+        Ok(rec)
     }
 
     /// Removes a GPG key by UUID or key ID from a user record.

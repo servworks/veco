@@ -113,6 +113,38 @@ pub fn validate_webhook_url_with_allowlist(raw_url: &str, allowed_cidrs: &[IpNet
     validate_webhook_url_inner(raw_url, false, allowed_cidrs).map(|_| ())
 }
 
+/// Parses configured `webhooks.allowed_cidrs` entries (bare IPs or CIDRs) into `IpNet`s.
+pub(crate) fn parse_allowed_cidrs(entries: &[String]) -> Vec<IpNet> {
+    entries
+        .iter()
+        .filter_map(|raw| oath::config::parse_ip_or_cidr(raw).ok())
+        .collect()
+}
+
+/// Resolves and validates `raw_url` off-thread (failing closed on DNS errors) and returns a
+/// redirect-disabled `reqwest::Client` pinned to the validated `SocketAddr`s against DNS rebinding.
+pub(crate) async fn build_pinned_http_client(
+    raw_url: &str,
+    allowed_cidrs: Vec<IpNet>,
+    timeout: Duration,
+) -> Result<Client> {
+    let url_owned = raw_url.to_string();
+    let (bare_host, validated_addrs) = tokio::task::spawn_blocking(move || {
+        validate_webhook_url_inner(&url_owned, true, &allowed_cidrs)
+    })
+    .await
+    .map_err(|e| VecoError::Internal(format!("SSRF DNS resolution join error: {e}")))??;
+    let mut builder = Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if bare_host.parse::<IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(&bare_host, &validated_addrs);
+    }
+    builder
+        .build()
+        .map_err(|e| VecoError::Internal(format!("HTTP client build failed: {e}")))
+}
+
 fn validate_webhook_url_inner(
     raw_url: &str,
     require_dns_resolution: bool,

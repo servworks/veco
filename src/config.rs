@@ -40,6 +40,90 @@ pub struct VecoConfig {
     pub backup: BackupConfig,
     /// Built-in maintenance scheduler settings.
     pub maint: MaintConfig,
+    /// Optional outbound notification dispatcher settings (`[notifications]`).
+    pub notifications: NotificationsConfig,
+    /// Optional per-repo size quota and commit-message lint settings (`[limits]`).
+    pub limits: LimitsConfig,
+}
+
+/// Outbound notifications dispatcher configuration (`[notifications]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    /// Enable outbound notifications dispatch from the event bus.
+    pub enabled: bool,
+    /// Optional generic webhook URL (SSRF-guarded).
+    pub webhook_url: Option<String>,
+    /// Optional HMAC-SHA256 signing secret for `webhook_url`.
+    pub webhook_secret: Option<String>,
+    /// Optional `ntfy` server base URL (e.g. `https://ntfy.sh`).
+    pub ntfy_url: Option<String>,
+    /// Optional `ntfy` topic name.
+    pub ntfy_topic: Option<String>,
+    /// Optional Bearer token for `ntfy`.
+    pub ntfy_token: Option<String>,
+    /// Optional Matrix homeserver base URL.
+    pub matrix_homeserver: Option<String>,
+    /// Optional Matrix room ID (`!room:example.com`).
+    pub matrix_room_id: Option<String>,
+    /// Optional Matrix access token.
+    pub matrix_token: Option<String>,
+    /// Event kinds to forward (`push`, `cob`, `ci`, `*`). Empty defaults to all.
+    pub events: Vec<String>,
+}
+
+/// Per-repository push quota and commit-message lint limits (`[limits]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    /// Maximum allowed repository disk size in MiB (`None` = unlimited).
+    pub max_repo_mb: Option<u64>,
+    /// Maximum allowed single-push object size in MiB (`None` = unlimited).
+    pub max_push_mb: Option<u64>,
+    /// Optional regex enforced on every pushed commit subject line.
+    pub commit_message_regex: Option<String>,
+}
+
+impl NotificationsConfig {
+    /// Validates configured notification sink URLs (http/https scheme and host).
+    pub fn validate(&self) -> Result<()> {
+        for (label, raw) in [
+            ("notifications.webhook_url", self.webhook_url.as_deref()),
+            ("notifications.ntfy_url", self.ntfy_url.as_deref()),
+            (
+                "notifications.matrix_homeserver",
+                self.matrix_homeserver.as_deref(),
+            ),
+        ] {
+            if let Some(u) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+                let parsed = reqwest::Url::parse(u).map_err(|e| {
+                    crate::error::VecoError::InvalidInput(format!("invalid {label} '{u}': {e}"))
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    return Err(crate::error::VecoError::InvalidInput(format!(
+                        "{label} must be an http:// or https:// URL with a host"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LimitsConfig {
+    /// Validates `[limits]` settings, including compiling `commit_message_regex` if configured.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ref pat) = self.commit_message_regex
+            && !pat.trim().is_empty()
+        {
+            regex::Regex::new(pat.trim()).map_err(|e| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid limits.commit_message_regex '{pat}': {e}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// Network and socket configuration for `veco serve`.
@@ -1120,6 +1204,8 @@ impl Default for VecoConfig {
             webhooks: WebhooksConfig::default(),
             backup: BackupConfig::default(),
             maint: MaintConfig::default(),
+            notifications: NotificationsConfig::default(),
+            limits: LimitsConfig::default(),
         }
     }
 }
@@ -1252,6 +1338,8 @@ impl VecoConfig {
         cfg.lfs.validate()?;
         cfg.webhooks.validate()?;
         cfg.backup.validate()?;
+        cfg.notifications.validate()?;
+        cfg.limits.validate()?;
         Ok(cfg)
     }
 
