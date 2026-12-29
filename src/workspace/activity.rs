@@ -530,7 +530,8 @@ impl ActivityIndexStore {
             } => Self::rewrite_repo_path(store, *repo_uuid, new_path),
             VecoEvent::RepoCreated { .. }
             | VecoEvent::RepoTrashed { .. }
-            | VecoEvent::RepoRestored { .. } => Ok(0),
+            | VecoEvent::RepoRestored { .. }
+            | VecoEvent::Radicle { .. } => Ok(0),
         }
     }
 

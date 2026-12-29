@@ -2,6 +2,7 @@
 
 pub mod api_auth;
 pub mod api_compat;
+pub mod api_radicle_seed;
 mod api_tracker;
 pub mod api_veco;
 pub mod api_workspace;
@@ -97,6 +98,8 @@ pub struct AppState {
     pub archive_semaphore: Arc<Semaphore>,
     /// Concurrency limit for active SSE event subscribers.
     pub sse_semaphore: Arc<Semaphore>,
+    /// Concurrency limit for in-process `jj-lib` revset evaluations.
+    pub revset_semaphore: Arc<Semaphore>,
     /// Optional RFC 8693 token exchanger for proxying Git LFS batch requests.
     pub lfs_exchanger: Option<Arc<oath::client::TokenExchanger>>,
     /// Bounded cache of per-caller RFC 8693 token exchangers for LFS proxy requests.
@@ -108,6 +111,7 @@ pub struct AppState {
 const MAX_CONCURRENT_GIT_PROCS: usize = 64;
 const MAX_CONCURRENT_ARCHIVES: usize = 16;
 const MAX_CONCURRENT_SSE_SUBSCRIBERS: usize = 256;
+const MAX_CONCURRENT_REVSETS: usize = 8;
 const API_REQUEST_TIMEOUT_SECS: u64 = 30;
 
 impl AppState {
@@ -118,6 +122,7 @@ impl AppState {
         config.lfs.validate()?;
         config.webhooks.validate()?;
         config.backup.validate()?;
+        config.radicle.validate()?;
         let jwt = JwtEngine::from_config(config.auth.token.as_ref(), &config.state_dir)?;
         let auth = AuthService::new(store.clone());
         let external_auth = ExternalAuthAdapter::new(config.auth.clone(), store.clone());
@@ -159,6 +164,7 @@ impl AppState {
             git_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GIT_PROCS)),
             archive_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARCHIVES)),
             sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_SUBSCRIBERS)),
+            revset_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REVSETS)),
             lfs_exchanger,
             lfs_caller_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         })
@@ -397,6 +403,7 @@ pub fn build_router(state: AppState, via_unix_socket: bool) -> Router {
         .route("/api/v1/schema", get(schema_handler))
         .merge(api_auth::router())
         .merge(api_veco::router())
+        .merge(api_radicle_seed::router(state.clone()))
         .merge(api_tracker::router())
         .layer(middleware::from_fn(api_timeout_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024));
@@ -459,7 +466,20 @@ async fn api_timeout_middleware(req: Request<Body>, next: Next) -> Response {
     if path.ends_with("/-/archive") || (path.contains("/releases/") && path.ends_with("/assets")) {
         return next.run(req).await;
     }
-    match tokio::time::timeout(Duration::from_secs(API_REQUEST_TIMEOUT_SECS), next.run(req)).await {
+    let timeout_secs = if path.starts_with("/rad/") {
+        60
+    } else if path.starts_with("/api/v1/veco/rad/connect")
+        || path.starts_with("/api/v1/veco/rad/seed")
+        || path.starts_with("/api/v1/veco/rad/fetch")
+        || path.ends_with("/-/rad/sync")
+        || path.ends_with("/-/rad/publish")
+        || path.ends_with("/import")
+    {
+        180
+    } else {
+        API_REQUEST_TIMEOUT_SECS
+    };
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), next.run(req)).await {
         Ok(resp) => resp,
         Err(_) => (
             StatusCode::GATEWAY_TIMEOUT,

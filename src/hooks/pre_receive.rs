@@ -129,6 +129,19 @@ pub fn check_pre_receive(
     let audit = AuditLog::new(&cfg.state_dir);
     let repo_rec = store.get_repo_by_path(repo_path)?;
 
+    if let Some(max_repo_mb) = cfg.limits.max_repo_mb
+        && updates.iter().any(|u| u.new_oid != ZERO_OID)
+    {
+        let current_bytes = dir_disk_bytes(bare_dir);
+        let limit_bytes = max_repo_mb.saturating_mul(1024 * 1024);
+        if current_bytes > limit_bytes {
+            return Err(VecoError::Forbidden(format!(
+                "push rejected: repository disk usage ({} MiB) exceeds quota ({max_repo_mb} MiB)",
+                current_bytes / (1024 * 1024)
+            )));
+        }
+    }
+
     for upd in updates {
         if is_internal_ref(&upd.ref_name) {
             return Err(VecoError::Forbidden(format!(
@@ -155,6 +168,98 @@ pub fn check_pre_receive(
             )));
         }
 
+        if let Some(max_push_mb) = cfg.limits.max_push_mb
+            && upd.new_oid != ZERO_OID
+        {
+            let mut cmd = Command::new("git");
+            cmd.arg("--git-dir")
+                .arg(bare_dir)
+                .args(["rev-list", "--objects", "--disk-usage"]);
+            if upd.old_oid == ZERO_OID {
+                cmd.args([upd.new_oid.as_str(), "--not", "--all"]);
+            } else {
+                cmd.arg(format!("{}..{}", upd.old_oid, upd.new_oid));
+            }
+            let out = cmd.output()?;
+            if !out.status.success() {
+                return Err(VecoError::Forbidden(format!(
+                    "push rejected on '{}': failed to measure push object size",
+                    upd.ref_name
+                )));
+            }
+            let push_bytes = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| {
+                    VecoError::Forbidden(format!(
+                        "push rejected on '{}': unreadable push object size output",
+                        upd.ref_name
+                    ))
+                })?;
+            let limit_bytes = max_push_mb.saturating_mul(1024 * 1024);
+            if push_bytes > limit_bytes {
+                return Err(VecoError::Forbidden(format!(
+                    "push rejected on '{}': push size ({} MiB) exceeds max_push_mb ({max_push_mb} MiB)",
+                    upd.ref_name,
+                    push_bytes / (1024 * 1024)
+                )));
+            }
+        }
+
+        let lint_patterns = decision
+            .requirements
+            .all_commit_message_regexes(cfg.limits.commit_message_regex.as_deref());
+        if !lint_patterns.is_empty()
+            && upd.new_oid != ZERO_OID
+            && upd.ref_name.starts_with("refs/heads/")
+        {
+            let compiled: Vec<(&str, regex::Regex)> = lint_patterns
+                .into_iter()
+                .map(|pat| {
+                    regex::Regex::new(pat).map(|re| (pat, re)).map_err(|e| {
+                        VecoError::InvalidInput(format!(
+                            "invalid commit_message_regex '{pat}': {e}"
+                        ))
+                    })
+                })
+                .collect::<Result<_>>()?;
+            let mut cmd = Command::new("git");
+            cmd.arg("--git-dir").arg(bare_dir).args([
+                "log",
+                "--max-count=1000",
+                "--format=%H%x1f%s%x00",
+            ]);
+            if upd.old_oid == ZERO_OID {
+                cmd.args([upd.new_oid.as_str(), "--not", "--all"]);
+            } else {
+                cmd.arg(format!("{}..{}", upd.old_oid, upd.new_oid));
+            }
+            let out = cmd.output()?;
+            if !out.status.success() {
+                return Err(VecoError::Forbidden(format!(
+                    "push rejected on '{}': failed to inspect commit messages",
+                    upd.ref_name
+                )));
+            }
+            for rec in String::from_utf8_lossy(&out.stdout).split('\0') {
+                let rec = rec.trim_start_matches(['\r', '\n']);
+                if rec.is_empty() {
+                    continue;
+                }
+                let Some((cid, subject)) = rec.split_once('\x1f') else {
+                    continue;
+                };
+                for (pat, re) in &compiled {
+                    if !re.is_match(subject) {
+                        return Err(VecoError::Forbidden(format!(
+                            "push rejected on '{}': commit {cid} subject '{subject}' does not match policy regex '{pat}'",
+                            upd.ref_name
+                        )));
+                    }
+                }
+            }
+        }
+
         // Enforce `require_ci` on direct pushes when configured and not bypassed.
         if decision.requirements.require_ci && upd.new_oid != ZERO_OID {
             let checks_ok = repo_rec.as_ref().is_some_and(|r| {
@@ -178,16 +283,16 @@ pub fn check_pre_receive(
             && upd.new_oid != ZERO_OID
             && upd.ref_name.starts_with("refs/heads/")
         {
-            let range = if upd.old_oid == ZERO_OID {
-                upd.new_oid.clone()
-            } else {
-                format!("{}..{}", upd.old_oid, upd.new_oid)
-            };
-            let out = Command::new("git")
-                .arg("--git-dir")
+            let mut cmd = Command::new("git");
+            cmd.arg("--git-dir")
                 .arg(bare_dir)
-                .args(["rev-list", "--max-count=1000", &range])
-                .output()?;
+                .args(["rev-list", "--max-count=1000"]);
+            if upd.old_oid == ZERO_OID {
+                cmd.args([upd.new_oid.as_str(), "--not", "--all"]);
+            } else {
+                cmd.arg(format!("{}..{}", upd.old_oid, upd.new_oid));
+            }
+            let out = cmd.output()?;
             if !out.status.success() {
                 return Err(VecoError::Forbidden(format!(
                     "push rejected on '{}': failed to inspect commit signatures",
@@ -271,6 +376,27 @@ pub fn classify_ref_action(bare_dir: &Path, upd: &RefUpdate) -> &'static str {
     } else {
         "ref:force-push"
     }
+}
+
+fn dir_disk_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 fn is_ancestor(bare_dir: &Path, old_oid: &str, new_oid: &str) -> bool {

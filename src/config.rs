@@ -40,6 +40,90 @@ pub struct VecoConfig {
     pub backup: BackupConfig,
     /// Built-in maintenance scheduler settings.
     pub maint: MaintConfig,
+    /// Optional outbound notification dispatcher settings (`[notifications]`).
+    pub notifications: NotificationsConfig,
+    /// Optional per-repo size quota and commit-message lint settings (`[limits]`).
+    pub limits: LimitsConfig,
+}
+
+/// Outbound notifications dispatcher configuration (`[notifications]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    /// Enable outbound notifications dispatch from the event bus.
+    pub enabled: bool,
+    /// Optional generic webhook URL (SSRF-guarded).
+    pub webhook_url: Option<String>,
+    /// Optional HMAC-SHA256 signing secret for `webhook_url`.
+    pub webhook_secret: Option<String>,
+    /// Optional `ntfy` server base URL (e.g. `https://ntfy.sh`).
+    pub ntfy_url: Option<String>,
+    /// Optional `ntfy` topic name.
+    pub ntfy_topic: Option<String>,
+    /// Optional Bearer token for `ntfy`.
+    pub ntfy_token: Option<String>,
+    /// Optional Matrix homeserver base URL.
+    pub matrix_homeserver: Option<String>,
+    /// Optional Matrix room ID (`!room:example.com`).
+    pub matrix_room_id: Option<String>,
+    /// Optional Matrix access token.
+    pub matrix_token: Option<String>,
+    /// Event kinds to forward (`push`, `cob`, `ci`, `*`). Empty defaults to all.
+    pub events: Vec<String>,
+}
+
+/// Per-repository push quota and commit-message lint limits (`[limits]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    /// Maximum allowed repository disk size in MiB (`None` = unlimited).
+    pub max_repo_mb: Option<u64>,
+    /// Maximum allowed single-push object size in MiB (`None` = unlimited).
+    pub max_push_mb: Option<u64>,
+    /// Optional regex enforced on every pushed commit subject line.
+    pub commit_message_regex: Option<String>,
+}
+
+impl NotificationsConfig {
+    /// Validates configured notification sink URLs (http/https scheme and host).
+    pub fn validate(&self) -> Result<()> {
+        for (label, raw) in [
+            ("notifications.webhook_url", self.webhook_url.as_deref()),
+            ("notifications.ntfy_url", self.ntfy_url.as_deref()),
+            (
+                "notifications.matrix_homeserver",
+                self.matrix_homeserver.as_deref(),
+            ),
+        ] {
+            if let Some(u) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+                let parsed = reqwest::Url::parse(u).map_err(|e| {
+                    crate::error::VecoError::InvalidInput(format!("invalid {label} '{u}': {e}"))
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    return Err(crate::error::VecoError::InvalidInput(format!(
+                        "{label} must be an http:// or https:// URL with a host"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LimitsConfig {
+    /// Validates `[limits]` settings, including compiling `commit_message_regex` if configured.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ref pat) = self.commit_message_regex
+            && !pat.trim().is_empty()
+        {
+            regex::Regex::new(pat.trim()).map_err(|e| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid limits.commit_message_regex '{pat}': {e}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// Network and socket configuration for `veco serve`.
@@ -275,6 +359,217 @@ impl AuthConfig {
     }
 }
 
+/// Default seeding policy for unknown repositories on the embedded Radicle node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadicleSeedingPolicy {
+    /// Block unknown repositories unless explicitly seeded or locally published.
+    #[default]
+    Block,
+    /// Automatically seed public repositories discovered on the Radicle network.
+    Allow,
+}
+
+/// Seeding scope applied when seeding repositories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadicleSeedingScope {
+    /// Seed only delegate and followed peer namespaces.
+    #[default]
+    Followed,
+    /// Seed all peer namespaces for the repository.
+    All,
+}
+
+/// Gossip message relay policy for the embedded Radicle node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadicleRelayMode {
+    /// Relay gossip automatically when `external_addresses` is non-empty.
+    #[default]
+    Auto,
+    /// Always relay gossip messages.
+    Always,
+    /// Never relay gossip messages.
+    Never,
+}
+
+/// Peer discovery strategy for the embedded Radicle node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadiclePeerMode {
+    /// Dynamically discover and connect to peers across the network.
+    #[default]
+    Dynamic,
+    /// Connect only to explicitly configured `default_seeds`.
+    Static,
+}
+
+/// Transport routing mode for overlay networks (Tor `.onion` and I2P `.b32.i2p`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadicleAddressMode {
+    /// Drop connections targeting this overlay network.
+    #[default]
+    Drop,
+    /// Forward to the global proxy or OS resolver.
+    Forward,
+    /// Route through a dedicated SOCKS5 proxy at `address`.
+    Proxy,
+}
+
+/// Overlay proxy configuration for Tor onion or I2P addresses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadicleProxyConfig {
+    /// Routing mode (`drop`, `forward`, or `proxy`).
+    pub mode: RadicleAddressMode,
+    /// SOCKS5 proxy socket address (e.g. `127.0.0.1:9050`), required when `mode = "proxy"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+/// Resource and rate limits for the embedded `radicle-node`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadicleLimitsConfig {
+    /// Maximum Git pack size accepted per fetch in MiB (upstream default: 500).
+    #[serde(
+        default,
+        alias = "fetch-pack-receive-mb",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fetch_pack_receive_mb: Option<u64>,
+    /// Per-stream fetch inactivity timeout in seconds (raise to 90+ for Tor/I2P).
+    #[serde(
+        default,
+        alias = "fetch-timeout-secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fetch_timeout_secs: Option<u64>,
+    /// Maximum concurrent fetches per peer connection.
+    #[serde(
+        default,
+        alias = "fetch-concurrency",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fetch_concurrency: Option<usize>,
+    /// Maximum inbound peer connections.
+    #[serde(
+        default,
+        alias = "max-inbound",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_inbound: Option<usize>,
+    /// Maximum outbound peer connections.
+    #[serde(
+        default,
+        alias = "max-outbound",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_outbound: Option<usize>,
+    /// Maximum routing table entries before pruning.
+    #[serde(
+        default,
+        alias = "routing-max-size",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub routing_max_size: Option<usize>,
+    /// Maximum gossip entry age in seconds before pruning.
+    #[serde(
+        default,
+        alias = "gossip-max-age-secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gossip_max_age_secs: Option<u64>,
+    /// Maximum open file descriptors for `radicle-node`.
+    #[serde(
+        default,
+        alias = "max-open-files",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_open_files: Option<usize>,
+    /// Maximum routing table entry age in seconds before pruning.
+    #[serde(
+        default,
+        alias = "routing-max-age-secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub routing_max_age_secs: Option<u64>,
+    /// Inbound peer rate limiter fill rate (tokens/sec).
+    #[serde(
+        default,
+        alias = "rate-inbound-fill",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate_inbound_fill: Option<f64>,
+    /// Inbound peer rate limiter burst capacity.
+    #[serde(
+        default,
+        alias = "rate-inbound-cap",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate_inbound_cap: Option<usize>,
+    /// Outbound peer rate limiter fill rate (tokens/sec).
+    #[serde(
+        default,
+        alias = "rate-outbound-fill",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate_outbound_fill: Option<f64>,
+    /// Outbound peer rate limiter burst capacity.
+    #[serde(
+        default,
+        alias = "rate-outbound-cap",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate_outbound_cap: Option<usize>,
+}
+
+/// Public HTTP seed (`radicle-httpd`-compatible) and explorer display configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadicleWebConfig {
+    /// Enable the `radicle-httpd`-compatible seed API and read-only RID Smart HTTP endpoints.
+    pub enabled: bool,
+    /// Allow unauthenticated read-only access to public repositories in `RAD_HOME/storage`.
+    #[serde(alias = "public-read")]
+    pub public_read: bool,
+    /// Curated RIDs highlighted under `?show=pinned`.
+    #[serde(default, alias = "pinned-repos")]
+    pub pinned_repos: Vec<String>,
+    /// Optional human-readable seed node description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional banner image URL for Radicle web explorers.
+    #[serde(default, alias = "banner-url", skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
+    /// Optional avatar image URL for Radicle web explorers.
+    #[serde(default, alias = "avatar-url", skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    /// Allowed CORS origins on public read-only `radicle-httpd` endpoints (defaults to `["*"]`).
+    #[serde(default = "default_radicle_cors", alias = "cors-allow-origins")]
+    pub cors_allow_origins: Vec<String>,
+}
+
+fn default_radicle_cors() -> Vec<String> {
+    vec!["*".to_string()]
+}
+
+impl Default for RadicleWebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            public_read: true,
+            pinned_repos: Vec::new(),
+            description: None,
+            banner_url: None,
+            avatar_url: None,
+            cors_allow_origins: default_radicle_cors(),
+        }
+    }
+}
+
 /// Radicle storage and embedded `radicle-node` P2P settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -305,6 +600,221 @@ pub struct RadicleConfig {
     /// Allow publishing private repositories to Radicle P2P (disabled by default for security).
     #[serde(alias = "allow-private-publish")]
     pub allow_private_publish: bool,
+    /// Default seeding policy (`block` or `allow`).
+    #[serde(default, alias = "seeding-policy")]
+    pub seeding_policy: RadicleSeedingPolicy,
+    /// Default seeding scope (`followed` or `all`) applied when `seeding_policy = "allow"`.
+    #[serde(default, alias = "seeding-scope")]
+    pub seeding_scope: RadicleSeedingScope,
+    /// Publicly advertised P2P addresses (`host:8776`, `ip:8776`, `*.onion:8776`, `*.b32.i2p:8776`).
+    #[serde(default, alias = "external-addresses")]
+    pub external_addresses: Vec<String>,
+    /// Optional global SOCKS5 proxy address (`host:port`) for outbound P2P connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Tor `.onion` address routing configuration.
+    #[serde(default)]
+    pub onion: RadicleProxyConfig,
+    /// I2P `.b32.i2p` address routing configuration.
+    #[serde(default)]
+    pub i2p: RadicleProxyConfig,
+    /// Gossip relay mode (`auto`, `always`, or `never`).
+    #[serde(default)]
+    pub relay: RadicleRelayMode,
+    /// Peer discovery mode (`dynamic` or `static`).
+    #[serde(default)]
+    pub peers: RadiclePeerMode,
+    /// Optional worker thread count for `radicle-node`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workers: Option<usize>,
+    /// Resource and fetch limits for the embedded `radicle-node`.
+    #[serde(default)]
+    pub limits: RadicleLimitsConfig,
+    /// Optional soft disk cap in MiB for `RAD_HOME/storage` enforced before seeding new external repos.
+    #[serde(
+        default,
+        alias = "max-storage-mb",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_storage_mb: Option<u64>,
+    /// Declarative list of external Radicle RIDs to seed on startup (`rad:z...` or `rad:z...:all|followed`).
+    #[serde(default, alias = "seed-repos")]
+    pub seed_repos: Vec<String>,
+    /// Declarative list of peer Node IDs to follow on startup (`z6Mk...` or `z6Mk...:alias`).
+    #[serde(default, alias = "follow-nodes")]
+    pub follow_nodes: Vec<String>,
+    /// Optional Radicle user-agent advertised to peers (e.g. `/veco:0.6.0/`).
+    #[serde(default, alias = "user-agent", skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// Public HTTP seed (`radicle-httpd`-compatible) and explorer display settings.
+    #[serde(default)]
+    pub web: RadicleWebConfig,
+}
+
+impl RadicleConfig {
+    /// Validates Radicle transport addresses, proxy settings, limits, and declarative seed/follow entries.
+    pub fn validate(&self) -> Result<()> {
+        for raw in &self.listen {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            trimmed.parse::<std::net::SocketAddr>().map_err(|e| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid radicle.listen address '{trimmed}': {e}"
+                ))
+            })?;
+        }
+        for raw in &self.external_addresses {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            trimmed.parse::<radicle::node::Address>().map_err(|e| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid radicle.external_addresses entry '{trimmed}': {e}"
+                ))
+            })?;
+        }
+        if let Some(ref raw) = self.proxy
+            && !raw.trim().is_empty()
+        {
+            raw.trim().parse::<std::net::SocketAddr>().map_err(|e| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid radicle.proxy address '{}': {e}",
+                    raw.trim()
+                ))
+            })?;
+        }
+        for (label, cfg) in [("radicle.onion", &self.onion), ("radicle.i2p", &self.i2p)] {
+            if cfg.mode == RadicleAddressMode::Proxy {
+                let addr = cfg
+                    .address
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        crate::error::VecoError::InvalidInput(format!(
+                            "{label}.address is required when mode = \"proxy\""
+                        ))
+                    })?;
+                addr.parse::<std::net::SocketAddr>().map_err(|e| {
+                    crate::error::VecoError::InvalidInput(format!(
+                        "invalid {label}.address '{addr}': {e}"
+                    ))
+                })?;
+            }
+        }
+        if let Some(0) = self.workers {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.workers must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.fetch_pack_receive_mb {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.fetch_pack_receive_mb must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.fetch_timeout_secs {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.fetch_timeout_secs must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.fetch_concurrency {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.fetch_concurrency must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.max_inbound {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.max_inbound must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.max_outbound {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.max_outbound must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.routing_max_size {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.routing_max_size must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.gossip_max_age_secs {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.gossip_max_age_secs must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.max_open_files {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.max_open_files must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.routing_max_age_secs {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.routing_max_age_secs must be >= 1".into(),
+            ));
+        }
+        if let Some(fill) = self.limits.rate_inbound_fill
+            && (!fill.is_finite() || fill <= 0.0)
+        {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.rate_inbound_fill must be a finite positive number".into(),
+            ));
+        }
+        if let Some(0) = self.limits.rate_inbound_cap {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.rate_inbound_cap must be >= 1".into(),
+            ));
+        }
+        if let Some(fill) = self.limits.rate_outbound_fill
+            && (!fill.is_finite() || fill <= 0.0)
+        {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.rate_outbound_fill must be a finite positive number".into(),
+            ));
+        }
+        if let Some(0) = self.limits.rate_outbound_cap {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.rate_outbound_cap must be >= 1".into(),
+            ));
+        }
+        if let Some(ref ua) = self.user_agent
+            && !ua.trim().is_empty()
+        {
+            ua.trim().parse::<radicle::node::UserAgent>().map_err(|e| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid radicle.user_agent '{}': {e}",
+                    ua.trim()
+                ))
+            })?;
+        }
+        if let Some(0) = self.max_storage_mb {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.max_storage_mb must be >= 1".into(),
+            ));
+        }
+        for raw in &self.seed_repos {
+            if !raw.trim().is_empty() {
+                crate::radicle::node::parse_seed_repo_spec(raw, self.seeding_scope.into())?;
+            }
+        }
+        for raw in &self.follow_nodes {
+            if !raw.trim().is_empty() {
+                crate::radicle::node::parse_follow_node_spec(raw)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<RadicleSeedingScope> for radicle::node::policy::Scope {
+    fn from(scope: RadicleSeedingScope) -> Self {
+        match scope {
+            RadicleSeedingScope::Followed => Self::Followed,
+            RadicleSeedingScope::All => Self::All,
+        }
+    }
 }
 
 /// Mirror engine settings.
@@ -694,6 +1204,8 @@ impl Default for VecoConfig {
             webhooks: WebhooksConfig::default(),
             backup: BackupConfig::default(),
             maint: MaintConfig::default(),
+            notifications: NotificationsConfig::default(),
+            limits: LimitsConfig::default(),
         }
     }
 }
@@ -740,6 +1252,21 @@ impl Default for RadicleConfig {
             passphrase_file: None,
             default_seeds: Vec::new(),
             allow_private_publish: false,
+            seeding_policy: RadicleSeedingPolicy::Block,
+            seeding_scope: RadicleSeedingScope::Followed,
+            external_addresses: Vec::new(),
+            proxy: None,
+            onion: RadicleProxyConfig::default(),
+            i2p: RadicleProxyConfig::default(),
+            relay: RadicleRelayMode::Auto,
+            peers: RadiclePeerMode::Dynamic,
+            workers: None,
+            limits: RadicleLimitsConfig::default(),
+            max_storage_mb: None,
+            seed_repos: Vec::new(),
+            follow_nodes: Vec::new(),
+            user_agent: None,
+            web: RadicleWebConfig::default(),
         }
     }
 }
@@ -806,10 +1333,13 @@ impl VecoConfig {
 
         cfg.apply_env_overrides();
         cfg.auth.validate()?;
+        cfg.radicle.validate()?;
         cfg.ci.validate()?;
         cfg.lfs.validate()?;
         cfg.webhooks.validate()?;
         cfg.backup.validate()?;
+        cfg.notifications.validate()?;
+        cfg.limits.validate()?;
         Ok(cfg)
     }
 
@@ -856,7 +1386,10 @@ impl VecoConfig {
             self.radicle.rad_home = PathBuf::from(v);
         }
         if let Ok(v) = std::env::var("VECO_RADICLE_NODE_ENABLED") {
-            self.radicle.node_enabled = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+            self.radicle.node_enabled = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
         }
         if let Ok(v) = std::env::var("VECO_MIRROR_SSH_AUTH_SOCK")
             && !v.is_empty()

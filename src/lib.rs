@@ -12,6 +12,7 @@ pub mod hooks;
 pub mod http;
 pub mod integrations;
 pub mod intel;
+pub mod jj;
 pub mod maint;
 pub mod mirror;
 pub mod path;

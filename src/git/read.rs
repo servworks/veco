@@ -49,6 +49,9 @@ pub struct TagInfo {
     pub tagger: String,
     /// Tag or commit timestamp.
     pub timestamp: DateTime<Utc>,
+    /// Optional cryptographic signature verification result for signed annotated tags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<crate::git::verify::CommitSignature>,
 }
 
 /// Commit summary returned by `list_commits` and `compare`.
@@ -73,6 +76,9 @@ pub struct CommitInfo {
     /// Whether this commit carries Jujutsu conflict metadata or `.jjconflict` entries.
     #[serde(default)]
     pub has_conflict: bool,
+    /// Whether multiple visible commits share this change ID.
+    #[serde(default)]
+    pub divergent: bool,
     /// Author name.
     pub author_name: String,
     /// Author email.
@@ -125,6 +131,9 @@ pub struct CommitDetail {
     /// Cryptographic commit signature verification status, when hydrated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<crate::git::verify::CommitSignature>,
+    /// Structured N-way Jujutsu conflict hunks when this commit is conflicted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jj_conflicts: Vec<crate::jj::JjFileConflict>,
 }
 
 /// Single entry inside a repository tree listing.
@@ -260,8 +269,79 @@ pub fn resolve_commit_oid(
                 .map_err(|e| VecoError::NotFound(format!("'{spec}' is not a commit: {e}")))?;
             Ok(Some(commit.id))
         }
-        Err(_) => Err(VecoError::NotFound(format!("revision not found: {spec}"))),
+        Err(_) => {
+            if let Some(oid) = resolve_change_id_prefix_gix(repo, spec)? {
+                return Ok(Some(oid));
+            }
+            Err(VecoError::NotFound(format!("revision not found: {spec}")))
+        }
     }
+}
+
+/// Scans commits reachable from local refs for a unique Jujutsu `change-id` prefix match.
+fn resolve_change_id_prefix_gix(
+    repo: &gix::Repository,
+    spec: &str,
+) -> Result<Option<gix::ObjectId>> {
+    let trimmed = spec.trim();
+    if trimmed.len() < 4 {
+        return Ok(None);
+    }
+    let Some(norm) = normalize_change_id(trimmed) else {
+        return Ok(None);
+    };
+    let mut tips = Vec::new();
+    let mut seen_tips = HashSet::new();
+    if let Ok(mut head) = repo.head()
+        && !head.is_unborn()
+        && let Ok(c) = head.peel_to_commit()
+        && seen_tips.insert(c.id)
+    {
+        tips.push(c.id);
+    }
+    if let Ok(refs) = repo.references() {
+        if let Ok(iter) = refs.local_branches() {
+            for r in iter.flatten() {
+                let mut r = r;
+                if let Ok(c) = r.peel_to_commit()
+                    && seen_tips.insert(c.id)
+                {
+                    tips.push(c.id);
+                }
+            }
+        }
+        if let Ok(iter) = refs.tags() {
+            for r in iter.flatten() {
+                let mut r = r;
+                if let Ok(c) = r.peel_to_commit()
+                    && seen_tips.insert(c.id)
+                {
+                    tips.push(c.id);
+                }
+            }
+        }
+    }
+    if tips.is_empty() {
+        return Ok(None);
+    }
+    let Ok(walk) = repo.rev_walk(tips).all() else {
+        return Ok(None);
+    };
+    let mut matches: Vec<gix::ObjectId> = Vec::new();
+    for item in walk.take(10_000) {
+        let Ok(info) = item else { continue };
+        if let Some(cid) = read_commit_change_id(repo, info.id)
+            && cid.starts_with(&norm)
+        {
+            matches.push(info.id);
+            if matches.len() > 1 {
+                return Err(VecoError::Conflict(format!(
+                    "ambiguous change_id prefix: {trimmed}"
+                )));
+            }
+        }
+    }
+    Ok(matches.into_iter().next())
 }
 
 /// Lists all branches (`refs/heads/*`) sorted with default branch first.
@@ -380,6 +460,7 @@ pub fn list_tags(bare_dir: &Path) -> Result<Vec<TagInfo>> {
                 tagger
             },
             timestamp: tag_ts.unwrap_or(commit_info.authored_at),
+            signature: None,
         });
     }
 
@@ -481,6 +562,7 @@ pub fn get_commit_detail(bare_dir: &Path, rev: &str) -> Result<CommitDetail> {
         total_additions,
         total_deletions,
         signature: None,
+        jj_conflicts: Vec::new(),
     })
 }
 
@@ -565,6 +647,25 @@ pub fn list_tree(
 
 /// Reads a single blob on-demand with binary safety and no artificial size blanking.
 pub fn read_blob(bare_dir: &Path, rev: Option<&str>, file_path: &str) -> Result<BlobContent> {
+    read_blob_inner(bare_dir, rev, file_path, None)
+}
+
+/// Reads a single blob on-demand, rejecting blobs larger than `max_bytes` before loading their payload into memory.
+pub fn read_blob_with_limit(
+    bare_dir: &Path,
+    rev: Option<&str>,
+    file_path: &str,
+    max_bytes: usize,
+) -> Result<BlobContent> {
+    read_blob_inner(bare_dir, rev, file_path, Some(max_bytes))
+}
+
+fn read_blob_inner(
+    bare_dir: &Path,
+    rev: Option<&str>,
+    file_path: &str,
+    max_bytes: Option<usize>,
+) -> Result<BlobContent> {
     let repo = open_gix(bare_dir)?;
     let oid = resolve_commit_oid(&repo, rev)?
         .ok_or_else(|| VecoError::NotFound("repository is empty".to_string()))?;
@@ -591,6 +692,17 @@ pub fn read_blob(bare_dir: &Path, rev: Option<&str>, file_path: &str) -> Result<
             )));
         }
     };
+
+    if let Some(limit) = max_bytes {
+        let hdr = repo
+            .find_header(entry.oid())
+            .map_err(|e| VecoError::Git(format!("failed to read blob header: {e}")))?;
+        if hdr.size() > limit as u64 {
+            return Err(VecoError::InvalidInput(format!(
+                "blob exceeds maximum size of {limit} bytes"
+            )));
+        }
+    }
 
     let blob = entry
         .object()
@@ -769,6 +881,52 @@ pub fn is_binary_bytes(bytes: &[u8]) -> bool {
     memchr::memchr(0, sample).is_some()
 }
 
+pub(crate) fn commit_to_base_info(commit: &gix::Commit<'_>) -> Result<CommitInfo> {
+    let decoded = commit
+        .decode()
+        .map_err(|e| VecoError::Git(format!("failed to decode commit: {e}")))?;
+    let author = decoded
+        .author()
+        .map_err(|e| VecoError::Git(format!("failed to decode author: {e}")))?;
+    let committer = decoded
+        .committer()
+        .map_err(|e| VecoError::Git(format!("failed to decode committer: {e}")))?;
+
+    let authored_at = Utc
+        .timestamp_opt(author.seconds(), 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let committed_at = Utc
+        .timestamp_opt(committer.seconds(), 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+
+    let full_msg = decoded.message.to_str_lossy().into_owned();
+    let subject = full_msg.lines().next().unwrap_or("").trim().to_string();
+    let oid = commit.id.to_string();
+    let short_oid = oid.chars().take(7).collect();
+    let parents: Vec<String> = commit.parent_ids().map(|p| p.to_string()).collect();
+
+    Ok(CommitInfo {
+        oid,
+        short_oid,
+        parents,
+        change_id: None,
+        change_id_prefix_len: None,
+        is_empty: false,
+        has_conflict: false,
+        divergent: false,
+        author_name: author.name.to_str_lossy().into_owned(),
+        author_email: author.email.to_str_lossy().into_owned(),
+        authored_at,
+        committer_name: committer.name.to_str_lossy().into_owned(),
+        committer_email: committer.email.to_str_lossy().into_owned(),
+        committed_at,
+        subject,
+        message: full_msg,
+    })
+}
+
 pub(crate) fn commit_to_info(commit: &gix::Commit<'_>) -> Result<CommitInfo> {
     let mut cache = HashMap::new();
     commit_to_info_cached(commit.repo, commit, &mut cache)
@@ -824,6 +982,7 @@ pub(crate) fn commit_to_info_cached(
         change_id_prefix_len: None,
         is_empty,
         has_conflict: header_conflict || tree_conflict,
+        divergent: false,
         author_name: author.name.to_str_lossy().into_owned(),
         author_email: author.email.to_str_lossy().into_owned(),
         authored_at,
@@ -958,7 +1117,7 @@ fn read_blob_bytes(repo: &gix::Repository, oid: gix::ObjectId) -> Vec<u8> {
 }
 
 /// Computes a unified diff using `gix::diff::blob` (Histogram algorithm).
-fn compute_unified_diff(path: &str, old: &[u8], new: &[u8]) -> (usize, usize, String) {
+pub(crate) fn compute_unified_diff(path: &str, old: &[u8], new: &[u8]) -> (usize, usize, String) {
     use gix::diff::blob::{Algorithm, Diff, InternedInput};
 
     let old_str = std::str::from_utf8(old).unwrap_or("");
@@ -1123,7 +1282,39 @@ fn extract_jj_headers(decoded: &gix::objs::CommitRef<'_>) -> (Option<String>, bo
             has_conflict = true;
         }
     }
+    if change_id.is_none() {
+        change_id = extract_change_id_trailer(&decoded.message.to_str_lossy());
+    }
     (change_id, has_conflict)
+}
+
+fn extract_change_id_trailer(message: &str) -> Option<String> {
+    let mut in_trailer_block = false;
+    for line in message.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if in_trailer_block {
+                break;
+            }
+            continue;
+        }
+        in_trailer_block = true;
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.trim().eq_ignore_ascii_case("change-id")
+        {
+            let val = v.trim();
+            let cleaned = val
+                .strip_prefix(['I', 'i'])
+                .filter(|rest| rest.len() == 40 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or(val);
+            if let Some(norm) = normalize_change_id(cleaned)
+                && matches!(norm.len(), 32 | 40)
+            {
+                return Some(norm);
+            }
+        }
+    }
+    None
 }
 
 fn commit_is_empty(repo: &gix::Repository, commit: &gix::Commit<'_>) -> bool {
@@ -1214,6 +1405,9 @@ pub struct GraphCommit {
     /// Whether this commit carries Jujutsu conflict metadata or `.jjconflict` entries.
     #[serde(default)]
     pub has_conflict: bool,
+    /// Whether multiple visible commits share this change ID.
+    #[serde(default)]
+    pub divergent: bool,
     /// Full commit message.
     pub message: String,
     /// First line of commit message.
@@ -1349,6 +1543,7 @@ pub fn build_commit_graph(
             change_id_prefix_len: None,
             is_empty: info.is_empty,
             has_conflict: info.has_conflict,
+            divergent: info.divergent,
             message: info.message,
             subject: info.subject,
             author: info.author_name,
@@ -1383,7 +1578,9 @@ pub fn build_commit_graph(
     })
 }
 
-fn collect_graph_refs(repo: &gix::Repository) -> Result<HashMap<gix::ObjectId, Vec<GraphRef>>> {
+pub(crate) fn collect_graph_refs(
+    repo: &gix::Repository,
+) -> Result<HashMap<gix::ObjectId, Vec<GraphRef>>> {
     let mut map: HashMap<gix::ObjectId, Vec<GraphRef>> = HashMap::new();
     if let Some(head_oid) = resolve_commit_oid(repo, None)? {
         map.entry(head_oid).or_default().push(GraphRef {
@@ -2392,6 +2589,202 @@ fn finalize_daily_series(
     }
 
     (daily, weekly, active_days, current_streak, longest_streak)
+}
+
+/// Parsed repository issue or patch template discovered from `.veco/` or `.github/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoTemplate {
+    /// Human-readable template name.
+    pub name: String,
+    /// Short description from YAML frontmatter.
+    #[serde(default)]
+    pub about: String,
+    /// Default title prefix/suggestion from YAML frontmatter.
+    #[serde(default)]
+    pub title: String,
+    /// Default labels from YAML frontmatter.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Markdown body with YAML frontmatter stripped.
+    pub body: String,
+    /// Repository-relative source path.
+    pub path: String,
+}
+
+/// Discovered issue and patch templates for a repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoTemplates {
+    /// Issue templates from `.veco/ISSUE_TEMPLATE/*.md` and `.github/ISSUE_TEMPLATE/*.md`.
+    pub issue_templates: Vec<RepoTemplate>,
+    /// Patch templates from `.veco/PATCH_TEMPLATE*.md` and `.github/PULL_REQUEST_TEMPLATE*.md`.
+    pub patch_templates: Vec<RepoTemplate>,
+}
+
+const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
+
+/// Discovers issue and patch Markdown templates (with optional YAML frontmatter) at `rev`.
+pub fn discover_templates(bare_dir: &Path, rev: Option<&str>) -> Result<RepoTemplates> {
+    let mut issue_templates = Vec::new();
+    let mut patch_templates = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    for dir in [".veco/ISSUE_TEMPLATE", ".github/ISSUE_TEMPLATE"] {
+        if let Ok(entries) = list_tree(bare_dir, rev, Some(dir)) {
+            for entry in entries.into_iter().take(50) {
+                if entry.kind != "blob"
+                    || !entry.name.to_ascii_lowercase().ends_with(".md")
+                    || !seen_paths.insert(entry.path.clone())
+                {
+                    continue;
+                }
+                if let Ok(blob) =
+                    read_blob_with_limit(bare_dir, rev, &entry.path, MAX_TEMPLATE_BYTES)
+                    && !blob.is_binary
+                    && let Some(text) = blob.text.as_deref()
+                {
+                    issue_templates.push(parse_markdown_template(&entry.path, &entry.name, text));
+                }
+            }
+        }
+    }
+
+    for single in [
+        ".veco/PATCH_TEMPLATE.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "PULL_REQUEST_TEMPLATE.md",
+    ] {
+        if seen_paths.contains(single) {
+            continue;
+        }
+        if let Ok(blob) = read_blob_with_limit(bare_dir, rev, single, MAX_TEMPLATE_BYTES)
+            && !blob.is_binary
+            && let Some(text) = blob.text.as_deref()
+        {
+            seen_paths.insert(single.to_string());
+            let name = single.rsplit('/').next().unwrap_or(single);
+            patch_templates.push(parse_markdown_template(single, name, text));
+        }
+    }
+
+    for dir in [".veco/PATCH_TEMPLATE", ".github/PULL_REQUEST_TEMPLATE"] {
+        if let Ok(entries) = list_tree(bare_dir, rev, Some(dir)) {
+            for entry in entries.into_iter().take(50) {
+                if entry.kind != "blob"
+                    || !entry.name.to_ascii_lowercase().ends_with(".md")
+                    || !seen_paths.insert(entry.path.clone())
+                {
+                    continue;
+                }
+                if let Ok(blob) =
+                    read_blob_with_limit(bare_dir, rev, &entry.path, MAX_TEMPLATE_BYTES)
+                    && !blob.is_binary
+                    && let Some(text) = blob.text.as_deref()
+                {
+                    patch_templates.push(parse_markdown_template(&entry.path, &entry.name, text));
+                }
+            }
+        }
+    }
+
+    Ok(RepoTemplates {
+        issue_templates,
+        patch_templates,
+    })
+}
+
+fn parse_markdown_template(path: &str, filename: &str, raw: &str) -> RepoTemplate {
+    let default_name = filename
+        .strip_suffix(".md")
+        .or_else(|| filename.strip_suffix(".MD"))
+        .unwrap_or(filename)
+        .replace(['-', '_'], " ");
+    let mut name = default_name;
+    let mut about = String::new();
+    let mut title = String::new();
+    let mut labels = Vec::new();
+    let mut body = raw.to_string();
+
+    let normalized = raw.replace("\r\n", "\n");
+    if let Some(after_open) = normalized.strip_prefix("---\n") {
+        let mut fm_lines = Vec::new();
+        let mut body_start_line = None;
+        let all_lines: Vec<&str> = after_open.split('\n').collect();
+        for (idx, line) in all_lines.iter().enumerate() {
+            if line.trim() == "---" {
+                body_start_line = Some(idx + 1);
+                break;
+            }
+            fm_lines.push(*line);
+        }
+        if let Some(start_idx) = body_start_line {
+            let rest = all_lines[start_idx..].join("\n");
+            body = rest.trim_start_matches('\n').to_string();
+            let mut in_labels_list = false;
+            for line in fm_lines {
+                let trimmed = line.trim();
+                if in_labels_list {
+                    if let Some(item) = trimmed.strip_prefix('-') {
+                        let val = unquote_yaml_scalar(item);
+                        if !val.is_empty() {
+                            labels.push(val);
+                        }
+                        continue;
+                    }
+                    in_labels_list = false;
+                }
+                let Some((k, v)) = trimmed.split_once(':') else {
+                    continue;
+                };
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                match key.as_str() {
+                    "name" => {
+                        let s = unquote_yaml_scalar(val);
+                        if !s.is_empty() {
+                            name = s;
+                        }
+                    }
+                    "about" | "description" => about = unquote_yaml_scalar(val),
+                    "title" => title = unquote_yaml_scalar(val),
+                    "labels" => {
+                        if val.is_empty() {
+                            in_labels_list = true;
+                        } else {
+                            let inner = val.trim_start_matches('[').trim_end_matches(']');
+                            for item in inner.split(',') {
+                                let s = unquote_yaml_scalar(item);
+                                if !s.is_empty() {
+                                    labels.push(s);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    RepoTemplate {
+        name,
+        about,
+        title,
+        labels,
+        body,
+        path: path.to_string(),
+    }
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[cfg(test)]

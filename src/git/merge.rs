@@ -1,8 +1,7 @@
 //! Bare-repository merge, squash, and true commit-replay rebase via `git merge-tree` with CAS and policy checks.
 
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +61,8 @@ pub struct MergeRequest {
     pub approvals: u32,
     /// Known CI statuses for the repository.
     pub ci_statuses: Vec<CiStatusRecord>,
+    /// Optional `StateStore` used to verify SSH and OpenPGP commit signatures against registered user keys.
+    pub signature_store: Option<crate::store::StateStore>,
 }
 
 /// Outcome of a successful merge, squash, or rebase.
@@ -127,9 +128,14 @@ pub(crate) fn prepare_merge(bare_dir: &Path, req: &MergeRequest) -> Result<(Stri
     if req.requirements.require_signed_commits {
         let to_check = list_commits_to_replay(bare_dir, &base_oid, &head_oid)?;
         for cid in &to_check {
-            if !commit_has_signature(&repo, cid)? {
+            let sig = match req.signature_store.as_ref() {
+                Some(store) => crate::git::verify::verify_commit_signature(&repo, cid, store)?,
+                None => crate::git::verify::verify_commit_signature_self(&repo, cid)?,
+            };
+            if !sig.verified {
                 return Err(VecoError::Forbidden(format!(
-                    "branch requires signed commits; unsigned commit {cid}"
+                    "branch requires signed commits; commit {cid} rejected ({})",
+                    sig.reason
                 )));
             }
         }
@@ -209,13 +215,13 @@ pub(crate) fn prepare_merge(bare_dir: &Path, req: &MergeRequest) -> Result<(Stri
     Ok((base_oid, result))
 }
 
-/// Verifies that a commit carries a valid cryptographic signature (SSH) or PGP signature header.
+/// Verifies that a commit carries a verified cryptographic signature.
 pub fn commit_has_signature(repo: &gix::Repository, oid_hex: &str) -> Result<bool> {
     let sig = crate::git::verify::verify_commit_signature_self(repo, oid_hex)?;
-    Ok(sig.verified || sig.format == "pgp")
+    Ok(sig.verified)
 }
 
-/// Verifies all commits in `base_oid..head_oid` against registered user SSH keys in `StateStore`.
+/// Verifies all commits in `base_oid..head_oid` against registered user keys in `StateStore`.
 pub fn verify_range_signatures(
     bare_dir: &Path,
     base_oid: &str,
@@ -223,7 +229,7 @@ pub fn verify_range_signatures(
     store: &crate::store::StateStore,
 ) -> Result<()> {
     let repo = open_gix(bare_dir)?;
-    let to_check = list_commits_to_replay(bare_dir, base_oid, head_oid)?;
+    let to_check = list_commits_in_range(bare_dir, base_oid, head_oid)?;
     for cid in &to_check {
         let sig = crate::git::verify::verify_commit_signature(&repo, cid, store)?;
         if !sig.verified {
@@ -240,8 +246,32 @@ struct ReplayCommitMeta {
     first_parent: Option<String>,
     author_name: String,
     author_email: String,
-    author_date: String,
+    author_time: Option<gix::date::Time>,
     message: String,
+    change_id: Option<String>,
+}
+
+fn list_commits_in_range(bare_dir: &Path, base_oid: &str, head_oid: &str) -> Result<Vec<String>> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(bare_dir)
+        .arg("rev-list")
+        .arg("--reverse")
+        .arg("--topo-order")
+        .arg(format!("{base_oid}..{head_oid}"))
+        .output()?;
+    if !out.status.success() {
+        return Err(VecoError::Git(format!(
+            "git rev-list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect())
 }
 
 fn list_commits_to_replay(bare_dir: &Path, base_oid: &str, head_oid: &str) -> Result<Vec<String>> {
@@ -269,38 +299,29 @@ fn list_commits_to_replay(bare_dir: &Path, base_oid: &str, head_oid: &str) -> Re
 }
 
 fn read_commit_replay_meta(bare_dir: &Path, oid: &str) -> Result<ReplayCommitMeta> {
-    let out = Command::new("git")
-        .arg("--git-dir")
-        .arg(bare_dir)
-        .arg("show")
-        .arg("-s")
-        .arg("--format=%P%x00%an%x00%ae%x00%aI%x00%B")
-        .arg(oid)
-        .output()?;
-    if !out.status.success() {
-        return Err(VecoError::Git(format!(
-            "git show failed for {oid}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let parts: Vec<&str> = text.splitn(5, '\0').collect();
-    if parts.len() < 5 {
-        return Err(VecoError::Git(format!(
-            "unexpected git show output for {oid}"
-        )));
-    }
-    let first_parent = parts[0]
-        .split_whitespace()
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let repo = open_gix(bare_dir)?;
+    let parsed = gix::ObjectId::from_hex(oid.as_bytes())
+        .map_err(|e| VecoError::Git(format!("invalid commit OID '{oid}': {e}")))?;
+    let commit = repo
+        .find_commit(parsed)
+        .map_err(|e| VecoError::Git(format!("failed to load commit {oid}: {e}")))?;
+    let decoded = commit
+        .decode()
+        .map_err(|e| VecoError::Git(format!("failed to decode commit {oid}: {e}")))?;
+    let author = decoded
+        .author()
+        .map_err(|e| VecoError::Git(format!("failed to decode author for {oid}: {e}")))?;
+    let first_parent = commit.parent_ids().next().map(|p| p.detach().to_string());
+    let change_id = crate::git::read::read_commit_change_id(&repo, parsed);
+    let author_time = author.time().ok();
+
     Ok(ReplayCommitMeta {
         first_parent,
-        author_name: parts[1].to_string(),
-        author_email: parts[2].to_string(),
-        author_date: parts[3].to_string(),
-        message: parts[4].to_string(),
+        author_name: String::from_utf8_lossy(author.name.as_ref()).into_owned(),
+        author_email: String::from_utf8_lossy(author.email.as_ref()).into_owned(),
+        author_time,
+        message: String::from_utf8_lossy(decoded.message.as_ref()).into_owned(),
+        change_id,
     })
 }
 
@@ -311,33 +332,17 @@ fn commit_tree_with_orig_author(
     meta: &ReplayCommitMeta,
     committer: &CommitAuthor,
 ) -> Result<String> {
-    let mut child = Command::new("git")
-        .arg("--git-dir")
-        .arg(bare_dir)
-        .arg("commit-tree")
-        .arg(tree_oid)
-        .arg("-p")
-        .arg(parent_oid)
-        .env("GIT_AUTHOR_NAME", &meta.author_name)
-        .env("GIT_AUTHOR_EMAIL", &meta.author_email)
-        .env("GIT_AUTHOR_DATE", &meta.author_date)
-        .env("GIT_COMMITTER_NAME", &committer.name)
-        .env("GIT_COMMITTER_EMAIL", &committer.email)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(meta.message.as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(VecoError::Git(format!(
-            "git commit-tree failed during rebase: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    crate::jj::rewrite::rewrite_commit_tree_preserving_change_id(
+        bare_dir,
+        tree_oid,
+        &[parent_oid],
+        &meta.author_name,
+        &meta.author_email,
+        meta.author_time,
+        committer,
+        &meta.message,
+        meta.change_id.as_deref(),
+    )
 }
 
 /// Runs `git merge-tree --write-tree` and maps merge conflicts to `VecoError::Conflict` (HTTP 409).

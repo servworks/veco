@@ -231,10 +231,53 @@ fn patch(page: &mut Page, action: &PatchAction, value: &Value) -> Option<bool> {
             page.done("Merged", "patch !", &value["patch"]);
             page.line(&format!("commit {commit}"));
         }
-        PatchAction::Mergeable { .. }
-        | PatchAction::Review(_)
-        | PatchAction::Stack(_)
-        | PatchAction::Queue(_) => return None,
+        PatchAction::Stack(cmd) => {
+            use crate::cli::radicle::PatchStackAction;
+            match &cmd.action {
+                PatchStackAction::Show { .. } => {
+                    let sid = s(value, "stack_id");
+                    if !sid.is_empty() {
+                        page.line(&page.paint(BOLD, &format!("Stack {sid}")));
+                    }
+                    for node in value["nodes"].as_array().into_iter().flatten() {
+                        let depth = node["depth"].as_u64().unwrap_or(0) as usize;
+                        let indent = "  ".repeat(depth);
+                        let marker = if depth == 0 { "●" } else { "└─●" };
+                        let num = node["number"].as_u64().unwrap_or(0);
+                        let cid = s(node, "change_id");
+                        let short_cid: String = cid.chars().take(8).collect();
+                        let state = s(node, "state");
+                        let title = s(node, "title");
+                        page.line(&format!(
+                            "{indent}{marker} !{num} [{state}] {short_cid} {title}"
+                        ));
+                    }
+                }
+                PatchStackAction::Sync { .. } => {
+                    let created = value["created"].as_array().map_or(0, Vec::len);
+                    let updated = value["updated"].as_array().map_or(0, Vec::len);
+                    let linked = value["linked"].as_u64().unwrap_or(0);
+                    page.line(&format!(
+                        "Stack synced: {created} created, {updated} updated, {linked} linked"
+                    ));
+                }
+                PatchStackAction::Restack { .. } => {
+                    let n = value["restacked"].as_array().map_or(0, Vec::len);
+                    page.line(&format!(
+                        "Restacked {n} patch(es) in {}",
+                        s(value, "stack_id")
+                    ));
+                }
+                PatchStackAction::Merge { .. } => {
+                    let n = value["merged"].as_array().map_or(0, Vec::len);
+                    page.line(&format!("Merged {n} patch(es) in {}", s(value, "stack_id")));
+                }
+                PatchStackAction::Create { .. } => page.done("Updated stack on", "patch !", value),
+            }
+        }
+        PatchAction::Mergeable { .. } | PatchAction::Review(_) | PatchAction::Queue(_) => {
+            return None;
+        }
         _ => {
             let verb = match action {
                 PatchAction::Create { .. } => "Created",
@@ -292,6 +335,73 @@ fn repo(page: &mut Page, action: &RepoAction, value: &Value) -> Option<bool> {
         }
         RepoAction::Create { .. } => {
             page.line(&format!("Created repository {}", s(value, "path")));
+        }
+        RepoAction::Git(git_cmd) => {
+            use crate::cli::git::RepoGitAction;
+            match &git_cmd.action {
+                RepoGitAction::Evolog { .. } => {
+                    let div = if value["divergent"] == true {
+                        " [divergent]"
+                    } else {
+                        ""
+                    };
+                    page.line(&page.paint(BOLD, &format!("Evolog {}{div}", s(value, "change_id"))));
+                    page.table(
+                        &value["entries"],
+                        &[
+                            ("COMMIT", "short_oid"),
+                            ("VISIBLE", "visible"),
+                            ("OPERATION", "operation_description"),
+                            ("SUBJECT", "subject"),
+                        ],
+                    );
+                }
+                RepoGitAction::Ops { .. } => page.table(
+                    value,
+                    &[
+                        ("OP", "short_id"),
+                        ("USER", "user"),
+                        ("DESCRIPTION", "description"),
+                    ],
+                ),
+                RepoGitAction::Undo { .. } => {
+                    let prefix = if value["dry_run"] == true {
+                        "[dry-run] "
+                    } else {
+                        ""
+                    };
+                    page.line(&format!(
+                        "{prefix}Undo {} -> {}",
+                        s(value, "undone_op_id"),
+                        s(value, "restored_op_id")
+                    ));
+                    page.table(
+                        &value["bookmark_changes"],
+                        &[("BOOKMARK", "name"), ("FROM", "from_oid"), ("TO", "to_oid")],
+                    );
+                }
+                RepoGitAction::Interdiff { .. } => {
+                    page.line(&page.paint(
+                        BOLD,
+                        &format!(
+                            "Interdiff (+{} -{}, {} files)",
+                            value["total_additions"],
+                            value["total_deletions"],
+                            value["files"].as_array().map_or(0, Vec::len)
+                        ),
+                    ));
+                    page.table(
+                        &value["files"],
+                        &[
+                            ("STATUS", "status"),
+                            ("PATH", "path"),
+                            ("+", "additions"),
+                            ("-", "deletions"),
+                        ],
+                    );
+                }
+                _ => return None,
+            }
         }
         RepoAction::Browse { .. } => page.line(&s(value, "url")),
         RepoAction::Label {

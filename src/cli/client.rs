@@ -1224,6 +1224,48 @@ impl RemoteClient {
                 }
                 self.get_json(&qs).await
             }
+            RepoGitAction::Evolog {
+                repo,
+                change_id,
+                limit,
+            } => {
+                let qs = format!(
+                    "/api/v1/veco/repo/{repo}/-/jj/evolog?change_id={}&limit={limit}",
+                    url_encode(change_id)
+                );
+                self.get_json(&qs).await
+            }
+            RepoGitAction::Ops { repo, limit } => {
+                let qs = format!("/api/v1/veco/repo/{repo}/-/jj/ops?limit={limit}");
+                self.get_json(&qs).await
+            }
+            RepoGitAction::Undo {
+                repo,
+                op_id,
+                dry_run,
+            } => {
+                self.post_json(
+                    &format!("/api/v1/veco/repo/{repo}/-/jj/undo"),
+                    &json!({ "op_id": op_id, "dry_run": dry_run }),
+                )
+                .await
+            }
+            RepoGitAction::Interdiff {
+                repo,
+                from_base,
+                from_head,
+                to_base,
+                to_head,
+            } => {
+                let qs = format!(
+                    "/api/v1/veco/repo/{repo}/-/interdiff?from_base={}&from_head={}&to_base={}&to_head={}",
+                    url_encode(from_base),
+                    url_encode(from_head),
+                    url_encode(to_base),
+                    url_encode(to_head),
+                );
+                self.get_json(&qs).await
+            }
         }
     }
 
@@ -1654,10 +1696,10 @@ impl RemoteClient {
                 self.get_json(&format!("/api/v1/veco/repo/{r}/-/rad")).await
             }
             RadAction::Status { repo: None } => self.get_json("/api/v1/veco/rad/status").await,
-            RadAction::Publish { repo } => {
+            RadAction::Publish { repo, scope } => {
                 self.post_json(
                     &format!("/api/v1/veco/repo/{repo}/-/rad/publish"),
-                    &json!({}),
+                    &json!({ "scope": scope }),
                 )
                 .await
             }
@@ -1668,16 +1710,146 @@ impl RemoteClient {
                 )
                 .await
             }
-            RadAction::Sync { repo } => {
-                self.post_json(&format!("/api/v1/veco/repo/{repo}/-/rad/sync"), &json!({}))
-                    .await
+            RadAction::Sync { repo, confirm } => {
+                self.post_json(
+                    &format!("/api/v1/veco/repo/{repo}/-/rad/sync"),
+                    &json!({ "confirm": confirm }),
+                )
+                .await
             }
             RadAction::Seeds => self.get_json("/api/v1/veco/rad/seeds").await,
+            RadAction::RepoSeeds { target } => {
+                if target.starts_with("rad:z") {
+                    self.get_json(&format!(
+                        "/api/v1/veco/rad/repos/{}/seeds",
+                        url_encode(target)
+                    ))
+                    .await
+                } else {
+                    self.get_json(&format!("/api/v1/veco/repo/{target}/-/rad/seeds"))
+                        .await
+                }
+            }
             RadAction::Nid => self.get_json("/api/v1/veco/rad/nid").await,
             RadAction::Delegates { repo, add, remove } => {
+                if add.is_none() && remove.is_none() {
+                    let status = self
+                        .get_json(&format!("/api/v1/veco/repo/{repo}/-/rad"))
+                        .await?;
+                    Ok(status
+                        .get("repo")
+                        .and_then(|r| r.get("delegates"))
+                        .cloned()
+                        .unwrap_or_else(|| json!([])))
+                } else {
+                    self.post_json(
+                        &format!("/api/v1/veco/repo/{repo}/-/rad/delegates"),
+                        &json!({ "add": add, "remove": remove }),
+                    )
+                    .await
+                }
+            }
+            RadAction::Threshold { repo, threshold } => {
                 self.post_json(
-                    &format!("/api/v1/veco/repo/{repo}/-/rad/delegates"),
+                    &format!("/api/v1/veco/repo/{repo}/-/rad/threshold"),
+                    &json!({ "threshold": threshold }),
+                )
+                .await
+            }
+            RadAction::Proposals {
+                repo,
+                revision,
+                action,
+            } => {
+                if let (Some(rev), Some(act)) = (revision, action) {
+                    self.post_json(
+                        &format!("/api/v1/veco/repo/{repo}/-/rad/proposals"),
+                        &json!({ "revision_id": rev, "action": act }),
+                    )
+                    .await
+                } else {
+                    self.get_json(&format!("/api/v1/veco/repo/{repo}/-/rad/proposals"))
+                        .await
+                }
+            }
+            RadAction::Allow { repo, add, remove } => {
+                self.post_json(
+                    &format!("/api/v1/veco/repo/{repo}/-/rad/allow"),
                     &json!({ "add": add, "remove": remove }),
+                )
+                .await
+            }
+            RadAction::Peers => self.get_json("/api/v1/veco/rad/sessions").await,
+            RadAction::Connect { addr, persistent } => {
+                self.post_json(
+                    "/api/v1/veco/rad/connect",
+                    &json!({ "addr": addr, "persistent": persistent }),
+                )
+                .await
+            }
+            RadAction::Disconnect { nid } => {
+                self.post_json("/api/v1/veco/rad/disconnect", &json!({ "nid": nid }))
+                    .await
+            }
+            RadAction::Seeded => self.get_json("/api/v1/veco/rad/repos").await,
+            RadAction::Seed { rid, scope, fetch } => {
+                self.post_json(
+                    "/api/v1/veco/rad/seed",
+                    &json!({ "rid": rid, "scope": scope, "fetch": fetch }),
+                )
+                .await
+            }
+            RadAction::Unseed { rid } => {
+                self.delete_json(&format!("/api/v1/veco/rad/seed/{}", url_encode(rid)))
+                    .await
+            }
+            RadAction::Fetch { rid, from } => {
+                self.post_json(
+                    "/api/v1/veco/rad/fetch",
+                    &json!({ "rid": rid, "from": from }),
+                )
+                .await
+            }
+            RadAction::Following => self.get_json("/api/v1/veco/rad/following").await,
+            RadAction::Follow { nid, alias } => {
+                self.post_json(
+                    "/api/v1/veco/rad/follow",
+                    &json!({ "nid": nid, "alias": alias }),
+                )
+                .await
+            }
+            RadAction::Unfollow { nid } => {
+                self.delete_json(&format!("/api/v1/veco/rad/follow/{}", url_encode(nid)))
+                    .await
+            }
+            RadAction::Block { nid } => {
+                self.post_json("/api/v1/veco/rad/block", &json!({ "nid": nid }))
+                    .await
+            }
+            RadAction::Inventory => {
+                self.post_json("/api/v1/veco/rad/inventory", &json!({}))
+                    .await
+            }
+            RadAction::Routing { rid, nid, limit } => {
+                let mut qs = vec![format!("limit={limit}")];
+                if let Some(r) = rid {
+                    qs.push(format!("rid={}", url_encode(r)));
+                }
+                if let Some(n) = nid {
+                    qs.push(format!("nid={}", url_encode(n)));
+                }
+                self.get_json(&format!("/api/v1/veco/rad/routing?{}", qs.join("&")))
+                    .await
+            }
+            RadAction::Debug => self.get_json("/api/v1/veco/rad/debug").await,
+            RadAction::Import {
+                rid,
+                target,
+                private,
+            } => {
+                self.post_json(
+                    &format!("/api/v1/veco/rad/repos/{}/import", url_encode(rid)),
+                    &json!({ "target_path": target, "private": private }),
                 )
                 .await
             }

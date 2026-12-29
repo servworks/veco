@@ -1709,6 +1709,7 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
         bus.clone(),
     );
     let rad_task = state.radicle.clone().spawn_event_listener(bus.clone());
+    let rad_p2p_task = state.radicle.clone().spawn_p2p_event_listener(bus.clone());
     let mirror_task =
         crate::mirror::MirrorEngine::new(cfg.clone(), store.clone()).spawn_workers(bus.clone());
     let webhook_task = crate::webhooks::WebhookEngine::new(cfg.clone(), store.clone())
@@ -1716,6 +1717,8 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     let ci_task = crate::ci::CiEngine::new(cfg.clone(), store.clone(), bus.clone())
         .spawn_event_listener(bus.clone());
     let merge_task = crate::review::queue::spawn(cfg.clone(), store.clone(), bus.clone());
+    let notify_task =
+        crate::workspace::notify::spawn_notification_dispatcher(cfg.clone(), bus.clone());
     let maint_task = crate::maint::spawn_scheduler(cfg.clone(), store.clone());
 
     let http_listener = tokio::net::TcpListener::bind(&cfg.server.http_addr).await?;
@@ -1779,9 +1782,13 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     workspace_task.abort();
     merge_task.abort();
     rad_task.abort();
+    rad_p2p_task.abort();
     mirror_task.abort();
     webhook_task.abort();
     ci_task.abort();
+    if let Some(t) = notify_task {
+        t.abort();
+    }
     maint_task.abort();
     for handle in auth_bg_tasks {
         handle.abort();
@@ -2490,10 +2497,11 @@ async fn handle_repo(
                     )));
                 }
             }
-            if private && (rec.radicle.published || rec.radicle.rid.is_some() || rec.rid.is_some())
+            let visibility_changed = (private && !rec.private) || (public && rec.private);
+            if visibility_changed
+                && (rec.radicle.published || rec.radicle.rid.is_some() || rec.rid.is_some())
             {
-                let _ =
-                    crate::radicle::RadicleEngine::new(cfg.clone(), store.clone()).unpublish(&rp);
+                crate::radicle::RadicleEngine::new(cfg.clone(), store.clone()).unpublish(&rp)?;
             }
             let updated = store.update_repo(rec.uuid, |r| {
                 if let Some(ref d) = description {

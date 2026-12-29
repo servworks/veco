@@ -91,6 +91,53 @@ pub enum RepoGitAction {
         #[arg(long, default_value_t = 90)]
         days: u32,
     },
+    /// Show Jujutsu evolution log (`evolog`) and divergence state for a change ID or revision.
+    Evolog {
+        /// Repository path.
+        repo: String,
+        /// Change ID prefix or commit revision.
+        #[arg(long)]
+        change_id: String,
+        /// Maximum entries to display.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show server-side Jujutsu operation log (`op log`).
+    Ops {
+        /// Repository path.
+        repo: String,
+        /// Maximum operations to display.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Atomically undo a server-side Jujutsu operation (or preview with `--dry-run`).
+    Undo {
+        /// Repository path.
+        repo: String,
+        /// Optional operation ID (defaults to latest).
+        #[arg(long)]
+        op_id: Option<String>,
+        /// Preview bookmark changes without mutating refs.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Compute a rebase-aware Jujutsu interdiff between `(from_base..from_head)` and `(to_base..to_head)`.
+    Interdiff {
+        /// Repository path.
+        repo: String,
+        /// Previous base revision.
+        #[arg(long)]
+        from_base: String,
+        /// Previous head revision.
+        #[arg(long)]
+        from_head: String,
+        /// New base revision.
+        #[arg(long)]
+        to_base: String,
+        /// New head revision.
+        #[arg(long)]
+        to_head: String,
+    },
 }
 
 /// Bare-repository file write/delete command (`veco repo file`).
@@ -1491,8 +1538,21 @@ pub fn handle_repo_git(
             limit,
             revset,
         } => {
+            let rp = RepoPath::parse(&repo)?;
             let disk = bare_path(cfg, &repo)?;
-            let graph = build_commit_graph(&disk, rev.as_deref(), limit, revset.as_deref())?;
+            let graph = if let Ok(Some(rec)) = store.get_repo_by_path(&rp) {
+                crate::jj::revset::build_commit_graph_jj(
+                    &cfg.state_dir,
+                    &disk,
+                    rec.uuid,
+                    Some(&rec.default_branch),
+                    rev.as_deref(),
+                    limit,
+                    revset.as_deref(),
+                )?
+            } else {
+                build_commit_graph(&disk, rev.as_deref(), limit, revset.as_deref())?
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&graph)?);
             } else {
@@ -1528,6 +1588,119 @@ pub fn handle_repo_git(
                     pulse.authors.len(),
                     days
                 );
+            }
+            Ok(())
+        }
+        RepoGitAction::Evolog {
+            repo,
+            change_id,
+            limit,
+        } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo}")))?;
+            let disk = bare_path(cfg, &repo)?;
+            let report = crate::jj::get_evolog(&cfg.state_dir, &disk, rec.uuid, &change_id, limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "evolog {} (divergent={}):",
+                    report.change_id, report.divergent
+                );
+                for e in &report.entries {
+                    println!(
+                        "  {}  {}  {}",
+                        e.short_oid,
+                        e.operation_description.as_deref().unwrap_or("-"),
+                        e.subject
+                    );
+                }
+            }
+            Ok(())
+        }
+        RepoGitAction::Ops { repo, limit } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo}")))?;
+            let disk = bare_path(cfg, &repo)?;
+            let ops = crate::jj::list_ops(&cfg.state_dir, &disk, rec.uuid, limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&ops)?);
+            } else {
+                for op in &ops {
+                    println!("{}  {}  {}", op.short_id, op.user, op.description);
+                }
+            }
+            Ok(())
+        }
+        RepoGitAction::Undo {
+            repo,
+            op_id,
+            dry_run,
+        } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo}")))?;
+            let disk = bare_path(cfg, &repo)?;
+            let report = crate::jj::undo_op(
+                &cfg.state_dir,
+                &disk,
+                rec.uuid,
+                op_id.as_deref(),
+                dry_run,
+                "cli",
+                &format!("cli@{}", cfg.domain),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{}undo {} -> {} ({} bookmark change(s))",
+                    if report.dry_run { "[dry-run] " } else { "" },
+                    report.undone_op_id,
+                    report.restored_op_id,
+                    report.bookmark_changes.len()
+                );
+            }
+            Ok(())
+        }
+        RepoGitAction::Interdiff {
+            repo,
+            from_base,
+            from_head,
+            to_base,
+            to_head,
+        } => {
+            let rp = RepoPath::parse(&repo)?;
+            let rec = store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {repo}")))?;
+            let disk = bare_path(cfg, &repo)?;
+            let res = crate::jj::compute_interdiff(
+                &cfg.state_dir,
+                &disk,
+                rec.uuid,
+                &from_base,
+                &from_head,
+                &to_base,
+                &to_head,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "interdiff: {} file(s) (+{} -{})",
+                    res.files.len(),
+                    res.total_additions,
+                    res.total_deletions
+                );
+                for f in &res.files {
+                    println!("  {} (+{} -{})", f.path, f.additions, f.deletions);
+                }
             }
             Ok(())
         }

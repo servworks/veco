@@ -744,9 +744,13 @@ fn injection_ssrf_signed_commits_and_concurrent_cob_hardening() {
                 require_approvals: 0,
                 require_ci: false,
                 require_signed_commits: true,
+                require_codeowners: false,
+                commit_message_regex: None,
+                commit_message_regexes: Vec::new(),
             },
             approvals: 0,
             ci_statuses: vec![],
+            signature_store: None,
         },
     )
     .unwrap_err();

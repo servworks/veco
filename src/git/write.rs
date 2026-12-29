@@ -80,6 +80,12 @@ pub struct ReleaseInfo {
     /// External binary/artifact links attached to this release (e.g. hosted in `bank`).
     #[serde(default)]
     pub links: Vec<crate::store::ReleaseAssetLink>,
+    /// Whether this release is marked as a draft.
+    #[serde(default)]
+    pub draft: bool,
+    /// Whether this release is marked as a pre-release.
+    #[serde(default)]
+    pub prerelease: bool,
 }
 
 /// Wiki page summary.
@@ -151,6 +157,14 @@ pub(crate) fn prepare_file_write(
     bare_dir: &Path,
     req: &FileWriteRequest,
 ) -> Result<(TreeWriteResult, String)> {
+    prepare_file_write_preserving_change_id(bare_dir, req, None)
+}
+
+pub(crate) fn prepare_file_write_preserving_change_id(
+    bare_dir: &Path,
+    req: &FileWriteRequest,
+    preserve_change_id: Option<&str>,
+) -> Result<(TreeWriteResult, String)> {
     validate_ref_short_name(&req.branch)?;
     let parts = validate_repo_file_path(&req.file_path)?;
 
@@ -206,13 +220,27 @@ pub(crate) fn prepare_file_write(
     )?;
 
     let parent_refs: Vec<&str> = current_oid.as_deref().into_iter().collect();
-    let new_commit = commit_tree(
-        bare_dir,
-        &new_root_tree,
-        &parent_refs,
-        &req.message,
-        &req.author,
-    )?;
+    let new_commit = if let Some(cid) = preserve_change_id {
+        crate::jj::rewrite::rewrite_commit_tree_preserving_change_id(
+            bare_dir,
+            &new_root_tree,
+            &parent_refs,
+            &req.author.name,
+            &req.author.email,
+            None,
+            &req.author,
+            &req.message,
+            Some(cid),
+        )?
+    } else {
+        commit_tree(
+            bare_dir,
+            &new_root_tree,
+            &parent_refs,
+            &req.message,
+            &req.author,
+        )?
+    };
 
     let cas_old = current_oid.as_deref().unwrap_or(ZERO_OID);
     Ok((
@@ -423,6 +451,8 @@ pub fn list_releases(bare_dir: &Path) -> Result<Vec<ReleaseInfo>> {
             author: t.tagger,
             created_at: t.timestamp,
             links: Vec::new(),
+            draft: false,
+            prerelease: false,
         });
     }
     Ok(releases)
@@ -435,6 +465,19 @@ pub fn hydrate_release_links(
 ) {
     for rel in releases {
         rel.links = links.iter().filter(|l| l.tag == rel.tag).cloned().collect();
+    }
+}
+
+/// Attaches persisted `draft` / `prerelease` flags onto each `ReleaseInfo`.
+pub fn hydrate_release_meta(
+    releases: &mut [ReleaseInfo],
+    meta: &std::collections::BTreeMap<String, crate::store::ReleaseMeta>,
+) {
+    for rel in releases {
+        if let Some(m) = meta.get(&rel.tag) {
+            rel.draft = m.draft;
+            rel.prerelease = m.prerelease;
+        }
     }
 }
 
@@ -524,17 +567,33 @@ pub fn delete_release(bare_dir: &Path, tag: &str) -> Result<()> {
 // Wiki (backed by `<repo>.wiki.git`)
 // -----------------------------------------------------------------------------
 
-/// Lists markdown pages in a bare wiki repository.
+/// Lists markdown pages recursively in a bare wiki repository.
 pub fn wiki_list(wiki_dir: &Path) -> Result<Vec<WikiPageInfo>> {
     if !wiki_dir.exists() {
         return Ok(Vec::new());
     }
-    let entries = crate::git::read::list_tree(wiki_dir, None, None)?;
     let mut pages = Vec::new();
+    collect_wiki_pages(wiki_dir, None, 0, &mut pages)?;
+    pages.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(pages)
+}
+
+fn collect_wiki_pages(
+    wiki_dir: &Path,
+    subdir: Option<&str>,
+    depth: usize,
+    out: &mut Vec<WikiPageInfo>,
+) -> Result<()> {
+    if depth > 8 {
+        return Ok(());
+    }
+    let entries = crate::git::read::list_tree(wiki_dir, None, subdir)?;
     for e in entries {
-        if e.kind == "blob" && e.name.ends_with(".md") {
-            let slug = e.name.trim_end_matches(".md").to_string();
-            pages.push(WikiPageInfo {
+        if e.kind == "tree" {
+            collect_wiki_pages(wiki_dir, Some(&e.path), depth + 1, out)?;
+        } else if e.kind == "blob" && e.name.ends_with(".md") {
+            let slug = e.path.strip_suffix(".md").unwrap_or(&e.path).to_string();
+            out.push(WikiPageInfo {
                 slug,
                 path: e.path,
                 oid: e.oid,
@@ -542,7 +601,7 @@ pub fn wiki_list(wiki_dir: &Path) -> Result<Vec<WikiPageInfo>> {
             });
         }
     }
-    Ok(pages)
+    Ok(())
 }
 
 /// Reads a wiki page markdown body by slug.
@@ -600,11 +659,31 @@ pub fn wiki_delete(
 }
 
 fn normalize_wiki_filename(slug: &str) -> Result<String> {
-    let clean = slug.trim().trim_end_matches(".md");
-    if clean.is_empty() || clean.contains('/') || clean.contains("..") || clean.starts_with('.') {
+    let trimmed = slug.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
         return Err(VecoError::InvalidPath(format!("invalid wiki slug: {slug}")));
     }
-    Ok(format!("{clean}.md"))
+    let clean = trimmed.strip_suffix(".md").unwrap_or(trimmed);
+    if clean.is_empty() || clean.ends_with('/') {
+        return Err(VecoError::InvalidPath(format!("invalid wiki slug: {slug}")));
+    }
+    let parts: Vec<&str> = clean.split('/').collect();
+    if parts.len() > 8 {
+        return Err(VecoError::InvalidPath(format!(
+            "wiki slug too deeply nested: {slug}"
+        )));
+    }
+    for seg in &parts {
+        if seg.is_empty() || *seg == "." || *seg == ".." || *seg == ".git" || seg.starts_with('.') {
+            return Err(VecoError::InvalidPath(format!("invalid wiki slug: {slug}")));
+        }
+    }
+    Ok(format!("{}.md", parts.join("/")))
 }
 
 // -----------------------------------------------------------------------------
@@ -872,4 +951,479 @@ pub(crate) fn update_ref_cas(
         )));
     }
     Ok(())
+}
+
+/// Single file mutation inside an atomic multi-file web commit.
+#[derive(Debug, Clone)]
+pub struct MultiFileOp {
+    /// Action: `create`, `update`, `delete`, or `rename`.
+    pub action: String,
+    /// Destination repository-relative file path.
+    pub path: String,
+    /// Original repository-relative path for `rename` operations.
+    pub old_path: Option<String>,
+    /// File bytes for `create`, `update`, or `rename` with content replacement.
+    pub content: Option<Vec<u8>>,
+    /// Optional Git mode (`100644` or `100755`).
+    pub mode: Option<String>,
+}
+
+/// Result of an atomic multi-file bare-tree commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiFileWriteResult {
+    /// New commit OID.
+    pub commit_oid: String,
+    /// Updated branch short name.
+    pub branch: String,
+    /// Number of operations applied.
+    pub files_changed: usize,
+    /// Fresh Jujutsu `change-id` header written to the commit.
+    pub change_id: String,
+}
+
+/// Applies multiple file creates, updates, renames, and deletes in one atomic bare-tree commit.
+pub fn write_files_in_bare_repo(
+    bare_dir: &Path,
+    branch: &str,
+    message: &str,
+    ops: &[MultiFileOp],
+    author: &CommitAuthor,
+    expected_old_oid: Option<&str>,
+) -> Result<MultiFileWriteResult> {
+    validate_ref_short_name(branch)?;
+    if ops.is_empty() {
+        return Err(VecoError::InvalidInput(
+            "at least one file operation is required".into(),
+        ));
+    }
+    if ops.len() > 200 {
+        return Err(VecoError::InvalidInput(
+            "at most 200 file operations are allowed per atomic commit".into(),
+        ));
+    }
+    let msg = if message.trim().is_empty() {
+        format!("Update {} file(s)", ops.len())
+    } else {
+        message.to_string()
+    };
+
+    let repo = open_gix(bare_dir)?;
+    let full_ref = format!("refs/heads/{branch}");
+    let current_oid = resolve_exact_ref(&repo, &full_ref)?;
+    let actual_old = current_oid.as_deref().unwrap_or(ZERO_OID);
+    if let Some(exp) = expected_old_oid
+        && actual_old != exp
+    {
+        return Err(VecoError::Conflict(format!(
+            "branch '{branch}' moved: expected {exp}, found {actual_old}"
+        )));
+    }
+    let mut current_tree_oid: Option<String> = if let Some(ref oid_str) = current_oid {
+        let oid = gix::ObjectId::from_hex(oid_str.as_bytes())
+            .map_err(|e| VecoError::Git(e.to_string()))?;
+        let commit = repo
+            .find_commit(oid)
+            .map_err(|e| VecoError::Git(e.to_string()))?;
+        Some(
+            commit
+                .tree_id()
+                .map_err(|e| VecoError::Git(e.to_string()))?
+                .detach()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    for op in ops {
+        let action = op.action.trim().to_ascii_lowercase();
+        let parts = validate_repo_file_path(&op.path)?;
+        let cur_tree = match current_tree_oid.as_deref() {
+            Some(tid) => {
+                let id = gix::ObjectId::from_hex(tid.as_bytes())
+                    .map_err(|e| VecoError::Git(e.to_string()))?;
+                Some(
+                    repo.find_tree(id)
+                        .map_err(|e| VecoError::Git(e.to_string()))?,
+                )
+            }
+            None => None,
+        };
+        match action.as_str() {
+            "create" | "update" => {
+                let bytes = op.content.as_deref().ok_or_else(|| {
+                    VecoError::InvalidInput(format!("content required for {action} '{}'", op.path))
+                })?;
+                let existing_mode = inspect_existing_path(&repo, cur_tree.as_ref(), &parts)?;
+                if action == "create" && existing_mode.is_some() {
+                    return Err(VecoError::Conflict(format!(
+                        "file already exists: {}",
+                        op.path
+                    )));
+                }
+                let mode = match op.mode.as_deref() {
+                    Some("100644") => "100644",
+                    Some("100755") => "100755",
+                    Some(other) => {
+                        return Err(VecoError::InvalidInput(format!(
+                            "unsupported file mode '{other}' (expected 100644 or 100755)"
+                        )));
+                    }
+                    None => existing_mode.as_deref().unwrap_or("100644"),
+                };
+                let blob_oid = hash_object_blob(bare_dir, bytes)?;
+                let new_tid = rebuild_tree_with_change(
+                    bare_dir,
+                    &repo,
+                    cur_tree.as_ref(),
+                    &parts,
+                    Some((mode, &blob_oid)),
+                )?;
+                current_tree_oid = Some(new_tid);
+            }
+            "delete" => {
+                let tree = cur_tree
+                    .ok_or_else(|| VecoError::NotFound(format!("file not found: {}", op.path)))?;
+                if inspect_existing_path(&repo, Some(&tree), &parts)?.is_none() {
+                    return Err(VecoError::NotFound(format!("file not found: {}", op.path)));
+                }
+                let new_tid = rebuild_tree_with_change(bare_dir, &repo, Some(&tree), &parts, None)?;
+                current_tree_oid = Some(new_tid);
+            }
+            "rename" => {
+                let old_path = op.old_path.as_deref().ok_or_else(|| {
+                    VecoError::InvalidInput("old_path is required for rename".into())
+                })?;
+                let old_parts = validate_repo_file_path(old_path)?;
+                let tree = cur_tree
+                    .ok_or_else(|| VecoError::NotFound(format!("file not found: {old_path}")))?;
+                let existing_mode = inspect_existing_path(&repo, Some(&tree), &old_parts)?
+                    .ok_or_else(|| VecoError::NotFound(format!("file not found: {old_path}")))?;
+                let old_clean = old_parts.join("/");
+                let existing = tree
+                    .lookup_entry_by_path(&old_clean)
+                    .map_err(|e| VecoError::Git(e.to_string()))?
+                    .ok_or_else(|| VecoError::NotFound(format!("file not found: {old_clean}")))?;
+                let mode = match op.mode.as_deref() {
+                    Some("100644") => "100644",
+                    Some("100755") => "100755",
+                    Some(other) => {
+                        return Err(VecoError::InvalidInput(format!(
+                            "unsupported file mode '{other}' (expected 100644 or 100755)"
+                        )));
+                    }
+                    None => existing_mode.as_str(),
+                };
+                let blob_oid = match op.content.as_deref() {
+                    Some(bytes) => hash_object_blob(bare_dir, bytes)?,
+                    None => existing.oid().to_string(),
+                };
+                let without_old =
+                    rebuild_tree_with_change(bare_dir, &repo, Some(&tree), &old_parts, None)?;
+                let mid_id = gix::ObjectId::from_hex(without_old.as_bytes())
+                    .map_err(|e| VecoError::Git(e.to_string()))?;
+                let mid_tree = repo
+                    .find_tree(mid_id)
+                    .map_err(|e| VecoError::Git(e.to_string()))?;
+                if inspect_existing_path(&repo, Some(&mid_tree), &parts)?.is_some() {
+                    return Err(VecoError::Conflict(format!(
+                        "rename destination already exists: {}",
+                        op.path
+                    )));
+                }
+                let new_tid = rebuild_tree_with_change(
+                    bare_dir,
+                    &repo,
+                    Some(&mid_tree),
+                    &parts,
+                    Some((mode, &blob_oid)),
+                )?;
+                current_tree_oid = Some(new_tid);
+            }
+            other => {
+                return Err(VecoError::InvalidInput(format!(
+                    "unsupported file operation '{other}' (expected create, update, delete, rename)"
+                )));
+            }
+        }
+    }
+
+    let final_tree = current_tree_oid
+        .ok_or_else(|| VecoError::Internal("multi-file commit produced no tree".into()))?;
+    let parents: Vec<&str> = current_oid.as_deref().into_iter().collect();
+    let fresh_cid = crate::jj::rewrite::generate_fresh_change_id();
+    let commit_oid = crate::jj::rewrite::rewrite_commit_tree_preserving_change_id(
+        bare_dir,
+        &final_tree,
+        &parents,
+        &author.name,
+        &author.email,
+        None,
+        author,
+        &msg,
+        Some(&fresh_cid),
+    )?;
+    let expected = current_oid.as_deref().unwrap_or(ZERO_OID);
+    update_ref_cas(bare_dir, &full_ref, &commit_oid, expected)?;
+
+    Ok(MultiFileWriteResult {
+        commit_oid,
+        branch: branch.to_string(),
+        files_changed: ops.len(),
+        change_id: fresh_cid,
+    })
+}
+
+/// Result of a server-side commit cherry-pick or revert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitReplayResult {
+    /// New commit OID on `branch`.
+    pub commit_oid: String,
+    /// Target branch short name.
+    pub branch: String,
+    /// Source commit OID that was cherry-picked or reverted.
+    pub source_oid: String,
+    /// Fresh Jujutsu `change-id` written to the new commit.
+    pub change_id: String,
+}
+
+/// Cherry-picks `rev` onto `target_branch` worktree-free with a fresh JJ `change-id`.
+pub fn cherry_pick_commit_in_bare_repo(
+    bare_dir: &Path,
+    rev: &str,
+    target_branch: &str,
+    message_override: Option<&str>,
+    author: &CommitAuthor,
+) -> Result<CommitReplayResult> {
+    validate_ref_short_name(target_branch)?;
+    let repo = open_gix(bare_dir)?;
+    let src_oid = crate::git::read::resolve_commit_oid(&repo, Some(rev))?
+        .ok_or_else(|| VecoError::NotFound(format!("commit not found: {rev}")))?;
+    let src_commit = repo
+        .find_commit(src_oid)
+        .map_err(|e| VecoError::Git(e.to_string()))?;
+    let src_parents: Vec<gix::ObjectId> = src_commit.parent_ids().map(|id| id.detach()).collect();
+    if src_parents.len() > 1 {
+        return Err(VecoError::InvalidInput(
+            "cherry-picking a merge commit directly is not supported".into(),
+        ));
+    }
+    let parent_oid = src_parents.first().copied();
+    let full_ref = format!("refs/heads/{target_branch}");
+    let target_oid = resolve_exact_ref(&repo, &full_ref)?
+        .ok_or_else(|| VecoError::NotFound(format!("target branch not found: {target_branch}")))?;
+
+    let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let base_arg = parent_oid
+        .map(|o| o.to_string())
+        .unwrap_or_else(|| empty_tree.to_string());
+    let merged_tree = run_three_way_merge_tree(
+        bare_dir,
+        Some(base_arg.as_str()),
+        &target_oid,
+        &src_oid.to_string(),
+    )?;
+
+    let orig_msg = String::from_utf8_lossy(src_commit.message_raw_sloppy()).into_owned();
+    let msg = message_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "{}\n\n(cherry picked from commit {src_oid})",
+                orig_msg.trim_end()
+            )
+        });
+    let orig_author = src_commit
+        .author()
+        .ok()
+        .map(|a| (a.name.to_string(), a.email.to_string()));
+    let (a_name, a_email) = orig_author
+        .as_ref()
+        .map(|(n, e)| (n.as_str(), e.as_str()))
+        .unwrap_or((author.name.as_str(), author.email.as_str()));
+
+    let fresh_cid = crate::jj::rewrite::generate_fresh_change_id();
+    let new_oid = crate::jj::rewrite::rewrite_commit_tree_preserving_change_id(
+        bare_dir,
+        &merged_tree,
+        &[&target_oid],
+        a_name,
+        a_email,
+        None,
+        author,
+        &msg,
+        Some(&fresh_cid),
+    )?;
+    update_ref_cas(bare_dir, &full_ref, &new_oid, &target_oid)?;
+
+    Ok(CommitReplayResult {
+        commit_oid: new_oid,
+        branch: target_branch.to_string(),
+        source_oid: src_oid.to_string(),
+        change_id: fresh_cid,
+    })
+}
+
+/// Reverts `rev` onto `target_branch` worktree-free (supporting single-parent and merge commits via first parent).
+pub fn revert_commit_in_bare_repo(
+    bare_dir: &Path,
+    rev: &str,
+    target_branch: &str,
+    message_override: Option<&str>,
+    author: &CommitAuthor,
+) -> Result<CommitReplayResult> {
+    validate_ref_short_name(target_branch)?;
+    let repo = open_gix(bare_dir)?;
+    let src_oid = crate::git::read::resolve_commit_oid(&repo, Some(rev))?
+        .ok_or_else(|| VecoError::NotFound(format!("commit not found: {rev}")))?;
+    let src_commit = repo
+        .find_commit(src_oid)
+        .map_err(|e| VecoError::Git(e.to_string()))?;
+    let first_parent = src_commit
+        .parent_ids()
+        .next()
+        .map(|id| id.detach())
+        .ok_or_else(|| {
+            VecoError::InvalidInput("cannot revert a root commit without parents".into())
+        })?;
+    let full_ref = format!("refs/heads/{target_branch}");
+    let target_oid = resolve_exact_ref(&repo, &full_ref)?
+        .ok_or_else(|| VecoError::NotFound(format!("target branch not found: {target_branch}")))?;
+
+    // Inverse 3-way merge: base = src_oid, ours = target_oid, theirs = first_parent.
+    let merged_tree = run_three_way_merge_tree(
+        bare_dir,
+        Some(&src_oid.to_string()),
+        &target_oid,
+        &first_parent.to_string(),
+    )?;
+
+    let orig_subject = String::from_utf8_lossy(src_commit.message_raw_sloppy())
+        .lines()
+        .next()
+        .unwrap_or("commit")
+        .trim()
+        .to_string();
+    let msg = message_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("Revert \"{orig_subject}\"\n\nThis reverts commit {src_oid}."));
+
+    let fresh_cid = crate::jj::rewrite::generate_fresh_change_id();
+    let new_oid = crate::jj::rewrite::rewrite_commit_tree_preserving_change_id(
+        bare_dir,
+        &merged_tree,
+        &[&target_oid],
+        &author.name,
+        &author.email,
+        None,
+        author,
+        &msg,
+        Some(&fresh_cid),
+    )?;
+    update_ref_cas(bare_dir, &full_ref, &new_oid, &target_oid)?;
+
+    Ok(CommitReplayResult {
+        commit_oid: new_oid,
+        branch: target_branch.to_string(),
+        source_oid: src_oid.to_string(),
+        change_id: fresh_cid,
+    })
+}
+
+fn run_three_way_merge_tree(
+    bare_dir: &Path,
+    merge_base: Option<&str>,
+    ours: &str,
+    theirs: &str,
+) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir")
+        .arg(bare_dir)
+        .args(["merge-tree", "--write-tree", "--name-only"]);
+    if let Some(mb) = merge_base {
+        cmd.arg(format!("--merge-base={mb}"));
+    } else {
+        cmd.arg("--allow-unrelated-histories");
+    }
+    cmd.arg(ours).arg(theirs);
+    let out = cmd.output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() {
+        return stdout
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| VecoError::Git("git merge-tree returned empty tree OID".into()));
+    }
+    if out.status.code() == Some(1) {
+        let conflicts: Vec<&str> = stdout
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .take_while(|l| !l.is_empty())
+            .collect();
+        return Err(VecoError::Conflict(format!(
+            "merge conflicts in: {}",
+            conflicts.join(", ")
+        )));
+    }
+    Err(VecoError::Git(format!(
+        "git merge-tree failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    )))
+}
+
+/// Wiki page revision history with optional single-commit diff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiHistoryReport {
+    /// Normalized wiki page slug.
+    pub slug: String,
+    /// Ordered commits modifying this wiki page (newest first).
+    pub commits: Vec<crate::git::read::CommitInfo>,
+    /// Detailed diff for `?commit=<oid>`, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<crate::git::read::CommitDetail>,
+}
+
+/// Reads commit revision history (and optional commit diff) for a wiki page slug.
+pub fn wiki_page_history(
+    wiki_bare_dir: &Path,
+    slug: &str,
+    limit: usize,
+    diff_commit: Option<&str>,
+) -> Result<WikiHistoryReport> {
+    let file_path = normalize_wiki_filename(slug)?;
+    let clean = file_path
+        .strip_suffix(".md")
+        .unwrap_or(&file_path)
+        .to_string();
+    if !wiki_bare_dir.exists() {
+        return Ok(WikiHistoryReport {
+            slug: clean,
+            commits: Vec::new(),
+            diff: None,
+        });
+    }
+    let commits = crate::git::read::list_commits(
+        wiki_bare_dir,
+        None,
+        limit.clamp(1, 200),
+        0,
+        Some(&file_path),
+    )?;
+    let diff = match diff_commit.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rev) => Some(crate::git::read::get_commit_detail(wiki_bare_dir, rev)?),
+        None => None,
+    };
+    Ok(WikiHistoryReport {
+        slug: clean,
+        commits,
+        diff,
+    })
 }

@@ -317,6 +317,9 @@ pub enum PatchAction {
         /// Source head branch or commit SHA (defaults to the current branch, which is pushed).
         #[arg(short = 'H', long)]
         head: Option<String>,
+        /// Optional source fork repository path (`OWNER/REPO`) for cross-fork patches.
+        #[arg(long)]
+        head_repo: Option<String>,
         /// Comma-separated labels.
         #[arg(short, long, alias = "label")]
         labels: Option<String>,
@@ -831,6 +834,37 @@ pub enum PatchStackAction {
         #[arg(long)]
         parent_change_id: Option<String>,
     },
+    /// Auto-create, update, and link patches for all bookmarks ahead of the base branch.
+    Sync {
+        /// Repository path.
+        repo: String,
+        /// Optional base branch (defaults to repository default branch).
+        #[arg(long)]
+        base: Option<String>,
+        /// Create new stack patches as drafts.
+        #[arg(long)]
+        draft: bool,
+    },
+    /// Rebase all open patches in a stack via `jj-lib` while preserving change IDs.
+    Restack {
+        /// Repository path.
+        repo: String,
+        /// Stack ID or anchor patch ID / number.
+        target: String,
+    },
+    /// Merge an entire approved stack in topological order, auto-restacking children.
+    Merge {
+        /// Repository path.
+        repo: String,
+        /// Stack ID or anchor patch ID / number.
+        target: String,
+        /// Integration strategy (`rebase`, `merge`, or `squash`).
+        #[arg(long, default_value = "rebase")]
+        strategy: String,
+        /// Delete merged head branches after landing.
+        #[arg(long)]
+        delete_branches: bool,
+    },
 }
 
 /// Merge queue command (`veco patch queue`).
@@ -891,6 +925,9 @@ pub enum RadAction {
     Publish {
         /// Repository path.
         repo: String,
+        /// Optional seeding scope (`followed` or `all`).
+        #[arg(long)]
+        scope: Option<String>,
     },
     /// Unpublish a repository from public Radicle announcements.
     Unpublish {
@@ -901,9 +938,17 @@ pub enum RadAction {
     Sync {
         /// Repository path.
         repo: String,
+        /// Wait for connected seeds to confirm receipt of updated refs.
+        #[arg(long)]
+        confirm: bool,
     },
     /// List configured Radicle seeds.
     Seeds,
+    /// Show per-seed sync status for a repository path or Radicle RID.
+    RepoSeeds {
+        /// Repository path or Radicle RID (`rad:z...`).
+        target: String,
+    },
     /// List or update repository delegates.
     Delegates {
         /// Repository path.
@@ -915,8 +960,126 @@ pub enum RadAction {
         #[arg(long)]
         remove: Option<String>,
     },
+    /// Update the delegate quorum threshold on a published repository.
+    Threshold {
+        /// Repository path.
+        repo: String,
+        /// Minimum delegate approvals required.
+        threshold: usize,
+    },
+    /// List or act on identity revision proposals (`accept`, `reject`, `redact`).
+    Proposals {
+        /// Repository path.
+        repo: String,
+        /// Optional revision OID to act on (requires `--action`).
+        #[arg(long, requires = "action")]
+        revision: Option<String>,
+        /// Action (`accept`, `reject`, or `redact`; requires `--revision`).
+        #[arg(long, requires = "revision")]
+        action: Option<String>,
+    },
+    /// Update private peer DID allow-list for an opt-in private Radicle repository.
+    Allow {
+        /// Repository path.
+        repo: String,
+        /// Add a peer DID (`did:key:z6Mk...`).
+        #[arg(long)]
+        add: Option<String>,
+        /// Remove a peer DID (`did:key:z6Mk...`).
+        #[arg(long)]
+        remove: Option<String>,
+    },
     /// Print the local Radicle node ID (`nid`).
     Nid,
+    /// List live connected and attempting Radicle peer sessions.
+    #[command(alias = "sessions")]
+    Peers,
+    /// Connect the Radicle node to a peer (`<nid>@<host>:<port>`).
+    Connect {
+        /// Peer address (`<nid>@<host>:<port>`).
+        addr: String,
+        /// Maintain a persistent connection to this peer.
+        #[arg(long)]
+        persistent: bool,
+    },
+    /// Disconnect the Radicle node from a peer by Node ID.
+    Disconnect {
+        /// Peer Node ID (`z6Mk...`).
+        nid: String,
+    },
+    /// List all repositories seeded or stored in Radicle storage (local + external).
+    #[command(alias = "repos")]
+    Seeded,
+    /// Seed an external Radicle repository by RID (`rad:z...`).
+    Seed {
+        /// Radicle repository ID (`rad:z...`).
+        rid: String,
+        /// Optional seeding scope (`followed` or `all`).
+        #[arg(long)]
+        scope: Option<String>,
+        /// Immediately fetch the repository from connected peers.
+        #[arg(long)]
+        fetch: bool,
+    },
+    /// Unseed an external Radicle repository by RID and remove it from Radicle storage.
+    Unseed {
+        /// Radicle repository ID (`rad:z...`).
+        rid: String,
+    },
+    /// Fetch a seeded Radicle repository from connected peers.
+    Fetch {
+        /// Radicle repository ID (`rad:z...`).
+        rid: String,
+        /// Optional specific peer Node ID to fetch from.
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// List peer follow and block policies.
+    Following,
+    /// Follow a peer Node ID (`z6Mk...`).
+    Follow {
+        /// Peer Node ID (`z6Mk...`).
+        nid: String,
+        /// Optional human-readable alias.
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// Remove a peer from the follow policy table.
+    Unfollow {
+        /// Peer Node ID (`z6Mk...`).
+        nid: String,
+    },
+    /// Block a peer Node ID.
+    Block {
+        /// Peer Node ID (`z6Mk...`).
+        nid: String,
+    },
+    /// Announce this node's inventory to connected peers.
+    Inventory,
+    /// Inspect the node routing table.
+    Routing {
+        /// Optional Radicle RID filter.
+        #[arg(long)]
+        rid: Option<String>,
+        /// Optional peer Node ID filter.
+        #[arg(long)]
+        nid: Option<String>,
+        /// Maximum entries to display.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show embedded `radicle-node` runtime diagnostics and listen addresses.
+    Debug,
+    /// Import an externally seeded Radicle repository into a local Veco repo.
+    Import {
+        /// Radicle repository ID (`rad:z...`).
+        rid: String,
+        /// Destination Veco repository path (`owner/repo`).
+        target: String,
+        /// Mark the imported Veco repository private.
+        #[arg(long)]
+        private: bool,
+    },
 }
 
 fn split_csv(raw: Option<String>) -> Vec<String> {
@@ -1358,6 +1521,7 @@ pub fn handle_patch(
             body,
             base,
             head,
+            head_repo,
             labels,
             draft,
             extra,
@@ -1369,18 +1533,51 @@ pub fn handle_patch(
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let base_branch = base.unwrap_or_else(|| rec.default_branch.clone());
-            let patch = CobStore::create_patch(
-                &rp.bare_disk_path(&cfg.repos_dir),
-                &NewPatchRequest {
-                    title,
-                    description: body,
-                    base_branch,
-                    head_branch: head,
-                    labels: split_csv(labels),
-                    draft,
-                    author,
-                },
-            )?;
+            let bare = rp.bare_disk_path(&cfg.repos_dir);
+            let req = NewPatchRequest {
+                title,
+                description: body,
+                base_branch,
+                head_branch: head.clone(),
+                labels: split_csv(labels),
+                draft,
+                author: author.clone(),
+            };
+            let mut patch = if let Some(fork_spec) = head_repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let fork_rp = RepoPath::parse(fork_spec)?;
+                if fork_rp.canonical() == rp.canonical() {
+                    CobStore::create_patch(&bare, &req)?
+                } else {
+                    let fork_rec = store.get_repo_by_path(&fork_rp)?.ok_or_else(|| {
+                        VecoError::NotFound(format!("source fork not found: {fork_rp}"))
+                    })?;
+                    let fork_bare = fork_rp.bare_disk_path(&cfg.repos_dir);
+                    let fetched_oid = crate::review::fetch_fork_branch_into_repo(
+                        &bare,
+                        &fork_bare,
+                        &head,
+                        &uuid::Uuid::new_v4().simple().to_string(),
+                    )?;
+                    CobStore::create_cross_fork_patch(
+                        &bare,
+                        &req,
+                        fork_rec.uuid,
+                        fork_rec.path,
+                        fetched_oid,
+                    )?
+                }
+            } else {
+                CobStore::create_patch(&bare, &req)?
+            };
+            if let Ok(with_owners) =
+                crate::review::auto_request_codeowners(store, &bare, &patch, &author)
+            {
+                patch = with_owners;
+            }
             bus.publish(VecoEvent::CobChanged {
                 repo_uuid: rec.uuid,
                 kind: "patch".into(),
@@ -1575,6 +1772,158 @@ pub fn handle_patch(
                 }
                 Ok(())
             }
+            PatchStackAction::Sync { repo, base, draft } => {
+                let rp = RepoPath::parse(&repo)?;
+                let rec = check_not_archived(store, &rp)?;
+                let base_br = base.unwrap_or_else(|| rec.default_branch.clone());
+                let report = crate::review::sync_patch_stack(
+                    &cfg.state_dir,
+                    &rp.bare_disk_path(&cfg.repos_dir),
+                    rec.uuid,
+                    &base_br,
+                    draft,
+                    None,
+                    &author,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "stack sync: created={} updated={} linked={}",
+                        report.created.len(),
+                        report.updated.len(),
+                        report.linked
+                    );
+                }
+                Ok(())
+            }
+            PatchStackAction::Restack { repo, target } => {
+                let rp = RepoPath::parse(&repo)?;
+                let rec = check_not_archived(store, &rp)?;
+                let report = crate::review::restack_patch_stack(
+                    &cfg.state_dir,
+                    &rp.bare_disk_path(&cfg.repos_dir),
+                    rec.uuid,
+                    &target,
+                    &author,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "restacked {} patch(es) in stack {}",
+                        report.restacked.len(),
+                        report.stack_id
+                    );
+                }
+                Ok(())
+            }
+            PatchStackAction::Merge {
+                repo,
+                target,
+                strategy,
+                delete_branches,
+            } => {
+                let rp = RepoPath::parse(&repo)?;
+                let rec = check_not_archived(store, &rp)?;
+                let strat = MergeStrategy::parse(&strategy)?;
+                let bare = rp.bare_disk_path(&cfg.repos_dir);
+                let policy = Policy::load_or_default(&cfg.policy_path())?;
+                let engine = AclEngine::new(policy, store.clone());
+                let is_admin = store.get_user(actor)?.is_some_and(|u| u.is_admin);
+                let principal = Principal::User {
+                    username: actor.to_ascii_lowercase(),
+                    is_admin,
+                    token_scopes: None,
+                    repo_grants: None,
+                };
+                let all_patches = CobStore::list_patches(&bare, None)?;
+                let anchor = all_patches
+                    .iter()
+                    .find(|p| p.stack_id.as_deref() == Some(target.as_str()))
+                    .cloned()
+                    .or_else(|| CobStore::get_patch(&bare, &target).ok())
+                    .ok_or_else(|| {
+                        VecoError::NotFound(format!("stack or patch not found: {target}"))
+                    })?;
+                let preview = crate::review::build_patch_stack(&bare, Some(&anchor.id), None, &[])?;
+                let mut reqs_by_branch = std::collections::BTreeMap::new();
+                let mut restack_allowed = std::collections::BTreeSet::new();
+                for node in &preview.nodes {
+                    if !matches!(node.state, PatchState::Open | PatchState::Draft) {
+                        continue;
+                    }
+                    if !reqs_by_branch.contains_key(&node.base_branch) {
+                        let dec = engine.evaluate(&AuthzRequest {
+                            principal: principal.clone(),
+                            action: "patch:merge".into(),
+                            path: rp.clone(),
+                            ref_name: Some(format!("refs/heads/{}", node.base_branch)),
+                            repo: Some(rec.clone()),
+                        })?;
+                        reqs_by_branch.insert(node.base_branch.clone(), dec.requirements);
+                    }
+                    if node.head_branch != rec.default_branch
+                        && engine
+                            .evaluate(&AuthzRequest {
+                                principal: principal.clone(),
+                                action: "ref:force-push".into(),
+                                path: rp.clone(),
+                                ref_name: Some(format!("refs/heads/{}", node.head_branch)),
+                                repo: Some(rec.clone()),
+                            })
+                            .is_ok()
+                    {
+                        restack_allowed.insert(node.head_branch.clone());
+                    }
+                }
+                for node in &preview.nodes {
+                    if !matches!(node.state, PatchState::Open | PatchState::Draft) {
+                        continue;
+                    }
+                    if reqs_by_branch
+                        .get(&node.base_branch)
+                        .is_some_and(|r| r.require_codeowners)
+                        && let Ok(patch_full) = CobStore::get_patch(&bare, &node.patch_id)
+                    {
+                        let co_eval = crate::review::evaluate_codeowners_for_patch(
+                            store,
+                            &bare,
+                            &patch_full,
+                        )?;
+                        if !co_eval.satisfied {
+                            return Err(VecoError::Forbidden(format!(
+                                "patch !{} requires CODEOWNERS approval from: {}",
+                                node.number,
+                                co_eval.missing_owners.join(", ")
+                            )));
+                        }
+                    }
+                }
+                let report = crate::review::merge_patch_stack(
+                    &cfg.state_dir,
+                    &bare,
+                    rec.uuid,
+                    &target,
+                    strat,
+                    delete_branches,
+                    &rec.ci_statuses,
+                    &reqs_by_branch,
+                    &rec.default_branch,
+                    &restack_allowed,
+                    &author,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "merged {} patch(es) in stack {}",
+                        report.merged.len(),
+                        report.stack_id
+                    );
+                }
+                Ok(())
+            }
         },
         PatchAction::Queue(q_cmd) => {
             let action = match q_cmd.action {
@@ -1628,7 +1977,17 @@ pub fn handle_patch(
                 repo: Some(rec.clone()),
             })?;
 
-            let (merged, res) = CobStore::merge_patch_with_options(
+            if dec.requirements.require_codeowners {
+                let co_eval =
+                    crate::review::evaluate_codeowners_for_patch(store, &bare, &patch_preview)?;
+                if !co_eval.satisfied {
+                    return Err(VecoError::Forbidden(format!(
+                        "CODEOWNERS approval required from: {}",
+                        co_eval.missing_owners.join(", ")
+                    )));
+                }
+            }
+            let (merged, res) = CobStore::merge_patch_with_store(
                 &bare,
                 &id,
                 strat,
@@ -1636,7 +1995,9 @@ pub fn handle_patch(
                 dec.requirements,
                 rec.ci_statuses.clone(),
                 delete_branch,
+                Some(store),
             )?;
+            let _ = crate::review::retarget_stack_children(&bare, &merged, &author);
             bus.publish(VecoEvent::CobChanged {
                 repo_uuid: rec.uuid,
                 kind: "patch".into(),
@@ -1970,6 +2331,21 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             println!("nid:         {}", status.nid);
             println!("node_online: {}", status.node_online);
             println!("rad_home:    {}", status.rad_home.display());
+            println!(
+                "seeding:     {} (scope={})",
+                status.seeding_policy, status.seeding_scope
+            );
+            println!(
+                "peers:       {} connected ({} in / {} out), {} followed",
+                status.connected_peers,
+                status.inbound_peers,
+                status.outbound_peers,
+                status.followed_peers
+            );
+            println!(
+                "seeded:      {} total ({} external), {} bytes",
+                status.seeded_repos, status.external_seeded_repos, status.storage_bytes
+            );
             if let Some(r) = status.repo {
                 println!("repo:        {}", r.path);
                 println!("rid:         {}", r.rid.unwrap_or_else(|| "-".into()));
@@ -1978,9 +2354,10 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             Ok(())
         }
-        RadAction::Publish { repo } => {
+        RadAction::Publish { repo, scope } => {
+            let parsed_scope = crate::radicle::sync::parse_rad_scope(scope.as_deref())?;
             let rp = RepoPath::parse(&repo)?;
-            let rec = rad.publish(&rp)?;
+            let rec = rad.publish_with_scope(&rp, parsed_scope)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rec)?);
             } else {
@@ -2002,9 +2379,9 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             Ok(())
         }
-        RadAction::Sync { repo } => {
+        RadAction::Sync { repo, confirm } => {
             let rp = RepoPath::parse(&repo)?;
-            let report = rad.sync(&rp)?;
+            let report = rad.sync_with_options(&rp, None, confirm)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -2029,6 +2406,38 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             Ok(())
         }
+        RadAction::RepoSeeds { target } => {
+            let rid = if target.starts_with("rad:z") {
+                target
+            } else {
+                let rp = RepoPath::parse(&target)?;
+                let rec = store
+                    .get_repo_by_path(&rp)?
+                    .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+                let Some(rid) = rec.rid.or(rec.radicle.rid) else {
+                    if json {
+                        println!("[]");
+                    }
+                    return Ok(());
+                };
+                rid
+            };
+            let list = rad.repo_seeds(&rid)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(());
+            }
+            for s in list {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    s.nid,
+                    if s.connected { "connected" } else { "offline" },
+                    s.sync_status,
+                    s.addrs.join(",")
+                );
+            }
+            Ok(())
+        }
         RadAction::Delegates { repo, add, remove } => {
             let rp = RepoPath::parse(&repo)?;
             let delegates = rad.update_delegates(&rp, add.as_deref(), remove.as_deref())?;
@@ -2041,6 +2450,53 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             Ok(())
         }
+        RadAction::Threshold { repo, threshold } => {
+            let rp = RepoPath::parse(&repo)?;
+            let res = rad.update_threshold(&rp, threshold)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("threshold for {} -> {}", rp, res["threshold"]);
+            }
+            Ok(())
+        }
+        RadAction::Proposals {
+            repo,
+            revision,
+            action,
+        } => {
+            let rp = RepoPath::parse(&repo)?;
+            if let (Some(rev), Some(act)) = (revision.as_deref(), action.as_deref()) {
+                let prop = rad.act_identity_proposal(&rp, rev, act)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&prop)?);
+                } else {
+                    println!("proposal {} -> {}", prop.id, prop.state);
+                }
+            } else {
+                let list = rad.list_identity_proposals(&rp)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    for p in list {
+                        println!("{}\t{}\t{}\t{}", p.id, p.state, p.threshold, p.title);
+                    }
+                }
+            }
+            Ok(())
+        }
+        RadAction::Allow { repo, add, remove } => {
+            let rp = RepoPath::parse(&repo)?;
+            let allowed = rad.update_private_allow(&rp, add.as_deref(), remove.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&allowed)?);
+            } else {
+                for d in allowed {
+                    println!("{d}");
+                }
+            }
+            Ok(())
+        }
         RadAction::Nid => {
             let nid = rad.nid()?;
             if json {
@@ -2050,6 +2506,201 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
                 );
             } else {
                 println!("{nid}");
+            }
+            Ok(())
+        }
+        RadAction::Peers => {
+            let peers = rad.list_sessions()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&peers)?);
+                return Ok(());
+            }
+            for p in peers {
+                println!("{}\t{}\t{}\t{}", p.nid, p.link, p.state, p.addr);
+            }
+            Ok(())
+        }
+        RadAction::Connect { addr, persistent } => {
+            let sess = rad.connect_peer_opts(&addr, persistent)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&sess)?);
+            } else {
+                println!("connected {} ({})", sess.nid, sess.addr);
+            }
+            Ok(())
+        }
+        RadAction::Disconnect { nid } => {
+            rad.disconnect_peer(&nid)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "disconnected": nid }))?
+                );
+            } else {
+                println!("disconnected {nid}");
+            }
+            Ok(())
+        }
+        RadAction::Seeded => {
+            let repos = rad.list_seeded_repos()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&repos)?);
+                return Ok(());
+            }
+            for r in repos {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}B",
+                    r.rid,
+                    r.kind,
+                    r.name.as_deref().unwrap_or("-"),
+                    r.scope,
+                    r.disk_bytes
+                );
+            }
+            Ok(())
+        }
+        RadAction::Seed { rid, scope, fetch } => {
+            let parsed_scope = crate::radicle::sync::parse_rad_scope(scope.as_deref())?;
+            let (repo, fetch_report) = rad.seed_external(&rid, parsed_scope, fetch)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "repo": repo, "fetch": fetch_report })
+                    )?
+                );
+            } else {
+                println!("seeded {} (scope={})", repo.rid, repo.scope);
+            }
+            Ok(())
+        }
+        RadAction::Unseed { rid } => {
+            let removed = rad.unseed_external(&rid)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "rid": rid, "unseeded": removed })
+                    )?
+                );
+            } else {
+                println!("unseeded {rid} ({removed})");
+            }
+            Ok(())
+        }
+        RadAction::Fetch { rid, from } => {
+            let report = rad.fetch_rid(&rid, from.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.ok {
+                println!(
+                    "fetched {} from {} ({} refs)",
+                    report.rid,
+                    report.peer.as_deref().unwrap_or("-"),
+                    report.updated_refs
+                );
+            }
+            if !report.ok {
+                return Err(VecoError::Radicle(format!(
+                    "fetch failed for {}: {}",
+                    report.rid,
+                    report.error.as_deref().unwrap_or("unknown error")
+                )));
+            }
+            Ok(())
+        }
+        RadAction::Following => {
+            let list = rad.list_followed_peers()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(());
+            }
+            for f in list {
+                println!(
+                    "{}\t{}\t{}",
+                    f.nid,
+                    f.policy,
+                    f.alias.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+        RadAction::Follow { nid, alias } => {
+            let entry = rad.follow_peer(&nid, alias.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                println!("following {}", entry.nid);
+            }
+            Ok(())
+        }
+        RadAction::Unfollow { nid } => {
+            let removed = rad.unfollow_peer(&nid)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "nid": nid, "unfollowed": removed })
+                    )?
+                );
+            } else {
+                println!("unfollowed {nid} ({removed})");
+            }
+            Ok(())
+        }
+        RadAction::Block { nid } => {
+            let entry = rad.block_peer(&nid)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                println!("blocked {}", entry.nid);
+            }
+            Ok(())
+        }
+        RadAction::Inventory => {
+            let announced = rad.announce_inventory()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "announced": announced }))?
+                );
+            } else {
+                println!("announced inventory ({announced})");
+            }
+            Ok(())
+        }
+        RadAction::Routing { rid, nid, limit } => {
+            let entries = rad.routing_table(rid.as_deref(), nid.as_deref(), limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+                return Ok(());
+            }
+            for e in entries {
+                println!(
+                    "{}\t{}\t{}",
+                    e.rid,
+                    e.seed_count,
+                    if e.local { "local" } else { "remote" }
+                );
+            }
+            Ok(())
+        }
+        RadAction::Debug => {
+            let info = rad.debug_info()?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(())
+        }
+        RadAction::Import {
+            rid,
+            target,
+            private,
+        } => {
+            let rp = RepoPath::parse(&target)?;
+            let rec = rad.import_external_rid(&rid, &rp, private, true, EventBus::default())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rec)?);
+            } else {
+                println!("imported {} -> {}", rid, rec.path);
             }
             Ok(())
         }

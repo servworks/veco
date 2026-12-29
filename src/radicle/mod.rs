@@ -1,16 +1,21 @@
 //! Native Radicle COB (`xyz.radicle.issue` and `xyz.radicle.patch`) and P2P sync subsystem.
 
 pub mod cob;
+pub mod cob_bridge;
 pub mod node;
 pub mod sync;
 
 pub use cob::{
-    CobComment, CobStore, CommentLocation, ISSUE_TYPE_NAME, Issue, IssueState, MergeabilityReport,
-    NewPatchRequest, PATCH_TYPE_NAME, Patch, PatchMergeRecord, PatchReview, PatchRevision,
-    PatchState, ReviewVerdict,
+    ALLOWED_REACTION_EMOJIS, CobComment, CobStore, CommentLocation, ISSUE_TYPE_NAME, Issue,
+    IssueState, MergeabilityReport, NewPatchRequest, PATCH_TYPE_NAME, Patch, PatchMergeRecord,
+    PatchReview, PatchRevision, PatchState, ReviewVerdict,
 };
 pub use node::EmbeddedRadicleNode;
-pub use sync::{RadicleEngine, RadicleRepoStatus, RadicleStatus, RadicleSyncReport};
+pub use sync::{
+    RadicleEngine, RadicleFetchReport, RadicleFollowEntry, RadicleIdentityProposal,
+    RadiclePeerSession, RadicleRepoSeedStatus, RadicleRepoStatus, RadicleRoutingEntry,
+    RadicleSeededRepo, RadicleStatus, RadicleSyncReport,
+};
 
 #[cfg(test)]
 mod tests {
@@ -166,6 +171,9 @@ mod tests {
             require_approvals: 1,
             require_ci: false,
             require_signed_commits: false,
+            require_codeowners: false,
+            commit_message_regex: None,
+            commit_message_regexes: Vec::new(),
         };
         assert!(
             CobStore::merge_patch(
@@ -222,18 +230,19 @@ mod tests {
             "unexpected Radicle storage validation errors: {validations:?}"
         );
 
-        let nid_str = profile.public_key.to_string();
-        let raw_git = ::radicle::storage::WriteRepository::raw(&stored);
-        let issue_ref = format!(
-            "refs/namespaces/{nid_str}/refs/cobs/xyz.radicle.issue/{}",
-            issue.id
-        );
-        let patch_ref = format!(
-            "refs/namespaces/{nid_str}/refs/cobs/xyz.radicle.patch/{}",
-            patch.id
-        );
-        assert!(raw_git.find_reference(&issue_ref).is_ok());
-        assert!(raw_git.find_reference(&patch_ref).is_ok());
+        let hw_issues =
+            ::radicle::cob::issue::Issues::open(&stored, ::radicle::cob::store::access::ReadOnly)
+                .unwrap();
+        let hw_issue_list: Vec<_> = hw_issues.all().unwrap().flatten().collect();
+        assert_eq!(hw_issue_list.len(), 1);
+        assert_eq!(hw_issue_list[0].1.title(), "Fix parser");
+
+        let hw_patches =
+            ::radicle::cob::patch::Patches::open(&stored, ::radicle::cob::store::access::ReadOnly)
+                .unwrap();
+        let hw_patch_list: Vec<_> = hw_patches.all().unwrap().flatten().collect();
+        assert_eq!(hw_patch_list.len(), 1);
+        assert_eq!(hw_patch_list[0].1.title(), "Add COB support");
 
         // Unpublish keeps local COBs intact.
         let unpublished = rad.unpublish(&rp).unwrap();
@@ -296,5 +305,161 @@ mod tests {
 
         embedded.shutdown();
         assert!(!rad.node_online());
+    }
+
+    #[test]
+    fn radicle_config_validates_tor_proxy_limits_and_specs() {
+        use crate::config::{
+            RadicleAddressMode, RadicleConfig, RadicleProxyConfig, RadicleRelayMode,
+            RadicleSeedingPolicy, RadicleSeedingScope,
+        };
+
+        let mut cfg = RadicleConfig {
+            seeding_policy: RadicleSeedingPolicy::Allow,
+            seeding_scope: RadicleSeedingScope::All,
+            external_addresses: vec![
+                "seed.example.org:8776".into(),
+                "irisradizskwweumpydlj4oammoshkxxjur3ztcmo7cou5emc6s5lfid.onion:8776".into(),
+            ],
+            proxy: Some("127.0.0.1:9050".into()),
+            onion: RadicleProxyConfig {
+                mode: RadicleAddressMode::Proxy,
+                address: Some("127.0.0.1:9050".into()),
+            },
+            relay: RadicleRelayMode::Always,
+            workers: Some(4),
+            max_storage_mb: Some(2048),
+            seed_repos: vec!["rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5:all".into()],
+            follow_nodes: vec!["z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7:iris".into()],
+            ..RadicleConfig::default()
+        };
+        cfg.limits.fetch_pack_receive_mb = Some(256);
+        cfg.limits.fetch_timeout_secs = Some(90);
+        cfg.limits.max_inbound = Some(32);
+        cfg.limits.max_outbound = Some(16);
+        cfg.validate().unwrap();
+
+        // Missing proxy address when mode = proxy fails.
+        let mut bad_onion = cfg.clone();
+        bad_onion.onion.address = None;
+        assert!(bad_onion.validate().is_err());
+
+        // Zero storage cap or workers fails.
+        let mut bad_cap = cfg.clone();
+        bad_cap.max_storage_mb = Some(0);
+        assert!(bad_cap.validate().is_err());
+
+        let mut bad_rid = cfg.clone();
+        bad_rid.seed_repos = vec!["not-a-rid".into()];
+        assert!(bad_rid.validate().is_err());
+
+        let mut bad_nid = cfg;
+        bad_nid.follow_nodes = vec!["not-a-nid".into()];
+        assert!(bad_nid.validate().is_err());
+    }
+
+    #[test]
+    fn two_isolated_nodes_connect_seed_external_repo_follow_and_unseed() {
+        let tmp_a = tempdir().unwrap();
+        let mut cfg_a =
+            VecoConfig::for_dirs(tmp_a.path().join("repos"), tmp_a.path().join("state"));
+        cfg_a.radicle.listen = vec!["127.0.0.1:0".to_string()];
+        let store_a = StateStore::open(&cfg_a.state_dir).unwrap();
+        store_a
+            .create_user("alice", None, None, true, false)
+            .unwrap();
+        let mgr_a = RepoManager::new(cfg_a.clone(), store_a.clone(), EventBus::default());
+        let rp = RepoPath::parse("alice/community-lib").unwrap();
+        mgr_a
+            .create_repo(&rp, Some(false), Some("community radicle lib"), None)
+            .unwrap();
+        write_file_in_bare_repo(
+            &rp.bare_disk_path(&cfg_a.repos_dir),
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "README.md".into(),
+                content: b"# community-lib\n".to_vec(),
+                message: "init".into(),
+                author: CommitAuthor {
+                    name: "alice".into(),
+                    email: "alice@example.com".into(),
+                },
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        let node_a = EmbeddedRadicleNode::start_isolated(&cfg_a).unwrap();
+        let rad_a = RadicleEngine::new(cfg_a.clone(), store_a.clone());
+        let published = rad_a.publish(&rp).unwrap();
+        let rid = published.rid.expect("published repo must have rid");
+
+        let tmp_b = tempdir().unwrap();
+        let mut cfg_b =
+            VecoConfig::for_dirs(tmp_b.path().join("repos"), tmp_b.path().join("state"));
+        cfg_b.radicle.listen = vec!["127.0.0.1:0".to_string()];
+        cfg_b.radicle.max_storage_mb = Some(512);
+        let store_b = StateStore::open(&cfg_b.state_dir).unwrap();
+        let node_b = EmbeddedRadicleNode::start_isolated(&cfg_b).unwrap();
+        let rad_b = RadicleEngine::new(cfg_b.clone(), store_b.clone());
+
+        // Connect Node B -> Node A over loopback.
+        let peer_a_addr = format!("{}@{}", node_a.nid(), node_a.local_addrs()[0]);
+        let sess = rad_b.connect_peer(&peer_a_addr).unwrap();
+        assert!(sess.connected);
+        assert_eq!(sess.nid, node_a.nid().to_string());
+        assert!(
+            rad_b
+                .list_sessions()
+                .unwrap()
+                .iter()
+                .any(|s| s.connected && s.nid == node_a.nid().to_string())
+        );
+
+        // Follow Node A with an alias.
+        let followed = rad_b
+            .follow_peer(&node_a.nid().to_string(), Some("alice-seed"))
+            .unwrap();
+        assert_eq!(followed.policy, "allow");
+        assert_eq!(followed.alias.as_deref(), Some("alice-seed"));
+        assert_eq!(rad_b.list_followed_peers().unwrap().len(), 1);
+
+        // Seed and fetch Node A's repo on Node B as an external community repository.
+        let (seeded_view, fetch_report) = rad_b
+            .seed_external(&rid, Some(::radicle::node::policy::Scope::All), true)
+            .unwrap();
+        let fetch = fetch_report.expect("fetch report expected when fetch_now=true");
+        assert!(fetch.ok, "expected P2P fetch to succeed: {:?}", fetch.error);
+        assert_eq!(seeded_view.kind, "external_seeded");
+        assert!(seeded_view.in_storage);
+        assert!(seeded_view.disk_bytes > 0);
+        assert_eq!(seeded_view.name.as_deref(), Some("community-lib"));
+
+        let st_b = rad_b.status(None).unwrap();
+        assert_eq!(st_b.external_seeded_repos, 1);
+        assert_eq!(st_b.followed_peers, 1);
+        assert!(st_b.connected_peers >= 1);
+        assert!(st_b.storage_bytes > 0);
+        assert_eq!(st_b.max_storage_bytes, Some(512 * 1024 * 1024));
+
+        // Block and unfollow peer transitions.
+        let blocked = rad_b.block_peer(&node_a.nid().to_string()).unwrap();
+        assert_eq!(blocked.policy, "block");
+        assert!(rad_b.unfollow_peer(&node_a.nid().to_string()).unwrap());
+        assert!(rad_b.list_followed_peers().unwrap().is_empty());
+
+        // Unseed removes the external repo from storage.
+        assert!(rad_b.unseed_external(&rid).unwrap());
+        assert!(
+            !rad_b
+                .list_seeded_repos()
+                .unwrap()
+                .iter()
+                .any(|r| r.rid == rid)
+        );
+
+        node_b.shutdown();
+        node_a.shutdown();
     }
 }

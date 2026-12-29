@@ -79,6 +79,7 @@ pub async fn record_post_receive_with_options(
 
     let mut private_override: Option<bool> = None;
     let mut create_patch = false;
+    let mut stack_sync = false;
     let mut patch_title: Option<String> = None;
     let mut patch_base: Option<String> = None;
     let mut patch_body = String::new();
@@ -93,6 +94,8 @@ pub async fn record_post_receive_with_options(
             }
         } else if opt == "patch.create" {
             create_patch = true;
+        } else if opt == "stack.sync" || opt == "patch.stack" {
+            stack_sync = true;
         } else if let Some(val) = opt.strip_prefix("patch.title=") {
             patch_title = Some(val.to_string());
         } else if let Some(val) = opt.strip_prefix("patch.base=") {
@@ -144,6 +147,22 @@ pub async fn record_post_receive_with_options(
 
     if let Some(ref rec) = repo_rec {
         let _ = crate::git::summary::refresh_repo_language_cache(cfg, store, rec);
+
+        // Clean up stored release metadata and links for tags deleted by push.
+        let deleted_tags: Vec<&str> = updates
+            .iter()
+            .filter(|u| u.new_oid == ZERO_OID)
+            .filter_map(|u| u.ref_name.strip_prefix("refs/tags/"))
+            .collect();
+        if !deleted_tags.is_empty() {
+            let _ = store.update_repo(rec.uuid, |r| {
+                for tag in &deleted_tags {
+                    r.release_meta.remove(*tag);
+                    r.release_links.retain(|l| l.tag != *tag);
+                }
+                Ok(())
+            });
+        }
     }
 
     if create_patch
@@ -157,7 +176,9 @@ pub async fn record_post_receive_with_options(
             .strip_prefix("refs/heads/")
             .unwrap_or(&upd.ref_name)
             .to_string();
-        let base_branch = patch_base.unwrap_or_else(|| rec.default_branch.clone());
+        let base_branch = patch_base
+            .clone()
+            .unwrap_or_else(|| rec.default_branch.clone());
         let bare = parent.bare_disk_path(&cfg.repos_dir);
         let actor_name = actor.strip_prefix("user:").unwrap_or(actor).to_string();
         let title = patch_title.unwrap_or_else(|| {
@@ -202,6 +223,16 @@ pub async fn record_post_receive_with_options(
             name: actor_name.clone(),
             email: format!("{actor_name}@{}", cfg.domain),
         };
+        let jj_sd = cfg.state_dir.clone();
+        let jj_bare = bare.clone();
+        let jj_uuid = rec.uuid;
+        let jj_actor = actor_name.clone();
+        let jj_email = author.email.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ =
+                crate::jj::store::sync_from_git(&jj_sd, &jj_bare, jj_uuid, &jj_actor, &jj_email);
+        })
+        .await;
         let default_ref = format!("refs/heads/{}", rec.default_branch);
 
         // Auto-update open/draft patches whose head_branch advanced in this push.
@@ -240,8 +271,16 @@ pub async fn record_post_receive_with_options(
             }
         }
 
-        // Sync open/draft patches matching pushed Jujutsu `change-id` headers and link stacks.
-        for updated in sync_jj_patches_on_push(&bare, &updates, &author) {
+        // Sync open/draft patches matching pushed Jujutsu `change-id` headers, track bookmark renames, and link stacks.
+        let bare_jj = bare.clone();
+        let updates_jj = updates.to_vec();
+        let author_jj = author.clone();
+        let jj_synced = tokio::task::spawn_blocking(move || {
+            sync_jj_patches_on_push(&bare_jj, &updates_jj, &author_jj)
+        })
+        .await
+        .unwrap_or_default();
+        for updated in jj_synced {
             let short_oid: String = updated.head_oid.chars().take(7).collect();
             println!(
                 "veco: updated patch !{} via change-id -> {short_oid}",
@@ -255,6 +294,129 @@ pub async fn record_post_receive_with_options(
                 actor: actor_name.clone(),
             };
             dispatch_event(cfg, bus, &cob_event).await;
+        }
+
+        // `-o stack.sync`: auto-create, update, and link the pushed stack of bookmarks.
+        if stack_sync {
+            let base_br = patch_base
+                .clone()
+                .unwrap_or_else(|| rec.default_branch.clone());
+            let pushed_branches: Vec<String> = updates
+                .iter()
+                .filter(|u| u.new_oid != ZERO_OID)
+                .filter_map(|u| {
+                    u.ref_name
+                        .strip_prefix("refs/heads/")
+                        .map(ToString::to_string)
+                })
+                .collect();
+            if !pushed_branches.is_empty() {
+                let sd_sync = cfg.state_dir.clone();
+                let bare_sync = bare.clone();
+                let author_sync = author.clone();
+                let base_sync = base_br.clone();
+                let repo_uuid_sync = rec.uuid;
+                if let Ok(Ok(report)) = tokio::task::spawn_blocking(move || {
+                    crate::review::sync_patch_stack(
+                        &sd_sync,
+                        &bare_sync,
+                        repo_uuid_sync,
+                        &base_sync,
+                        patch_draft,
+                        Some(&pushed_branches),
+                        &author_sync,
+                    )
+                })
+                .await
+                {
+                    for p in &report.created {
+                        println!(
+                            "veco: stack.sync created patch !{} ({}) {}",
+                            p.number, p.head_branch, p.title
+                        );
+                        let cob_event = VecoEvent::CobChanged {
+                            repo_uuid: rec.uuid,
+                            kind: "patch".to_string(),
+                            object_id: p.id.clone(),
+                            action: "create".to_string(),
+                            actor: actor_name.clone(),
+                        };
+                        dispatch_event(cfg, bus, &cob_event).await;
+                    }
+                    for p in &report.updated {
+                        println!(
+                            "veco: stack.sync updated patch !{} ({})",
+                            p.number, p.head_branch
+                        );
+                    }
+                }
+            }
+        }
+
+        // Auto-sync open cross-fork patches targeting this fork's upstream repository (when unarchived and caller has write access).
+        if let Some(upstream_uuid) = rec.forked_from
+            && let Ok(Some(upstream_rec)) = store.get_repo_by_uuid(upstream_uuid)
+            && !upstream_rec.archived
+            && let Ok(upstream_rp) = RepoPath::parse(&upstream_rec.path)
+        {
+            let can_sync_upstream = crate::acl::Policy::load_or_default(&cfg.policy_path())
+                .ok()
+                .and_then(|policy| {
+                    let is_admin = store
+                        .get_user(&actor_name)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|u| u.is_admin);
+                    let acl = crate::acl::AclEngine::new(policy, store.clone());
+                    acl.evaluate(&crate::acl::AuthzRequest {
+                        principal: crate::auth::Principal::User {
+                            username: actor_name.to_ascii_lowercase(),
+                            is_admin,
+                            token_scopes: None,
+                            repo_grants: None,
+                        },
+                        action: "patch:write".into(),
+                        path: upstream_rp.clone(),
+                        ref_name: None,
+                        repo: Some(upstream_rec.clone()),
+                    })
+                    .ok()
+                })
+                .is_some_and(|d| d.allowed);
+            if can_sync_upstream {
+                let upstream_bare = upstream_rp.bare_disk_path(&cfg.repos_dir);
+                let fork_bare = bare.clone();
+                let fork_uuid = rec.uuid;
+                let updates_fork = updates.to_vec();
+                let author_fork = author.clone();
+                let synced_fork_patches = tokio::task::spawn_blocking(move || {
+                    sync_cross_fork_patches_on_push(
+                        &upstream_bare,
+                        &fork_bare,
+                        fork_uuid,
+                        &updates_fork,
+                        &author_fork,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                for updated in synced_fork_patches {
+                    println!(
+                        "veco: updated upstream cross-fork patch !{} ({}) -> {}",
+                        updated.number,
+                        upstream_rec.path,
+                        &updated.head_oid[..updated.head_oid.len().min(7)]
+                    );
+                    let cob_event = VecoEvent::CobChanged {
+                        repo_uuid: upstream_rec.uuid,
+                        kind: "patch".to_string(),
+                        object_id: updated.id,
+                        action: "synchronize".to_string(),
+                        actor: actor_name.clone(),
+                    };
+                    dispatch_event(cfg, bus, &cob_event).await;
+                }
+            }
         }
 
         // Auto-close issues referenced via `Fixes #N` / `Closes #N` / `Resolves #N` on default branch.
@@ -396,10 +558,59 @@ pub async fn run_from_stdin(cfg: &VecoConfig, store: &StateStore) -> Result<()> 
         .await
 }
 
-const MAX_JJ_PUSH_COMMITS: usize = 32;
+const MAX_JJ_PUSH_COMMITS: usize = 1024;
+
+fn sync_cross_fork_patches_on_push(
+    upstream_bare: &Path,
+    fork_bare: &Path,
+    fork_uuid: uuid::Uuid,
+    updates: &[RefUpdate],
+    author: &CommitAuthor,
+) -> Vec<Patch> {
+    let Ok(patches) = CobStore::list_patches(upstream_bare, None) else {
+        return Vec::new();
+    };
+    let mut updated_out = Vec::new();
+    for upd in updates {
+        let Some(branch) = upd.ref_name.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        if upd.new_oid == ZERO_OID {
+            continue;
+        }
+        for p in &patches {
+            if !matches!(p.state, PatchState::Open | PatchState::Draft) {
+                continue;
+            }
+            if p.head_repo_uuid != Some(fork_uuid) || p.head_branch != branch {
+                continue;
+            }
+            if p.head_oid == upd.new_oid {
+                continue;
+            }
+            if let Ok(fetched_oid) = crate::review::fetch_fork_branch_into_repo(
+                upstream_bare,
+                fork_bare,
+                branch,
+                &format!("sync-{}-{}", p.number, uuid::Uuid::new_v4().simple()),
+            ) && fetched_oid != p.head_oid
+                && let Ok(updated) = CobStore::add_patch_revision(
+                    upstream_bare,
+                    &p.id,
+                    &fetched_oid,
+                    "updated by fork push",
+                    author,
+                )
+            {
+                updated_out.push(updated);
+            }
+        }
+    }
+    updated_out
+}
 
 /// Inspects pushed branch commits for Jujutsu `change-id` headers, updates matching open patches,
-/// and links stacked open patches sharing parent-child `change-id` ancestry.
+/// tracks bookmark renames for pushed branch tips, and links stacked open patches across ancestry.
 pub fn sync_jj_patches_on_push(
     bare_dir: &Path,
     updates: &[RefUpdate],
@@ -409,14 +620,23 @@ pub fn sync_jj_patches_on_push(
         return Vec::new();
     };
 
-    let mut pushed_by_change_id: HashMap<String, String> = HashMap::new();
+    // Map change-ids across pushed commits and track pushed branch tips for renames.
+    let mut pushed_oid_by_change_id: HashMap<String, String> = HashMap::new();
+    let mut pushed_tip_branch_by_change_id: HashMap<String, String> = HashMap::new();
     for upd in updates {
-        if !upd.ref_name.starts_with("refs/heads/") || upd.new_oid == ZERO_OID {
+        let Some(branch_name) = upd.ref_name.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        if upd.new_oid == ZERO_OID {
             continue;
         }
         let Ok(Some(new_tip)) = resolve_commit_oid(&repo, Some(&upd.new_oid)) else {
             continue;
         };
+        if let Some(cid) = read_commit_change_id(&repo, new_tip) {
+            pushed_oid_by_change_id.insert(cid.clone(), new_tip.to_string());
+            pushed_tip_branch_by_change_id.insert(cid, branch_name.to_string());
+        }
         let hidden: Vec<gix::ObjectId> = if upd.old_oid != ZERO_OID {
             resolve_commit_oid(&repo, Some(&upd.old_oid))
                 .ok()
@@ -426,13 +646,11 @@ pub fn sync_jj_patches_on_push(
         } else {
             Vec::new()
         };
-
         let walk = if hidden.is_empty() {
             repo.rev_walk([new_tip]).all()
         } else {
             repo.rev_walk([new_tip]).with_hidden(hidden).all()
         };
-
         let mut inspected = 0usize;
         if let Ok(iter) = walk {
             for item in iter {
@@ -442,23 +660,16 @@ pub fn sync_jj_patches_on_push(
                 let Ok(step) = item else { continue };
                 inspected += 1;
                 if let Some(cid) = read_commit_change_id(&repo, step.id) {
-                    pushed_by_change_id
+                    pushed_oid_by_change_id
                         .entry(cid)
                         .or_insert_with(|| step.id.to_string());
                 }
             }
         }
-        if inspected == 0
-            && let Some(cid) = read_commit_change_id(&repo, new_tip)
-        {
-            pushed_by_change_id
-                .entry(cid)
-                .or_insert_with(|| new_tip.to_string());
-        }
     }
 
     let mut synced = Vec::new();
-    if !pushed_by_change_id.is_empty()
+    if !pushed_oid_by_change_id.is_empty()
         && let Ok(patches) = CobStore::list_patches(bare_dir, None)
     {
         for p in &patches {
@@ -468,20 +679,34 @@ pub fn sync_jj_patches_on_push(
             let Some(cid) = p.change_id.as_deref() else {
                 continue;
             };
-            let Some(pushed_oid) = pushed_by_change_id.get(cid) else {
+            let Some(pushed_oid) = pushed_oid_by_change_id.get(cid) else {
                 continue;
             };
-            if p.head_oid == *pushed_oid || p.revisions.iter().any(|r| r.head_oid == *pushed_oid) {
-                continue;
+            let mut latest = p.clone();
+            let mut changed = false;
+            if let Some(tip_branch) = pushed_tip_branch_by_change_id.get(cid)
+                && latest.head_branch != *tip_branch
+                && let Ok(renamed) =
+                    CobStore::edit_patch_head_branch(bare_dir, &latest.id, tip_branch, author)
+            {
+                latest = renamed;
+                changed = true;
             }
-            if let Ok(updated) = CobStore::add_patch_revision(
-                bare_dir,
-                &p.id,
-                pushed_oid,
-                "updated by change-id push",
-                author,
-            ) {
-                synced.push(updated);
+            if latest.head_oid != *pushed_oid
+                && !latest.revisions.iter().any(|r| r.head_oid == *pushed_oid)
+                && let Ok(updated) = CobStore::add_patch_revision(
+                    bare_dir,
+                    &latest.id,
+                    pushed_oid,
+                    "updated by change-id push",
+                    author,
+                )
+            {
+                latest = updated;
+                changed = true;
+            }
+            if changed {
+                synced.push(latest);
             }
         }
     }
@@ -490,7 +715,7 @@ pub fn sync_jj_patches_on_push(
     synced
 }
 
-fn link_stacked_patches(bare_dir: &Path, repo: &gix::Repository, author: &CommitAuthor) {
+pub(crate) fn link_stacked_patches(bare_dir: &Path, repo: &gix::Repository, author: &CommitAuthor) {
     let Ok(patches) = CobStore::list_patches(bare_dir, None) else {
         return;
     };
@@ -508,22 +733,63 @@ fn link_stacked_patches(bare_dir: &Path, repo: &gix::Repository, author: &Commit
         .iter()
         .filter_map(|p| p.change_id.clone().map(|cid| (cid, p)))
         .collect();
+    let by_oid: HashMap<gix::ObjectId, String> = open_patches
+        .iter()
+        .filter_map(|p| {
+            let cid = p.change_id.clone()?;
+            let oid = resolve_commit_oid(repo, Some(&p.head_oid)).ok().flatten()?;
+            Some((oid, cid))
+        })
+        .collect();
 
     let mut parent_of: HashMap<String, String> = HashMap::new();
     let mut participants: HashSet<String> = HashSet::new();
 
+    // Walk full commit ancestry (BFS up to 256 commits) from each patch head to find its nearest open parent patch.
     for p in &open_patches {
         let Some(ref cid_b) = p.change_id else {
             continue;
         };
-        let Ok(Some(oid)) = resolve_commit_oid(repo, Some(&p.head_oid)) else {
+        let Ok(Some(start_oid)) = resolve_commit_oid(repo, Some(&p.head_oid)) else {
             continue;
         };
-        let Ok(commit) = repo.find_commit(oid) else {
-            continue;
-        };
-        for parent_id in commit.parent_ids() {
-            if let Some(cid_a) = read_commit_change_id(repo, parent_id.detach())
+        let base_oid = resolve_commit_oid(repo, Some(&p.base_branch))
+            .ok()
+            .flatten();
+        let stop_oid = base_oid
+            .and_then(|b| {
+                repo.merge_base(b, start_oid)
+                    .ok()
+                    .flatten()
+                    .map(|id| id.detach())
+            })
+            .or(base_oid);
+        let mut queue = std::collections::VecDeque::new();
+        let mut seen = HashSet::new();
+        seen.insert(start_oid);
+        if let Ok(commit) = repo.find_commit(start_oid) {
+            for pid in commit.parent_ids() {
+                let d = pid.detach();
+                if seen.insert(d) {
+                    queue.push_back(d);
+                }
+            }
+        }
+        let mut visited_count = 0usize;
+        while let Some(cur_oid) = queue.pop_front() {
+            if visited_count >= 256 {
+                break;
+            }
+            visited_count += 1;
+            if let Some(cid_a) = by_oid.get(&cur_oid)
+                && cid_a != cid_b
+            {
+                parent_of.insert(cid_b.clone(), cid_a.clone());
+                participants.insert(cid_a.clone());
+                participants.insert(cid_b.clone());
+                break;
+            }
+            if let Some(cid_a) = read_commit_change_id(repo, cur_oid)
                 && cid_a != *cid_b
                 && by_cid.contains_key(&cid_a)
             {
@@ -531,6 +797,17 @@ fn link_stacked_patches(bare_dir: &Path, repo: &gix::Repository, author: &Commit
                 participants.insert(cid_a);
                 participants.insert(cid_b.clone());
                 break;
+            }
+            if stop_oid == Some(cur_oid) {
+                continue;
+            }
+            if let Ok(c) = repo.find_commit(cur_oid) {
+                for pid in c.parent_ids() {
+                    let d = pid.detach();
+                    if seen.insert(d) {
+                        queue.push_back(d);
+                    }
+                }
             }
         }
     }

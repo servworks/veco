@@ -25,9 +25,7 @@ use crate::git::read::{
     CompareResult, compare_revs, is_binary_bytes, list_commits, open_gix, read_blob,
     resolve_commit_oid,
 };
-use crate::git::write::{
-    CommitAuthor, FileWriteRequest, commit_tree, prepare_file_write, resolve_exact_ref,
-};
+use crate::git::write::{CommitAuthor, FileWriteRequest, resolve_exact_ref};
 use crate::path::RepoPath;
 use crate::radicle::cob::{
     AutoMergeConfig, CobStore, CommentLocation, MergeQueueEntry, Patch, PatchState, ReviewVerdict,
@@ -321,6 +319,744 @@ pub fn build_patch_stack(
         has_cycle,
         cycle_patch_ids,
         missing_parents,
+    })
+}
+
+/// Summary of one-command/one-push stack synchronization (`stack/sync` or `-o stack.sync`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackSyncReport {
+    /// Newly created patches for unmapped bookmarks in the stack.
+    pub created: Vec<Patch>,
+    /// Existing patches whose head revision or branch was updated.
+    pub updated: Vec<Patch>,
+    /// Number of open patches linked into stacks.
+    pub linked: usize,
+    /// Distinct stack IDs present after linking.
+    pub stack_ids: Vec<String>,
+}
+
+/// Single patch rebased during a stack restack operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestackedPatch {
+    /// Patch COB ID.
+    pub patch_id: String,
+    /// Patch ordinal number.
+    pub number: u64,
+    /// Branch short name rebased.
+    pub head_branch: String,
+    /// Previous head commit OID.
+    pub old_head_oid: String,
+    /// New head commit OID after `jj-lib` rebase.
+    pub new_head_oid: String,
+    /// Preserved Jujutsu change ID.
+    pub change_id: String,
+    /// Whether the rebased commit contains JJ conflict markers.
+    pub has_conflict: bool,
+}
+
+/// Outcome of server-side `jj-lib` stack restacking (`POST /-/patches/stack/restack`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackRestackReport {
+    /// Stack identifier restacked.
+    pub stack_id: String,
+    /// Patches rebased in topological order.
+    pub restacked: Vec<RestackedPatch>,
+    /// Patches that encountered merge conflicts during restack.
+    pub conflicts: Vec<String>,
+}
+
+/// Single patch merged during a stack merge train (`POST /-/patches/stack/merge`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedStackItem {
+    /// Patch COB ID.
+    pub patch_id: String,
+    /// Patch ordinal number.
+    pub number: u64,
+    /// Merged commit OID on base branch.
+    pub commit_oid: String,
+}
+
+/// Outcome of merging an entire patch stack in topological order (`POST /-/patches/stack/merge`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackMergeReport {
+    /// Stack identifier merged.
+    pub stack_id: String,
+    /// Patches merged in topological order.
+    pub merged: Vec<MergedStackItem>,
+    /// Patch ID where merging stopped (if any patch was blocked or conflicted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<String>,
+    /// Reason merging stopped early, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Auto-creates, updates, and links patches for all non-base bookmarks ahead of `base_branch`.
+pub fn sync_patch_stack(
+    state_dir: &Path,
+    bare_dir: &Path,
+    repo_uuid: Uuid,
+    base_branch: &str,
+    draft: bool,
+    branches_filter: Option<&[String]>,
+    author: &CommitAuthor,
+) -> Result<StackSyncReport> {
+    let _ = crate::jj::store::sync_from_git(
+        state_dir,
+        bare_dir,
+        repo_uuid,
+        &author.name,
+        &author.email,
+    );
+    let gix_repo = open_gix(bare_dir)?;
+    let base_oid = resolve_commit_oid(&gix_repo, Some(base_branch))?
+        .ok_or_else(|| VecoError::NotFound(format!("base branch not found: {base_branch}")))?;
+
+    let filter_set: Option<BTreeSet<&str>> =
+        branches_filter.map(|list| list.iter().map(String::as_str).collect());
+    let branches = crate::git::read::list_branches(bare_dir)?;
+    let mut existing = CobStore::list_patches(bare_dir, None)?;
+    let mut created_ids = Vec::new();
+    let mut updated_ids = Vec::new();
+
+    // Order candidate branches by commit distance from `base_oid` ascending so parent bookmarks land before children.
+    let mut candidates: Vec<(usize, crate::git::read::BranchInfo, gix::ObjectId)> = Vec::new();
+    for br in branches {
+        if br.name == base_branch {
+            continue;
+        }
+        if let Some(ref allow) = filter_set
+            && !allow.contains(br.name.as_str())
+        {
+            continue;
+        }
+        let Ok(tip) = gix::ObjectId::from_hex(br.commit_oid.as_bytes()) else {
+            continue;
+        };
+        if tip == base_oid {
+            continue;
+        }
+        let walk_count = gix_repo
+            .rev_walk([tip])
+            .with_hidden([base_oid])
+            .all()
+            .ok()
+            .map(|iter| iter.take(512).count())
+            .unwrap_or(0);
+        if walk_count == 0 {
+            continue;
+        }
+        candidates.push((walk_count, br, tip));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.name.cmp(&b.1.name)));
+
+    for (_, br, tip) in candidates {
+        let tip_cid = crate::git::read::read_commit_change_id(&gix_repo, tip);
+        let matched = existing.iter().find(|p| {
+            matches!(p.state, PatchState::Open | PatchState::Draft)
+                && (p.head_branch == br.name
+                    || (tip_cid.is_some() && p.change_id.as_deref() == tip_cid.as_deref()))
+        });
+        if let Some(p) = matched.cloned() {
+            let mut cur = p;
+            let mut changed = false;
+            if cur.head_branch != br.name {
+                cur = CobStore::edit_patch_head_branch(bare_dir, &cur.id, &br.name, author)?;
+                changed = true;
+            }
+            if cur.head_oid != br.commit_oid {
+                cur = CobStore::add_patch_revision(
+                    bare_dir,
+                    &cur.id,
+                    &br.commit_oid,
+                    "synced by stack sync",
+                    author,
+                )?;
+                changed = true;
+            }
+            if changed {
+                updated_ids.push(cur.id.clone());
+                if let Some(slot) = existing.iter_mut().find(|x| x.id == cur.id) {
+                    *slot = cur;
+                }
+            }
+        } else {
+            // Skip branches whose current tip already belongs to a closed/archived/merged patch.
+            let closed_at_tip = existing.iter().any(|p| {
+                !matches!(p.state, PatchState::Open | PatchState::Draft)
+                    && p.head_oid == br.commit_oid
+                    && (p.head_branch == br.name
+                        || (tip_cid.is_some() && p.change_id.as_deref() == tip_cid.as_deref()))
+            });
+            if closed_at_tip {
+                continue;
+            }
+            let derived_base = find_nearest_open_parent_branch(&gix_repo, tip, base_oid, &existing)
+                .unwrap_or_else(|| base_branch.to_string());
+            let title = if br.subject.trim().is_empty() {
+                format!("Patch from {}", br.name)
+            } else {
+                br.subject.clone()
+            };
+            let patch = CobStore::create_patch(
+                bare_dir,
+                &crate::radicle::NewPatchRequest {
+                    title,
+                    description: String::new(),
+                    base_branch: derived_base,
+                    head_branch: br.name.clone(),
+                    labels: Vec::new(),
+                    draft,
+                    author: author.clone(),
+                },
+            )?;
+            created_ids.push(patch.id.clone());
+            existing.push(patch);
+        }
+    }
+
+    crate::hooks::post_receive::link_stacked_patches(bare_dir, &gix_repo, author);
+
+    // Retarget any pre-existing child patches whose base_branch doesn't yet point at their parent.
+    let after = CobStore::list_patches(bare_dir, None)?;
+    let by_cid: BTreeMap<String, Patch> = after
+        .iter()
+        .filter(|p| matches!(p.state, PatchState::Open | PatchState::Draft))
+        .filter_map(|p| p.change_id.clone().map(|cid| (cid, p.clone())))
+        .collect();
+    let mut linked = 0usize;
+    let mut stack_ids = BTreeSet::new();
+    for p in &after {
+        if !matches!(p.state, PatchState::Open | PatchState::Draft) {
+            continue;
+        }
+        if let Some(ref sid) = p.stack_id {
+            linked += 1;
+            stack_ids.insert(sid.clone());
+        }
+        if let Some(ref parent_cid) = p.stack_parent_change_id
+            && let Some(parent_patch) = by_cid.get(parent_cid)
+            && p.base_branch != parent_patch.head_branch
+        {
+            let _ = CobStore::edit_patch(
+                bare_dir,
+                &p.id,
+                None,
+                None,
+                Some(parent_patch.head_branch.clone()),
+                author,
+            );
+        }
+    }
+
+    let created = created_ids
+        .iter()
+        .filter_map(|id| CobStore::get_patch(bare_dir, id).ok())
+        .collect();
+    let updated = updated_ids
+        .iter()
+        .filter_map(|id| CobStore::get_patch(bare_dir, id).ok())
+        .collect();
+
+    Ok(StackSyncReport {
+        created,
+        updated,
+        linked,
+        stack_ids: stack_ids.into_iter().collect(),
+    })
+}
+
+fn find_nearest_open_parent_branch(
+    repo: &gix::Repository,
+    tip: gix::ObjectId,
+    base_oid: gix::ObjectId,
+    open_patches: &[Patch],
+) -> Option<String> {
+    let by_oid: BTreeMap<gix::ObjectId, String> = open_patches
+        .iter()
+        .filter(|p| matches!(p.state, PatchState::Open | PatchState::Draft))
+        .filter_map(|p| {
+            let oid = resolve_commit_oid(repo, Some(&p.head_oid)).ok().flatten()?;
+            Some((oid, p.head_branch.clone()))
+        })
+        .collect();
+    if by_oid.is_empty() {
+        return None;
+    }
+    let stop_oid = repo
+        .merge_base(base_oid, tip)
+        .ok()
+        .flatten()
+        .map(|id| id.detach())
+        .unwrap_or(base_oid);
+    let mut queue = std::collections::VecDeque::new();
+    let mut seen = BTreeSet::new();
+    seen.insert(tip);
+    if let Ok(commit) = repo.find_commit(tip) {
+        for pid in commit.parent_ids() {
+            let d = pid.detach();
+            if seen.insert(d) {
+                queue.push_back(d);
+            }
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(cur) = queue.pop_front() {
+        if visited >= 256 || cur == stop_oid {
+            continue;
+        }
+        visited += 1;
+        if let Some(br) = by_oid.get(&cur) {
+            return Some(br.clone());
+        }
+        if let Ok(commit) = repo.find_commit(cur) {
+            for pid in commit.parent_ids() {
+                let d = pid.detach();
+                if seen.insert(d) {
+                    queue.push_back(d);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// When `merged_patch` lands into `merged_patch.base_branch`, retargets direct open child patches
+/// to `merged_patch.base_branch` and clears their `stack_parent_change_id`.
+pub fn retarget_stack_children(
+    bare_dir: &Path,
+    merged_patch: &Patch,
+    author: &CommitAuthor,
+) -> Result<Vec<Patch>> {
+    let all = CobStore::list_patches(bare_dir, None)?;
+    let mut retargeted = Vec::new();
+    for child in all {
+        if !matches!(child.state, PatchState::Open | PatchState::Draft)
+            || child.id == merged_patch.id
+        {
+            continue;
+        }
+        let is_direct_child = (merged_patch.change_id.is_some()
+            && child.stack_parent_change_id == merged_patch.change_id)
+            || child.base_branch == merged_patch.head_branch;
+        if !is_direct_child {
+            continue;
+        }
+        let mut updated = child.clone();
+        if updated.base_branch != merged_patch.base_branch {
+            updated = CobStore::edit_patch(
+                bare_dir,
+                &updated.id,
+                None,
+                None,
+                Some(merged_patch.base_branch.clone()),
+                author,
+            )?;
+        }
+        if updated.stack_parent_change_id == merged_patch.change_id
+            && merged_patch.change_id.is_some()
+        {
+            updated = CobStore::set_patch_stack(
+                bare_dir,
+                &updated.id,
+                updated.change_id.clone(),
+                updated.stack_id.clone(),
+                None,
+                author,
+            )?;
+        }
+        retargeted.push(updated);
+    }
+    Ok(retargeted)
+}
+
+/// Generates a deterministic-prefix unique branch name for reverting a merged patch.
+pub fn generate_revert_branch_name(patch: &Patch) -> Result<String> {
+    if patch.state != PatchState::Merged {
+        return Err(VecoError::Conflict(format!(
+            "patch !{} is not merged (state: {:?})",
+            patch.number, patch.state
+        )));
+    }
+    let merge_rec = patch
+        .merges
+        .last()
+        .ok_or_else(|| VecoError::Conflict("merged patch has no merge commit record".into()))?;
+    let short_sha: String = merge_rec.commit_oid.chars().take(7).collect();
+    Ok(format!(
+        "revert-patch-{}-{short_sha}-{}",
+        patch.number,
+        &Uuid::new_v4().simple().to_string()[..6]
+    ))
+}
+
+/// Reverts a merged patch by creating a revert branch off `base_branch`, reverting the merged commit(s)
+/// worktree-free with fresh JJ `change-id`s, and opening a new revert patch COB.
+pub fn revert_merged_patch(
+    bare_dir: &Path,
+    patch_id: &str,
+    title_override: Option<&str>,
+    draft: bool,
+    author: &CommitAuthor,
+) -> Result<Patch> {
+    let patch = CobStore::get_patch(bare_dir, patch_id)?;
+    let revert_branch = generate_revert_branch_name(&patch)?;
+    revert_merged_patch_on_branch(
+        bare_dir,
+        &patch,
+        &revert_branch,
+        title_override,
+        draft,
+        author,
+    )
+}
+
+/// Reverts a merged patch onto a caller-specified (ACL-checked) `revert_branch` and opens a revert patch COB.
+pub fn revert_merged_patch_on_branch(
+    bare_dir: &Path,
+    patch: &Patch,
+    revert_branch: &str,
+    title_override: Option<&str>,
+    draft: bool,
+    author: &CommitAuthor,
+) -> Result<Patch> {
+    if patch.state != PatchState::Merged {
+        return Err(VecoError::Conflict(format!(
+            "patch !{} is not merged (state: {:?})",
+            patch.number, patch.state
+        )));
+    }
+    let merge_rec = patch
+        .merges
+        .last()
+        .ok_or_else(|| VecoError::Conflict("merged patch has no merge commit record".into()))?;
+
+    let commits_to_revert: Vec<String> = if merge_rec.strategy == MergeStrategy::Rebase {
+        let count = merge_rec.commits_created.unwrap_or(1).max(1);
+        if count > 1 {
+            let out = std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(bare_dir)
+                .args([
+                    "rev-list",
+                    "--first-parent",
+                    &format!("--max-count={count}"),
+                    &merge_rec.commit_oid,
+                ])
+                .output()?;
+            if !out.status.success() {
+                return Err(VecoError::Git(format!(
+                    "failed to enumerate rebased commits for revert: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            let list: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if list.is_empty() {
+                vec![merge_rec.commit_oid.clone()]
+            } else {
+                list
+            }
+        } else {
+            vec![merge_rec.commit_oid.clone()]
+        }
+    } else {
+        vec![merge_rec.commit_oid.clone()]
+    };
+
+    crate::git::write::create_branch(bare_dir, revert_branch, &patch.base_branch)?;
+    let total = commits_to_revert.len();
+    for (idx, oid) in commits_to_revert.iter().enumerate() {
+        let revert_msg = if total == 1 {
+            format!(
+                "Revert \"{}\"\n\nReverts patch !{} (commit {oid}).",
+                patch.title, patch.number
+            )
+        } else {
+            format!(
+                "Revert \"{}\" ({}/{})\n\nReverts commit {oid} from patch !{}.",
+                patch.title,
+                idx + 1,
+                total,
+                patch.number
+            )
+        };
+        if let Err(err) = crate::git::write::revert_commit_in_bare_repo(
+            bare_dir,
+            oid,
+            revert_branch,
+            Some(&revert_msg),
+            author,
+        ) {
+            let _ = crate::git::write::delete_branch(bare_dir, revert_branch);
+            return Err(err);
+        }
+    }
+
+    let title = title_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("Revert \"{}\"", patch.title));
+    let description = format!(
+        "Reverts patch !{} (`{}`).",
+        patch.number, merge_rec.commit_oid
+    );
+    match CobStore::create_patch(
+        bare_dir,
+        &crate::radicle::NewPatchRequest {
+            title,
+            description,
+            base_branch: patch.base_branch.clone(),
+            head_branch: revert_branch.to_string(),
+            labels: Vec::new(),
+            draft,
+            author: author.clone(),
+        },
+    ) {
+        Ok(created) => Ok(created),
+        Err(err) => {
+            let _ = crate::git::write::delete_branch(bare_dir, revert_branch);
+            Err(err)
+        }
+    }
+}
+
+/// Rebases all open/draft patches in a stack onto their respective base branches atomically in
+/// topological order via `jj-lib`, preserving every commit's `change-id` and appending a new `PatchRevision`.
+pub fn restack_patch_stack(
+    state_dir: &Path,
+    bare_dir: &Path,
+    repo_uuid: Uuid,
+    stack_id_or_patch: &str,
+    author: &CommitAuthor,
+) -> Result<StackRestackReport> {
+    let all = CobStore::list_patches(bare_dir, None)?;
+    let anchor = all
+        .iter()
+        .find(|p| p.stack_id.as_deref() == Some(stack_id_or_patch))
+        .cloned()
+        .or_else(|| CobStore::get_patch(bare_dir, stack_id_or_patch).ok())
+        .ok_or_else(|| {
+            VecoError::NotFound(format!("stack or patch not found: {stack_id_or_patch}"))
+        })?;
+
+    let stack_report = build_patch_stack(bare_dir, Some(&anchor.id), None, &[])?;
+    if stack_report.has_cycle {
+        return Err(VecoError::Conflict(
+            "cannot restack patch stack containing a dependency cycle".into(),
+        ));
+    }
+    let stack_id = stack_report
+        .stack_id
+        .clone()
+        .unwrap_or_else(|| anchor.id.clone());
+
+    let mut ordered_patches: Vec<Patch> = Vec::new();
+    let mut by_change_id: BTreeMap<String, Patch> = BTreeMap::new();
+    for pid in &stack_report.merge_order {
+        let patch = CobStore::get_patch(bare_dir, pid)?;
+        if !matches!(patch.state, PatchState::Open | PatchState::Draft) {
+            continue;
+        }
+        if let Some(ref cid) = patch.change_id {
+            by_change_id.insert(cid.clone(), patch.clone());
+        }
+        ordered_patches.push(patch);
+    }
+
+    let mut specs = Vec::with_capacity(ordered_patches.len());
+    for patch in &ordered_patches {
+        let parent_in_stack = patch
+            .stack_parent_change_id
+            .as_ref()
+            .and_then(|pcid| by_change_id.get(pcid));
+        let (new_base_branch, old_base_oid) = match parent_in_stack {
+            Some(parent) => (parent.head_branch.clone(), Some(parent.head_oid.clone())),
+            None => (patch.base_branch.clone(), None),
+        };
+        specs.push(crate::jj::RebaseBranchSpec {
+            head_branch: patch.head_branch.clone(),
+            new_base_branch,
+            old_base_oid,
+        });
+    }
+
+    let rebase_results = crate::jj::rebase_branches_atomic(
+        state_dir,
+        bare_dir,
+        repo_uuid,
+        &specs,
+        &format!("restack patch stack {stack_id}"),
+        author,
+    )?;
+
+    let mut restacked = Vec::new();
+    let mut conflicts = Vec::new();
+    let patch_by_branch: BTreeMap<String, Patch> = ordered_patches
+        .into_iter()
+        .map(|p| (p.head_branch.clone(), p))
+        .collect();
+
+    for res in rebase_results {
+        let Some(patch) = patch_by_branch.get(&res.head_branch) else {
+            continue;
+        };
+        if res.has_conflict {
+            conflicts.push(patch.id.clone());
+        }
+        if res.new_head_oid != patch.head_oid {
+            let _ = CobStore::add_patch_revision(
+                bare_dir,
+                &patch.id,
+                &res.new_head_oid,
+                &format!("restacked onto {}", patch.base_branch),
+                author,
+            )?;
+        }
+        restacked.push(RestackedPatch {
+            patch_id: patch.id.clone(),
+            number: patch.number,
+            head_branch: patch.head_branch.clone(),
+            old_head_oid: res.old_head_oid,
+            new_head_oid: res.new_head_oid,
+            change_id: res.tip_change_id,
+            has_conflict: res.has_conflict,
+        });
+    }
+
+    Ok(StackRestackReport {
+        stack_id,
+        restacked,
+        conflicts,
+    })
+}
+
+/// Merges an entire approved stack in topological `merge_order`, enforcing per-branch requirements
+/// and automatically retargeting and restacking child patches via `jj-lib` without duplicating parent commits.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_patch_stack(
+    state_dir: &Path,
+    bare_dir: &Path,
+    repo_uuid: Uuid,
+    stack_id_or_patch: &str,
+    strategy: MergeStrategy,
+    delete_branches: bool,
+    ci_statuses: &[CiStatusRecord],
+    requirements_by_branch: &BTreeMap<String, BranchRequirements>,
+    default_branch: &str,
+    restack_allowed_branches: &BTreeSet<String>,
+    author: &CommitAuthor,
+) -> Result<StackMergeReport> {
+    let all = CobStore::list_patches(bare_dir, None)?;
+    let anchor = all
+        .iter()
+        .find(|p| p.stack_id.as_deref() == Some(stack_id_or_patch))
+        .cloned()
+        .or_else(|| CobStore::get_patch(bare_dir, stack_id_or_patch).ok())
+        .ok_or_else(|| {
+            VecoError::NotFound(format!("stack or patch not found: {stack_id_or_patch}"))
+        })?;
+
+    let stack_report = build_patch_stack(bare_dir, Some(&anchor.id), None, ci_statuses)?;
+    if stack_report.has_cycle {
+        return Err(VecoError::Conflict(
+            "cannot merge patch stack containing a dependency cycle".into(),
+        ));
+    }
+    let stack_id = stack_report
+        .stack_id
+        .clone()
+        .unwrap_or_else(|| anchor.id.clone());
+
+    let mut merged = Vec::new();
+    for pid in &stack_report.merge_order {
+        let patch = CobStore::get_patch(bare_dir, pid)?;
+        if patch.state == PatchState::Merged {
+            continue;
+        }
+        if patch.state != PatchState::Open {
+            return Ok(StackMergeReport {
+                stack_id,
+                merged,
+                stopped_at: Some(patch.id),
+                reason: Some(format!("patch !{} is {:?}", patch.number, patch.state)),
+            });
+        }
+        let reqs = requirements_by_branch
+            .get(&patch.base_branch)
+            .cloned()
+            .unwrap_or_default();
+
+        let sig_store = StateStore::open(state_dir).ok();
+        match CobStore::merge_patch_with_store(
+            bare_dir,
+            &patch.id,
+            strategy,
+            author,
+            reqs,
+            ci_statuses.to_vec(),
+            delete_branches,
+            sig_store.as_ref(),
+        ) {
+            Ok((merged_patch, merge_res)) => {
+                merged.push(MergedStackItem {
+                    patch_id: merged_patch.id.clone(),
+                    number: merged_patch.number,
+                    commit_oid: merge_res.commit_oid.clone(),
+                });
+                let children = retarget_stack_children(bare_dir, &merged_patch, author)?;
+                for child in children {
+                    if child.head_branch == default_branch
+                        || !restack_allowed_branches.contains(&child.head_branch)
+                    {
+                        continue;
+                    }
+                    // Skip rewriting child if merged_patch fast-forwarded cleanly onto base (child already sits on top).
+                    if merge_res.commit_oid == merged_patch.head_oid {
+                        continue;
+                    }
+                    if let Ok(rb) = crate::jj::rebase_branch_onto_preserving_change_id(
+                        state_dir,
+                        bare_dir,
+                        repo_uuid,
+                        &child.base_branch,
+                        &child.head_branch,
+                        Some(&merged_patch.head_oid),
+                        author,
+                    ) && !rb.has_conflict
+                        && rb.new_head_oid != child.head_oid
+                    {
+                        let _ = CobStore::add_patch_revision(
+                            bare_dir,
+                            &child.id,
+                            &rb.new_head_oid,
+                            &format!("auto-restacked onto {}", child.base_branch),
+                            author,
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                return Ok(StackMergeReport {
+                    stack_id,
+                    merged,
+                    stopped_at: Some(patch.id),
+                    reason: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    Ok(StackMergeReport {
+        stack_id,
+        merged,
+        stopped_at: None,
+        reason: None,
     })
 }
 
@@ -779,6 +1515,11 @@ pub fn apply_suggestion(
     author: &CommitAuthor,
 ) -> Result<ApplySuggestionResult> {
     let patch = CobStore::get_patch(bare_dir, patch_id)?;
+    if patch.head_repo_uuid.is_some() {
+        return Err(VecoError::Conflict(
+            "cross-fork patch conflicts must be resolved in the source fork repository".into(),
+        ));
+    }
     if matches!(patch.state, PatchState::Merged | PatchState::Archived) {
         return Err(VecoError::Conflict(
             "cannot apply suggestion to a merged or archived patch".into(),
@@ -873,9 +1614,10 @@ pub fn apply_suggestion(
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("Apply review suggestion on {}", loc.file_path));
 
+    let fresh_cid = crate::jj::rewrite::generate_fresh_change_id();
     let base = resolve_exact_ref(&gix_repo, &format!("refs/heads/{}", patch.base_branch))?
         .ok_or_else(|| VecoError::NotFound("missing base branch".into()))?;
-    let (write_res, _) = prepare_file_write(
+    let (write_res, _) = crate::git::write::prepare_file_write_preserving_change_id(
         bare_dir,
         &FileWriteRequest {
             branch: patch.head_branch.clone(),
@@ -886,6 +1628,7 @@ pub fn apply_suggestion(
             expected_old_oid: Some(old_head_oid.clone()),
             mode: None,
         },
+        Some(&fresh_cid),
     )?;
 
     let updated_patch =
@@ -925,22 +1668,228 @@ pub fn apply_suggestion(
 // Reviewer suggestions
 // -----------------------------------------------------------------------------
 
-/// Suggested reviewer ranked by commit history on files modified by a patch.
+/// Suggested reviewer ranked by CODEOWNERS match and commit history on files modified by a patch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewerSuggestion {
     /// Canonical lowercase username.
     pub username: String,
     /// User display name.
     pub display_name: String,
-    /// Files modified by this patch that the candidate previously authored commits on.
+    /// Files modified by this patch that the candidate previously authored commits on or owns.
     pub touched_files: Vec<String>,
     /// Number of historical commits authored on the patch's touched files.
     pub commit_count: usize,
     /// Composite relevance score.
     pub score: usize,
+    /// Whether this candidate is an explicit CODEOWNER for one or more modified files.
+    #[serde(default)]
+    pub is_codeowner: bool,
 }
 
-/// Suggests reviewers based on commit history of files modified by a patch, filtered by `repo:read` ACL.
+/// Evaluated CODEOWNERS ownership groups and approval status for a patch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeownersEvaluation {
+    /// All resolved owner usernames across matched path groups (excluding patch author).
+    pub matched_owners: Vec<String>,
+    /// Distinct owner groups missing at least one `Accept` review on the latest patch revision.
+    pub missing_owners: Vec<String>,
+    /// True if every matched CODEOWNERS path group has at least one `Accept` review (or no rules matched).
+    pub satisfied: bool,
+    /// Map of resolved owner username -> files they own in this patch.
+    pub owner_files: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Fetches `fork_branch` from `fork_bare` into `upstream_bare` without creating any `refs/heads/*` ref.
+pub fn fetch_fork_branch_into_repo(
+    upstream_bare: &Path,
+    fork_bare: &Path,
+    fork_branch: &str,
+    temp_ref_suffix: &str,
+) -> Result<String> {
+    crate::git::write::validate_ref_short_name(fork_branch)?;
+    let safe_suffix: String = temp_ref_suffix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let dst_ref = format!(
+        "refs/pull/staging/{}",
+        if safe_suffix.is_empty() {
+            "fork".to_string()
+        } else {
+            safe_suffix
+        }
+    );
+    let refspec = format!("+refs/heads/{fork_branch}:{dst_ref}");
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(upstream_bare)
+        .args(["fetch", "--no-tags", "--"])
+        .arg(fork_bare)
+        .arg(&refspec)
+        .output()?;
+    if !out.status.success() {
+        return Err(VecoError::NotFound(format!(
+            "failed to fetch fork branch '{fork_branch}': {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let res = open_gix(upstream_bare).and_then(|repo| {
+        resolve_exact_ref(&repo, &dst_ref)?.ok_or_else(|| {
+            VecoError::NotFound(format!("fork branch '{fork_branch}' missing after fetch"))
+        })
+    });
+    let _ = Command::new("git")
+        .arg("--git-dir")
+        .arg(upstream_bare)
+        .args(["update-ref", "-d", &dst_ref])
+        .output();
+    res
+}
+
+/// Resolves `@user` and `@org/team` CODEOWNERS tokens against `StateStore` into lowercase usernames.
+pub fn resolve_codeowner_token(store: &StateStore, token: &str) -> Vec<String> {
+    let raw = token.trim().trim_start_matches('@');
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    if let Some((org_name, team_name)) = raw.split_once('/') {
+        if let Ok(Some(org)) = store.get_org(org_name)
+            && let Some(team) = org
+                .teams
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(team_name))
+        {
+            return team
+                .members
+                .iter()
+                .map(|m| m.to_ascii_lowercase())
+                .collect();
+        }
+        return Vec::new();
+    }
+    if let Ok(Some(u)) = store.get_user(raw) {
+        return vec![u.username.to_ascii_lowercase()];
+    }
+    if let Ok(users) = store.list_users()
+        && let Some(u) = users
+            .into_iter()
+            .find(|u| !u.email.is_empty() && u.email.eq_ignore_ascii_case(raw))
+    {
+        return vec![u.username.to_ascii_lowercase()];
+    }
+    Vec::new()
+}
+
+/// Evaluates `CODEOWNERS` rules at `patch.base_branch` (or `patch.base_oid`) against files changed by `patch`.
+pub fn evaluate_codeowners_for_patch(
+    store: &StateStore,
+    bare_dir: &Path,
+    patch: &Patch,
+) -> Result<CodeownersEvaluation> {
+    let base_rev = if resolve_commit_oid(&open_gix(bare_dir)?, Some(&patch.base_branch))
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        patch.base_branch.as_str()
+    } else {
+        patch.base_oid.as_str()
+    };
+    let (_, rules) = crate::intel::load_codeowners(bare_dir, base_rev);
+    if rules.is_empty() {
+        return Ok(CodeownersEvaluation {
+            satisfied: true,
+            ..Default::default()
+        });
+    }
+    let diff = compare_revs(bare_dir, &patch.base_oid, &patch.head_oid)?;
+    let author_lc = patch.author.trim().to_ascii_lowercase();
+
+    let latest_rev_id = patch.revisions.last().map(|r| r.id.as_str());
+    let mut latest_verdicts: BTreeMap<String, ReviewVerdict> = BTreeMap::new();
+    if let Some(rev_id) = latest_rev_id {
+        for r in &patch.reviews {
+            if r.revision_id == rev_id && r.verdict != ReviewVerdict::Comment {
+                latest_verdicts.insert(r.reviewer.to_ascii_lowercase(), r.verdict);
+            }
+        }
+    }
+    let accepted_reviewers: BTreeSet<String> = latest_verdicts
+        .into_iter()
+        .filter(|(_, v)| *v == ReviewVerdict::Accept)
+        .map(|(u, _)| u)
+        .collect();
+
+    let mut owner_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut all_matched_owners: BTreeSet<String> = BTreeSet::new();
+    let mut missing_group_owners: BTreeSet<String> = BTreeSet::new();
+    let mut satisfied = true;
+
+    for f in &diff.files {
+        let raw_owners = crate::intel::match_codeowners_for_file(&rules, &f.path);
+        if raw_owners.is_empty() {
+            continue;
+        }
+        let mut group_users: BTreeSet<String> = BTreeSet::new();
+        for tok in &raw_owners {
+            for uname in resolve_codeowner_token(store, tok) {
+                if uname != author_lc {
+                    group_users.insert(uname);
+                }
+            }
+        }
+        if group_users.is_empty() {
+            continue;
+        }
+        for u in &group_users {
+            all_matched_owners.insert(u.clone());
+            owner_files
+                .entry(u.clone())
+                .or_default()
+                .insert(f.path.clone());
+        }
+        let group_approved = group_users.iter().any(|u| accepted_reviewers.contains(u));
+        if !group_approved {
+            satisfied = false;
+            for u in &group_users {
+                missing_group_owners.insert(u.clone());
+            }
+        }
+    }
+
+    Ok(CodeownersEvaluation {
+        matched_owners: all_matched_owners.into_iter().collect(),
+        missing_owners: missing_group_owners.into_iter().collect(),
+        satisfied,
+        owner_files,
+    })
+}
+
+/// Automatically populates `requested_reviewers` on a newly created patch from matched `CODEOWNERS`.
+pub fn auto_request_codeowners(
+    store: &StateStore,
+    bare_dir: &Path,
+    patch: &Patch,
+    author: &CommitAuthor,
+) -> Result<Patch> {
+    let eval = evaluate_codeowners_for_patch(store, bare_dir, patch)?;
+    let add: Vec<String> = eval
+        .matched_owners
+        .into_iter()
+        .filter(|u| {
+            !patch
+                .requested_reviewers
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(u))
+        })
+        .collect();
+    if add.is_empty() {
+        return Ok(patch.clone());
+    }
+    CobStore::request_patch_reviewers(bare_dir, &patch.id, add, Vec::new(), author)
+}
+
+/// Suggests reviewers based on `CODEOWNERS` and commit history of files modified by a patch, filtered by `repo:read` ACL.
 pub fn suggest_reviewers(
     cfg: &VecoConfig,
     store: &StateStore,
@@ -951,6 +1900,8 @@ pub fn suggest_reviewers(
 ) -> Result<Vec<ReviewerSuggestion>> {
     let patch = CobStore::get_patch(bare_dir, patch_id)?;
     let diff = compare_revs(bare_dir, &patch.base_oid, &patch.head_oid)?;
+    let codeowners_eval =
+        evaluate_codeowners_for_patch(store, bare_dir, &patch).unwrap_or_default();
 
     let users = store.list_users()?;
     let mut by_username = BTreeMap::new();
@@ -968,6 +1919,13 @@ pub fn suggest_reviewers(
 
     let author_lc = patch.author.trim().to_ascii_lowercase();
     let mut stats: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
+
+    for (owner, files) in &codeowners_eval.owner_files {
+        let entry = stats
+            .entry(owner.clone())
+            .or_insert_with(|| (BTreeSet::new(), 0));
+        entry.0.extend(files.iter().cloned());
+    }
 
     for f in diff.files.iter().take(50) {
         let commits =
@@ -1019,20 +1977,23 @@ pub fn suggest_reviewers(
         if !can_read {
             continue;
         }
+        let is_codeowner = codeowners_eval.owner_files.contains_key(&uname);
         let touched_files: Vec<String> = touched_set.into_iter().collect();
-        let score = touched_files.len() * 3 + commit_count;
+        let score = if is_codeowner { 10_000 } else { 0 } + touched_files.len() * 3 + commit_count;
         suggestions.push(ReviewerSuggestion {
             username: user.username.clone(),
             display_name: user.display_name.clone(),
             touched_files,
             commit_count,
             score,
+            is_codeowner,
         });
     }
 
     suggestions.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
+        b.is_codeowner
+            .cmp(&a.is_codeowner)
+            .then(b.score.cmp(&a.score))
             .then(b.touched_files.len().cmp(&a.touched_files.len()))
             .then(b.commit_count.cmp(&a.commit_count))
             .then(a.username.cmp(&b.username))
@@ -1246,6 +2207,18 @@ pub struct MergeReadinessReport {
     pub requirements: BranchRequirements,
     /// Individual checklist items.
     pub items: Vec<ChecklistItem>,
+    /// Whether `CODEOWNERS` approval is required by branch policy.
+    #[serde(default)]
+    pub require_codeowners: bool,
+    /// Whether all matched `CODEOWNERS` path groups have at least one approval.
+    #[serde(default)]
+    pub codeowners_satisfied: bool,
+    /// All resolved `CODEOWNERS` usernames matched by this patch's changed files.
+    #[serde(default)]
+    pub matched_codeowners: Vec<String>,
+    /// `CODEOWNERS` usernames still needed for approval on unapproved path groups.
+    #[serde(default)]
+    pub missing_codeowners: Vec<String>,
 }
 
 /// Evaluates live branch policy, mergeability, approvals, CI, signatures, threads, and stack parent status.
@@ -1433,6 +2406,37 @@ pub fn merge_readiness(
         detail: parent_detail,
     });
 
+    let codeowners_eval =
+        evaluate_codeowners_for_patch(store, bare_dir, &patch).unwrap_or_default();
+    let (co_passed, co_detail) = if codeowners_eval.matched_owners.is_empty() {
+        (
+            true,
+            "no CODEOWNERS rules matched modified files".to_string(),
+        )
+    } else if codeowners_eval.satisfied {
+        (
+            true,
+            format!(
+                "CODEOWNERS approved ({})",
+                codeowners_eval.matched_owners.join(", ")
+            ),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "awaiting CODEOWNERS approval from: {}",
+                codeowners_eval.missing_owners.join(", ")
+            ),
+        )
+    };
+    items.push(ChecklistItem {
+        key: "codeowners".to_string(),
+        passed: co_passed,
+        required: requirements.require_codeowners,
+        detail: co_detail,
+    });
+
     let ready = items.iter().filter(|i| i.required).all(|i| i.passed);
 
     Ok(MergeReadinessReport {
@@ -1441,6 +2445,10 @@ pub fn merge_readiness(
         base_oid: merge_rep.base_oid,
         head_oid: patch.head_oid,
         ready,
+        require_codeowners: requirements.require_codeowners,
+        codeowners_satisfied: codeowners_eval.satisfied,
+        matched_codeowners: codeowners_eval.matched_owners,
+        missing_codeowners: codeowners_eval.missing_owners,
         requirements,
         items,
     })
@@ -1481,6 +2489,18 @@ fn eval_live_merge_policy(
         require_ci: merge_dec.requirements.require_ci || push_dec.requirements.require_ci,
         require_signed_commits: merge_dec.requirements.require_signed_commits
             || push_dec.requirements.require_signed_commits,
+        require_codeowners: merge_dec.requirements.require_codeowners
+            || push_dec.requirements.require_codeowners,
+        commit_message_regex: merge_dec
+            .requirements
+            .commit_message_regex
+            .or(push_dec.requirements.commit_message_regex),
+        commit_message_regexes: merge_dec
+            .requirements
+            .commit_message_regexes
+            .into_iter()
+            .chain(push_dec.requirements.commit_message_regexes)
+            .collect(),
     };
 
     Ok((merge_dec.allowed, requirements))
@@ -1673,6 +2693,11 @@ pub(crate) fn resolve_conflicts_at(
     head: Option<&str>,
 ) -> Result<Patch> {
     let patch = CobStore::get_patch(bare_dir, patch_id)?;
+    if patch.head_repo_uuid.is_some() {
+        return Err(VecoError::Conflict(
+            "cross-fork patch conflicts must be resolved in the source fork repository".into(),
+        ));
+    }
     if matches!(patch.state, PatchState::Merged | PatchState::Archived) {
         return Err(VecoError::Conflict(
             "cannot resolve conflicts on a merged or archived patch".into(),
@@ -1765,12 +2790,17 @@ pub(crate) fn resolve_conflicts_at(
         "Resolve merge conflicts with {} for patch #{}",
         patch.base_branch, patch.number
     );
-    let merge_commit_oid = commit_tree(
+    let fresh_cid = crate::jj::rewrite::generate_fresh_change_id();
+    let merge_commit_oid = crate::jj::rewrite::rewrite_commit_tree_preserving_change_id(
         bare_dir,
         &current_tree_oid,
         &[&current_head_oid, &current_base_oid],
-        &msg,
+        &author.name,
+        &author.email,
+        None,
         author,
+        &msg,
+        Some(&fresh_cid),
     )?;
     CobStore::publish_revision(
         bare_dir,
@@ -2282,7 +3312,11 @@ impl MergeQueueEngine {
             );
             return reject_queue_item(&bare_dir, &patch.id, entry, "stale_head", &detail, author);
         }
-        let head_ref = format!("refs/heads/{}", patch.head_branch);
+        let head_ref = if patch.head_repo_uuid.is_some() {
+            format!("refs/pull/{}/head", patch.number)
+        } else {
+            format!("refs/heads/{}", patch.head_branch)
+        };
         let live_head_oid = resolve_exact_ref(&gix_repo, &head_ref)?.unwrap_or_default();
         if live_head_oid != entry.expected_head_oid {
             let detail = format!(
@@ -2352,6 +3386,26 @@ impl MergeQueueEngine {
             );
         }
 
+        if requirements.require_codeowners {
+            let co_eval = evaluate_codeowners_for_patch(store, &bare_dir, &patch)?;
+            if !co_eval.satisfied {
+                if ticket.automatic {
+                    return wait("codeowners_missing", "waiting for CODEOWNERS approval");
+                }
+                return reject_queue_item(
+                    &bare_dir,
+                    &patch.id,
+                    entry,
+                    "codeowners_missing",
+                    &format!(
+                        "CODEOWNERS approval required from: {}",
+                        co_eval.missing_owners.join(", ")
+                    ),
+                    author,
+                );
+            }
+        }
+
         if let Some(ref parent_cid) = patch.stack_parent_change_id {
             let all = CobStore::list_patches(&bare_dir, None)?;
             let parent_merged = all
@@ -2418,6 +3472,7 @@ impl MergeQueueEngine {
         }
         let merge_res = ticket.result;
         let final_patch = CobStore::finish_queued(&bare_dir, &patch, &tip, entry, author)?;
+        let _ = retarget_stack_children(&bare_dir, &final_patch, author);
         bus.publish(VecoEvent::Push {
             repo_uuid: repo_rec.uuid,
             repo_path: repo_rec.path.clone(),
@@ -2815,6 +3870,8 @@ mod tests {
                 require_approvals: Some(1),
                 require_ci: Some(true),
                 require_signed_commits: None,
+                require_codeowners: None,
+                commit_message_regex: None,
             })
             .unwrap();
         policy.save(&cfg.policy_path()).unwrap();

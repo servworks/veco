@@ -89,10 +89,87 @@ let
         listen = cfg.radicle.listen;
         default_seeds = cfg.radicle.defaultSeeds;
         allow_private_publish = cfg.radicle.allowPrivatePublish;
+        seeding_policy = cfg.radicle.seedingPolicy;
+        seeding_scope = cfg.radicle.seedingScope;
+        external_addresses = cfg.radicle.externalAddresses;
+        relay = cfg.radicle.relay;
+        peers = cfg.radicle.peers;
+        seed_repos = cfg.radicle.seedRepos;
+        follow_nodes = cfg.radicle.followNodes;
+        onion = {
+          mode = cfg.radicle.onion.mode;
+        } // lib.optionalAttrs (cfg.radicle.onion.address != null) {
+          address = cfg.radicle.onion.address;
+        };
+        i2p = {
+          mode = cfg.radicle.i2p.mode;
+        } // lib.optionalAttrs (cfg.radicle.i2p.address != null) {
+          address = cfg.radicle.i2p.address;
+        };
+        limits =
+          lib.optionalAttrs (cfg.radicle.limits.fetchPackReceiveMb != null) {
+            fetch_pack_receive_mb = cfg.radicle.limits.fetchPackReceiveMb;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.fetchTimeoutSecs != null) {
+            fetch_timeout_secs = cfg.radicle.limits.fetchTimeoutSecs;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.fetchConcurrency != null) {
+            fetch_concurrency = cfg.radicle.limits.fetchConcurrency;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.maxInbound != null) {
+            max_inbound = cfg.radicle.limits.maxInbound;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.maxOutbound != null) {
+            max_outbound = cfg.radicle.limits.maxOutbound;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.routingMaxSize != null) {
+            routing_max_size = cfg.radicle.limits.routingMaxSize;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.gossipMaxAgeSecs != null) {
+            gossip_max_age_secs = cfg.radicle.limits.gossipMaxAgeSecs;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.maxOpenFiles != null) {
+            max_open_files = cfg.radicle.limits.maxOpenFiles;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.routingMaxAgeSecs != null) {
+            routing_max_age_secs = cfg.radicle.limits.routingMaxAgeSecs;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.rateInboundFill != null) {
+            rate_inbound_fill = cfg.radicle.limits.rateInboundFill;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.rateInboundCap != null) {
+            rate_inbound_cap = cfg.radicle.limits.rateInboundCap;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.rateOutboundFill != null) {
+            rate_outbound_fill = cfg.radicle.limits.rateOutboundFill;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.rateOutboundCap != null) {
+            rate_outbound_cap = cfg.radicle.limits.rateOutboundCap;
+          };
+        web = {
+          enabled = cfg.radicle.web.enable;
+          public_read = cfg.radicle.web.publicRead;
+          pinned_repos = cfg.radicle.web.pinnedRepos;
+          cors_allow_origins = cfg.radicle.web.corsAllowOrigins;
+        } // lib.optionalAttrs (cfg.radicle.web.description != null) {
+          description = cfg.radicle.web.description;
+        } // lib.optionalAttrs (cfg.radicle.web.bannerUrl != null) {
+          banner_url = cfg.radicle.web.bannerUrl;
+        } // lib.optionalAttrs (cfg.radicle.web.avatarUrl != null) {
+          avatar_url = cfg.radicle.web.avatarUrl;
+        };
       } // lib.optionalAttrs (cfg.radicle.alias != null) {
         alias = cfg.radicle.alias;
       } // lib.optionalAttrs (cfg.radicle.passphraseFile != null) {
         passphrase_file = toString cfg.radicle.passphraseFile;
+      } // lib.optionalAttrs (cfg.radicle.proxy != null) {
+        proxy = cfg.radicle.proxy;
+      } // lib.optionalAttrs (cfg.radicle.workers != null) {
+        workers = cfg.radicle.workers;
+      } // lib.optionalAttrs (cfg.radicle.maxStorageMb != null) {
+        max_storage_mb = cfg.radicle.maxStorageMb;
+      } // lib.optionalAttrs (cfg.radicle.userAgent != null) {
+        user_agent = cfg.radicle.userAgent;
       };
 
       mirror = {
@@ -482,6 +559,204 @@ in
         default = false;
         description = "Allow publishing private repositories to Radicle P2P (disabled by default for security).";
       };
+
+      seedingPolicy = lib.mkOption {
+        type = lib.types.enum [ "block" "allow" ];
+        default = "block";
+        description = "Default Radicle seeding policy for unknown repositories.";
+      };
+
+      seedingScope = lib.mkOption {
+        type = lib.types.enum [ "followed" "all" ];
+        default = "followed";
+        description = "Default Radicle seeding scope applied when seedingPolicy is allow.";
+      };
+
+      externalAddresses = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Publicly advertised Radicle P2P addresses (host:8776, *.onion:8776, *.b32.i2p:8776).";
+      };
+
+      proxy = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional global SOCKS5 proxy address (host:port) for outbound Radicle connections.";
+      };
+
+      onion = {
+        mode = lib.mkOption {
+          type = lib.types.enum [ "drop" "forward" "proxy" ];
+          default = "drop";
+          description = "Routing mode for Tor .onion peer addresses.";
+        };
+        address = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Tor SOCKS5 proxy address (e.g. 127.0.0.1:9050) when onion.mode is proxy.";
+        };
+      };
+
+      i2p = {
+        mode = lib.mkOption {
+          type = lib.types.enum [ "drop" "forward" "proxy" ];
+          default = "drop";
+          description = "Routing mode for I2P .b32.i2p peer addresses.";
+        };
+        address = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "I2P SOCKS5 proxy address when i2p.mode is proxy.";
+        };
+      };
+
+      relay = lib.mkOption {
+        type = lib.types.enum [ "auto" "always" "never" ];
+        default = "auto";
+        description = "Gossip relay mode for the embedded radicle-node.";
+      };
+
+      peers = lib.mkOption {
+        type = lib.types.enum [ "dynamic" "static" ];
+        default = "dynamic";
+        description = "Peer discovery strategy (dynamic network discovery or static defaultSeeds only).";
+      };
+
+      workers = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        description = "Optional worker thread count for radicle-node.";
+      };
+
+      maxStorageMb = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        description = "Optional soft storage cap in MiB for RAD_HOME/storage enforced before seeding new external repos.";
+      };
+
+      seedRepos = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Declarative external Radicle RIDs to seed on startup (rad:z... or rad:z...:all|followed).";
+      };
+
+      followNodes = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Declarative Radicle peer Node IDs to follow on startup (z6Mk... or z6Mk...:alias).";
+      };
+
+      limits = {
+        fetchPackReceiveMb = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum Git pack size accepted per fetch in MiB.";
+        };
+        fetchTimeoutSecs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Per-stream fetch inactivity timeout in seconds.";
+        };
+        fetchConcurrency = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum concurrent fetches per peer connection.";
+        };
+        maxInbound = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum inbound peer connections.";
+        };
+        maxOutbound = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum outbound peer connections.";
+        };
+        routingMaxSize = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum routing table entries.";
+        };
+        gossipMaxAgeSecs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum gossip age in seconds.";
+        };
+        maxOpenFiles = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum open file descriptors for radicle-node.";
+        };
+        routingMaxAgeSecs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Maximum routing table entry age in seconds before pruning.";
+        };
+        rateInboundFill = lib.mkOption {
+          type = lib.types.nullOr lib.types.float;
+          default = null;
+          description = "Inbound peer rate limiter fill rate (tokens/sec).";
+        };
+        rateInboundCap = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Inbound peer rate limiter burst capacity.";
+        };
+        rateOutboundFill = lib.mkOption {
+          type = lib.types.nullOr lib.types.float;
+          default = null;
+          description = "Outbound peer rate limiter fill rate (tokens/sec).";
+        };
+        rateOutboundCap = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Outbound peer rate limiter burst capacity.";
+        };
+      };
+
+      userAgent = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Radicle user-agent advertised to peers (e.g. /veco:0.6.0/).";
+      };
+
+      web = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Enable radicle-httpd-compatible public seed JSON API and RID Smart HTTP clone.";
+        };
+        publicRead = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Allow anonymous read-only access to public repositories in RAD_HOME/storage.";
+        };
+        pinnedRepos = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Curated Radicle RIDs highlighted under ?show=pinned.";
+        };
+        description = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional public seed description.";
+        };
+        bannerUrl = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional banner URL for Radicle web explorers.";
+        };
+        avatarUrl = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional avatar URL for Radicle web explorers.";
+        };
+        corsAllowOrigins = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ "*" ];
+          description = "Allowed CORS origins on read-only radicle-httpd endpoints.";
+        };
+      };
     };
 
     mirror = {
@@ -756,6 +1031,24 @@ in
         ];
         message = "services.veco secret file paths (*SecretFile, passphraseFile, sshKeyFile, environmentFile) must be absolute runtime paths outside /nix/store/.";
       }
+      {
+        assertion = cfg.radicle.onion.mode != "proxy"
+          || (cfg.radicle.onion.address != null && builtins.stringLength (lib.trim cfg.radicle.onion.address) > 0);
+        message = "services.veco.radicle.onion.address must be a non-empty address when services.veco.radicle.onion.mode = \"proxy\".";
+      }
+      {
+        assertion = cfg.radicle.i2p.mode != "proxy"
+          || (cfg.radicle.i2p.address != null && builtins.stringLength (lib.trim cfg.radicle.i2p.address) > 0);
+        message = "services.veco.radicle.i2p.address must be a non-empty address when services.veco.radicle.i2p.mode = \"proxy\".";
+      }
+      {
+        assertion = cfg.radicle.limits.rateInboundFill == null || cfg.radicle.limits.rateInboundFill > 0;
+        message = "services.veco.radicle.limits.rateInboundFill must be > 0.";
+      }
+      {
+        assertion = cfg.radicle.limits.rateOutboundFill == null || cfg.radicle.limits.rateOutboundFill > 0;
+        message = "services.veco.radicle.limits.rateOutboundFill must be > 0.";
+      }
     ];
 
     users.users.${cfg.user} = {
@@ -780,7 +1073,11 @@ in
           -p User=${lib.escapeShellArg cfg.user} -p Group=${lib.escapeShellArg cfg.group} \
           -p ReadWritePaths=${lib.escapeShellArg (toString cfg.stateDir)} \
           -p ReadWritePaths=${lib.escapeShellArg (toString cfg.reposDir)} \
+          ${lib.optionalString cfg.radicle.enable "-p ReadWritePaths=${lib.escapeShellArg (toString cfg.radicle.home)}"} \
+          ${lib.optionalString (cfg.environmentFile != null) "-p EnvironmentFile=${lib.escapeShellArg (toString cfg.environmentFile)}"} \
+          --setenv=PATH=${lib.escapeShellArg (lib.makeBinPath ([ pkgs.git pkgs.coreutils pkgs.sqlite ] ++ cfg.extraPackages))} \
           --setenv=VECO_SERVER_CONFIG=${lib.escapeShellArg "${configToml}"} \
+          ${lib.optionalString cfg.radicle.enable "--setenv=RAD_HOME=${lib.escapeShellArg (toString cfg.radicle.home)}"} \
           ${lib.concatMapStringsSep " " (c: "-p LoadCredential=${lib.escapeShellArg c}") (lib.mapAttrsToList (n: p: "${n}:${p}") cfg.credentials)} \
           -- ${cfg.package}/bin/veco admin "$@"
       '')
@@ -810,6 +1107,7 @@ in
       path = [
         pkgs.git
         pkgs.coreutils
+        pkgs.sqlite
       ];
 
       environment = {

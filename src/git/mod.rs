@@ -145,6 +145,7 @@ impl RepoManager {
             archived: false,
             is_template: false,
             description: description.unwrap_or("").to_string(),
+            website: String::new(),
             default_branch: branch,
             topics: Vec::new(),
             stars: Vec::new(),
@@ -156,6 +157,7 @@ impl RepoManager {
             radicle: RadicleRepoConfig::default(),
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
+            release_meta: std::collections::BTreeMap::new(),
             deployments: Vec::new(),
             labels: Vec::new(),
             milestones: Vec::new(),
@@ -243,8 +245,8 @@ impl RepoManager {
             move_dir(&src_wiki, &dst_wiki)?;
         }
 
-        // Revoke deploy keys if ownership changed.
-        if src.owner().to_lower() != dst_owner {
+        let owner_changed = src.owner().to_lower() != dst_owner;
+        if owner_changed {
             self.store.revoke_repo_deploy_keys(rec.uuid)?;
         }
 
@@ -253,6 +255,14 @@ impl RepoManager {
             r.path = dst.canonical();
             Ok(())
         })?;
+        let _ = crate::jj::store::update_git_target(&self.config.state_dir, rec.uuid, &dst_disk);
+        let policy_path = self.config.policy_path();
+        if policy_path.exists() {
+            crate::acl::Policy::mutate_locked(&self.config.state_dir, &policy_path, |p| {
+                p.migrate_repo_rules(&old_path, &updated.path, owner_changed);
+                Ok(())
+            })?;
+        }
 
         self.bus.publish(VecoEvent::RepoMoved {
             repo_uuid: updated.uuid,
@@ -315,6 +325,7 @@ impl RepoManager {
             archived: false,
             is_template: false,
             description: src_rec.description,
+            website: src_rec.website,
             default_branch: src_rec.default_branch,
             topics: src_rec.topics,
             stars: Vec::new(),
@@ -326,6 +337,7 @@ impl RepoManager {
             radicle: RadicleRepoConfig::default(),
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
+            release_meta: std::collections::BTreeMap::new(),
             deployments: Vec::new(),
             labels: src_rec.labels,
             milestones: Vec::new(),
@@ -518,10 +530,15 @@ impl RepoManager {
     /// Soft-deletes a repository into `state_dir/trash/`, revoking its deploy keys.
     pub fn trash_repo(&self, repo_path: &RepoPath, deleted_by: &str) -> Result<TrashEntry> {
         let parent = repo_path.parent_repo();
-        let rec = self
+        let mut rec = self
             .store
             .get_repo_by_path(&parent)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
+
+        if rec.radicle.published || rec.rid.is_some() || rec.radicle.rid.is_some() {
+            let rad = crate::radicle::RadicleEngine::new(self.config.clone(), self.store.clone());
+            rec = rad.unpublish(&parent)?;
+        }
 
         let now = Utc::now();
         let ts = now.format("%Y%m%dT%H%M%SZ");
@@ -557,6 +574,13 @@ impl RepoManager {
         };
         self.store.insert_trash(&entry)?;
         self.store.delete_repo_meta(rec.uuid)?;
+        let policy_path = self.config.policy_path();
+        if policy_path.exists() {
+            crate::acl::Policy::mutate_locked(&self.config.state_dir, &policy_path, |p| {
+                p.remove_repo_rules(&rec.path);
+                Ok(())
+            })?;
+        }
 
         self.bus.publish(VecoEvent::RepoTrashed {
             repo_uuid: rec.uuid,
@@ -614,6 +638,7 @@ impl RepoManager {
         restored.path = dest.canonical();
         restored.updated_at = Utc::now();
         let saved = self.store.insert_repo(restored)?;
+        let _ = crate::jj::store::update_git_target(&self.config.state_dir, saved.uuid, &dst_disk);
         self.store.delete_trash_meta(&entry.id)?;
 
         self.bus.publish(VecoEvent::RepoRestored {
@@ -639,6 +664,16 @@ impl RepoManager {
             if wiki_path.exists() {
                 fs::remove_dir_all(&wiki_path)?;
             }
+        }
+        let _ = crate::jj::store::remove_sidecar(&self.config.state_dir, entry.repo.uuid);
+        let _ = self.store.clear_repo_lfs_locks(entry.repo.uuid);
+        let att_dir = self
+            .config
+            .state_dir
+            .join("attachments")
+            .join(entry.repo.uuid.to_string());
+        if att_dir.exists() {
+            let _ = fs::remove_dir_all(&att_dir);
         }
         self.store.delete_trash_meta(&entry.id)?;
         Ok(entry)
@@ -800,21 +835,36 @@ impl RepoManager {
 
         move_dir(&src_disk, &dst_disk)?;
 
+        let mut moved_pairs = Vec::with_capacity(affected.len());
         for repo in &affected {
             let old_rp = RepoPath::parse(&repo.path)?;
             let new_rp = old_rp.rebase_namespace(src, dst)?;
             if owner_changed {
                 self.store.revoke_repo_deploy_keys(repo.uuid)?;
             }
+            let new_canon = new_rp.canonical();
             self.store.update_repo(repo.uuid, |r| {
-                r.path = new_rp.canonical();
+                r.path = new_canon.clone();
                 Ok(())
             })?;
+            let new_bare = new_rp.bare_disk_path(&self.config.repos_dir);
+            let _ =
+                crate::jj::store::update_git_target(&self.config.state_dir, repo.uuid, &new_bare);
+            moved_pairs.push((repo.path.clone(), new_canon.clone()));
             self.bus.publish(VecoEvent::RepoMoved {
                 repo_uuid: repo.uuid,
                 old_path: repo.path.clone(),
-                new_path: new_rp.canonical(),
+                new_path: new_canon,
             });
+        }
+        let policy_path = self.config.policy_path();
+        if !moved_pairs.is_empty() && policy_path.exists() {
+            crate::acl::Policy::mutate_locked(&self.config.state_dir, &policy_path, |p| {
+                for (old_p, new_p) in &moved_pairs {
+                    p.migrate_repo_rules(old_p, new_p, owner_changed);
+                }
+                Ok(())
+            })?;
         }
         Ok(affected.len())
     }
@@ -1232,6 +1282,7 @@ mod tests {
                 requirements: Default::default(),
                 approvals: 0,
                 ci_statuses: Vec::new(),
+                signature_store: None,
             },
         )
         .unwrap();
@@ -1282,6 +1333,7 @@ mod tests {
                 requirements: Default::default(),
                 approvals: 0,
                 ci_statuses: Vec::new(),
+                signature_store: None,
             },
         )
         .unwrap_err();

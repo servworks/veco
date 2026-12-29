@@ -155,6 +155,9 @@ pub struct OrgRecord {
     /// Organization visibility.
     #[serde(default)]
     pub visibility: OrgVisibility,
+    /// Optional default mirror namespace for this organization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_namespace: Option<String>,
     /// Organization members.
     #[serde(default)]
     pub members: Vec<OrgMember>,
@@ -464,6 +467,9 @@ pub struct RadicleRepoConfig {
     /// Last synchronization timestamp with `radicle-node`.
     #[serde(default)]
     pub last_sync_at: Option<DateTime<Utc>>,
+    /// Explicit opt-in flag allowing `Visibility::Private` Radicle federation when server enables `allow_private_publish`.
+    #[serde(default)]
+    pub private_federation: bool,
 }
 
 /// CI check status recorded against a commit SHA.
@@ -567,6 +573,17 @@ pub struct MilestoneRecord {
     pub created_at: DateTime<Utc>,
 }
 
+/// Per-tag release flags persisted alongside Git annotated tags.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReleaseMeta {
+    /// Whether this release is marked as a draft.
+    #[serde(default)]
+    pub draft: bool,
+    /// Whether this release is marked as a pre-release.
+    #[serde(default)]
+    pub prerelease: bool,
+}
+
 /// Persistent repository metadata record stored in `state_dir/repos/<uuid>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRecord {
@@ -589,6 +606,9 @@ pub struct RepoRecord {
     /// Repository description.
     #[serde(default)]
     pub description: String,
+    /// Optional repository homepage or documentation URL.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub website: String,
     /// Default branch name.
     pub default_branch: String,
     /// Repository topics/tags.
@@ -621,6 +641,9 @@ pub struct RepoRecord {
     /// External release artifact links (e.g. static binaries hosted in `bank`).
     #[serde(default)]
     pub release_links: Vec<ReleaseAssetLink>,
+    /// Per-tag release flags (`draft` / `prerelease`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub release_meta: BTreeMap<String, ReleaseMeta>,
     /// Recorded deployments targeting this repository's commits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deployments: Vec<DeploymentRecord>,
@@ -653,6 +676,19 @@ impl RepoRecord {
     pub fn last_activity_at(&self) -> DateTime<Utc> {
         self.pushed_at.unwrap_or(self.created_at)
     }
+}
+
+/// Persistent Git LFS file lock entry for a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LfsLockRecord {
+    /// Unique opaque lock ID.
+    pub id: String,
+    /// Repository-relative locked file path.
+    pub path: String,
+    /// Username who owns the lock.
+    pub owner: String,
+    /// Creation timestamp.
+    pub locked_at: DateTime<Utc>,
 }
 
 /// Soft-deleted repository record stored in `state_dir/trash/<id>.json`.
@@ -887,40 +923,65 @@ impl StateStore {
         Ok(removed)
     }
 
-    /// Adds a GPG public key to a user record.
+    /// Adds a validated OpenPGP public key to a user record, enforcing global key uniqueness across all users.
     pub fn add_user_gpg_key(
         &self,
         username: &str,
         key_id: &str,
         public_key: &str,
     ) -> Result<GpgKeyRecord> {
-        let key_id_clean = key_id.trim().to_string();
-        if key_id_clean.is_empty() || public_key.trim().is_empty() {
+        let public_key_clean = public_key.trim();
+        if public_key_clean.is_empty() {
             return Err(VecoError::InvalidInput(
-                "GPG key_id and public_key must be non-empty".to_string(),
+                "GPG public_key must be non-empty".to_string(),
             ));
         }
-        let mut created = None;
-        self.update_user(username, |u| {
-            if u.gpg_keys
-                .iter()
-                .any(|k| k.key_id.eq_ignore_ascii_case(&key_id_clean))
-            {
-                return Err(VecoError::Conflict(format!(
-                    "GPG key already registered: {key_id_clean}"
-                )));
+        let (canonical_fp, new_fps) =
+            crate::git::verify::parse_and_validate_pgp_public_key(public_key_clean)?;
+        let requested_id = key_id.trim();
+        let key_id_clean = if requested_id.is_empty() {
+            canonical_fp.clone()
+        } else {
+            requested_id.to_string()
+        };
+
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "namespaces"))?;
+        let mut users: Vec<UserRecord> = read_json_or_default(&self.users_path())?;
+        let needle = username.trim().to_ascii_lowercase();
+
+        for existing_user in &users {
+            for k in &existing_user.gpg_keys {
+                if k.key_id.eq_ignore_ascii_case(&key_id_clean)
+                    || k.key_id.eq_ignore_ascii_case(&canonical_fp)
+                {
+                    return Err(VecoError::Conflict(format!(
+                        "GPG key already registered: {key_id_clean}"
+                    )));
+                }
+                if let Ok((_, existing_fps)) =
+                    crate::git::verify::parse_and_validate_pgp_public_key(&k.public_key)
+                    && !existing_fps.is_disjoint(&new_fps)
+                {
+                    return Err(VecoError::Conflict(format!(
+                        "GPG key fingerprint {canonical_fp} is already registered"
+                    )));
+                }
             }
-            let rec = GpgKeyRecord {
-                id: Uuid::new_v4(),
-                key_id: key_id_clean,
-                public_key: public_key.trim().to_string(),
-                created_at: Utc::now(),
-            };
-            u.gpg_keys.push(rec.clone());
-            created = Some(rec);
-            Ok(())
-        })?;
-        Ok(created.expect("created GPG key"))
+        }
+
+        let target = users
+            .iter_mut()
+            .find(|u| u.username == needle)
+            .ok_or_else(|| VecoError::NotFound(format!("user not found: {username}")))?;
+        let rec = GpgKeyRecord {
+            id: Uuid::new_v4(),
+            key_id: key_id_clean,
+            public_key: public_key_clean.to_string(),
+            created_at: Utc::now(),
+        };
+        target.gpg_keys.push(rec.clone());
+        write_json_atomic(&self.users_path(), &users, false)?;
+        Ok(rec)
     }
 
     /// Removes a GPG key by UUID or key ID from a user record.
@@ -1005,6 +1066,7 @@ impl StateStore {
             display_name: display_name.unwrap_or(&canonical).to_string(),
             description: description.unwrap_or("").to_string(),
             visibility,
+            mirror_namespace: None,
             members,
             teams: Vec::new(),
             created_at: Utc::now(),
@@ -1038,6 +1100,25 @@ impl StateStore {
         if let Some(vis) = visibility {
             org.visibility = vis;
         }
+        let updated = org.clone();
+        write_json_atomic(&self.orgs_path(), &orgs, false)?;
+        Ok(updated)
+    }
+
+    /// Sets or clears an organization's default mirror namespace.
+    pub fn set_org_mirror_namespace(
+        &self,
+        name: &str,
+        namespace: Option<String>,
+    ) -> Result<OrgRecord> {
+        let needle = name.to_ascii_lowercase();
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "namespaces"))?;
+        let mut orgs: Vec<OrgRecord> = read_json_or_default(&self.orgs_path())?;
+        let org = orgs
+            .iter_mut()
+            .find(|o| o.name == needle)
+            .ok_or_else(|| VecoError::NotFound(format!("organization not found: {needle}")))?;
+        org.mirror_namespace = namespace;
         let updated = org.clone();
         write_json_atomic(&self.orgs_path(), &orgs, false)?;
         Ok(updated)
@@ -1713,10 +1794,104 @@ impl StateStore {
         }
         Ok(())
     }
+
+    fn lfs_locks_path(&self) -> PathBuf {
+        self.state_dir.join("lfs_locks.json")
+    }
+
+    /// Lists active Git LFS locks for a repository.
+    pub fn list_lfs_locks(&self, repo_uuid: Uuid) -> Result<Vec<LfsLockRecord>> {
+        let _lock = FileLock::shared(&lock_file(&self.state_dir, "lfs_locks"))?;
+        let map: BTreeMap<Uuid, Vec<LfsLockRecord>> = read_json_or_default(&self.lfs_locks_path())?;
+        Ok(map.get(&repo_uuid).cloned().unwrap_or_default())
+    }
+
+    /// Creates a Git LFS lock on `path` for `owner`; returns `Ok((lock, false))` if already locked.
+    pub fn create_lfs_lock(
+        &self,
+        repo_uuid: Uuid,
+        path: &str,
+        owner: &str,
+    ) -> Result<(LfsLockRecord, bool)> {
+        let trimmed = path.trim();
+        let clean = trimmed.trim_start_matches('/').to_string();
+        if clean.is_empty()
+            || clean.ends_with('/')
+            || clean.contains('\0')
+            || clean.contains('\\')
+            || clean
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(VecoError::InvalidInput("invalid LFS lock path".into()));
+        }
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "lfs_locks"))?;
+        let mut map: BTreeMap<Uuid, Vec<LfsLockRecord>> =
+            read_json_or_default(&self.lfs_locks_path())?;
+        let entry = map.entry(repo_uuid).or_default();
+        if let Some(existing) = entry.iter().find(|l| l.path == clean) {
+            return Ok((existing.clone(), false));
+        }
+        let rec = LfsLockRecord {
+            id: Uuid::new_v4().simple().to_string(),
+            path: clean,
+            owner: owner.to_ascii_lowercase(),
+            locked_at: Utc::now(),
+        };
+        entry.push(rec.clone());
+        write_json_atomic(&self.lfs_locks_path(), &map, false)?;
+        Ok((rec, true))
+    }
+
+    /// Removes a Git LFS lock by `id`, requiring lock ownership unless `force` is true.
+    pub fn delete_lfs_lock(
+        &self,
+        repo_uuid: Uuid,
+        lock_id: &str,
+        actor: &str,
+        force: bool,
+    ) -> Result<LfsLockRecord> {
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "lfs_locks"))?;
+        let mut map: BTreeMap<Uuid, Vec<LfsLockRecord>> =
+            read_json_or_default(&self.lfs_locks_path())?;
+        let Some(locks) = map.get_mut(&repo_uuid) else {
+            return Err(VecoError::NotFound(format!(
+                "LFS lock not found: {lock_id}"
+            )));
+        };
+        let Some(pos) = locks.iter().position(|l| l.id == lock_id) else {
+            return Err(VecoError::NotFound(format!(
+                "LFS lock not found: {lock_id}"
+            )));
+        };
+        if !force && !locks[pos].owner.eq_ignore_ascii_case(actor) {
+            return Err(VecoError::Forbidden(format!(
+                "lock '{}' is owned by '{}' (use force unlock)",
+                lock_id, locks[pos].owner
+            )));
+        }
+        let removed = locks.remove(pos);
+        if locks.is_empty() {
+            map.remove(&repo_uuid);
+        }
+        write_json_atomic(&self.lfs_locks_path(), &map, false)?;
+        Ok(removed)
+    }
+
+    /// Removes all Git LFS locks for a permanently purged repository.
+    pub fn clear_repo_lfs_locks(&self, repo_uuid: Uuid) -> Result<()> {
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "lfs_locks"))?;
+        let mut map: BTreeMap<Uuid, Vec<LfsLockRecord>> =
+            read_json_or_default(&self.lfs_locks_path())?;
+        if map.remove(&repo_uuid).is_some() {
+            write_json_atomic(&self.lfs_locks_path(), &map, false)?;
+        }
+        Ok(())
+    }
 }
 
 fn enforce_private_radicle_invariant(record: &mut RepoRecord) {
-    if record.private {
+    if record.private && !record.radicle.private_federation {
         record.rid = None;
         record.radicle.published = false;
         record.radicle.rid = None;
@@ -1813,6 +1988,7 @@ mod tests {
             archived: false,
             is_template: false,
             description: String::new(),
+            website: String::new(),
             default_branch: "main".into(),
             topics: Vec::new(),
             stars: Vec::new(),
@@ -1826,9 +2002,11 @@ mod tests {
                 rid: Some("rad:z3gqcJUoA1n9HaHKufZs5FCSGgv5".into()),
                 delegates: vec!["did:key:z6Mktest".into()],
                 last_sync_at: Some(now),
+                private_federation: false,
             },
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
+            release_meta: BTreeMap::new(),
             deployments: Vec::new(),
             labels: Vec::new(),
             milestones: Vec::new(),

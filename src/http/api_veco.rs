@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::acl::{AclEngine, AuditFilter, AuditLog, AuthzRequest, DecisionReason, Policy};
+use crate::acl::{
+    AclEngine, AuditFilter, AuditLog, AuthzRequest, DecisionReason, Effect, Policy, PolicyRule,
+};
 use crate::auth::{Principal, VecoRepoPerm};
 use crate::error::{Result, VecoError};
 use crate::events::VecoEvent;
@@ -146,8 +148,31 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/veco/rad/status", get(rad_status))
         .route("/api/v1/veco/rad/seeds", get(rad_seeds))
         .route("/api/v1/veco/rad/nid", get(rad_nid))
+        .route("/api/v1/veco/rad/sessions", get(rad_sessions))
+        .route("/api/v1/veco/rad/connect", post(rad_connect))
+        .route("/api/v1/veco/rad/disconnect", post(rad_disconnect))
+        .route("/api/v1/veco/rad/repos", get(rad_repos))
+        .route("/api/v1/veco/rad/repos/{rid}/seeds", get(rad_repo_seeds))
+        .route(
+            "/api/v1/veco/rad/repos/{rid}/import",
+            post(rad_import_external),
+        )
+        .route("/api/v1/veco/rad/routing", get(rad_routing))
+        .route("/api/v1/veco/rad/debug", get(rad_debug))
+        .route("/api/v1/veco/rad/seed", post(rad_seed_external))
+        .route("/api/v1/veco/rad/seed/{rid}", delete(rad_unseed_external))
+        .route("/api/v1/veco/rad/fetch", post(rad_fetch_rid))
+        .route("/api/v1/veco/rad/following", get(rad_following))
+        .route("/api/v1/veco/rad/follow", post(rad_follow_peer))
+        .route("/api/v1/veco/rad/follow/{nid}", delete(rad_unfollow_peer))
+        .route("/api/v1/veco/rad/block", post(rad_block_peer))
+        .route("/api/v1/veco/rad/inventory", post(rad_announce_inventory))
         .route("/api/v1/veco/mirrors", get(list_all_mirrors))
         .route("/api/v1/veco/mirrors/probe", post(probe_mirror_url))
+        .route(
+            "/api/v1/veco/mirrors/namespace/{owner}",
+            post(set_mirror_namespace_handler),
+        )
         .route("/api/v1/veco/webhooks/replay", post(replay_webhook_global))
         .route("/api/v1/veco/doctor", get(doctor_check))
         .route("/api/v1/veco/stats", get(storage_stats))
@@ -274,6 +299,62 @@ async fn sse_events(
         let kind = ev.kind_name();
         if !type_filters.is_empty() && !type_filters.iter().any(|t| t == kind) {
             return None;
+        }
+
+        if let VecoEvent::Radicle {
+            kind: ref rad_kind,
+            ref rid,
+            ..
+        } = ev
+        {
+            let public_allowed = state.config.radicle.enabled
+                && state.config.radicle.web.enabled
+                && state.config.radicle.web.public_read;
+            if !public_allowed {
+                match &principal {
+                    Principal::Anonymous
+                    | Principal::DeployKey { .. }
+                    | Principal::User {
+                        repo_grants: Some(_),
+                        ..
+                    } => return None,
+                    Principal::User {
+                        token_scopes: Some(scopes),
+                        ..
+                    } if !scopes.iter().any(|s| {
+                        matches!(
+                            s,
+                            TokenScope::Admin
+                                | TokenScope::RepoRead
+                                | TokenScope::RepoWrite
+                                | TokenScope::RadicleAdmin
+                        )
+                    }) =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+            if !principal.is_admin() {
+                if matches!(rad_kind.as_str(), "peer_connected" | "peer_disconnected") {
+                    return None;
+                }
+                let rid_str = rid.as_deref()?;
+                let parsed_rid = std::str::FromStr::from_str(rid_str).ok()?;
+                if !state.radicle.is_rid_public_cached(parsed_rid) {
+                    return None;
+                }
+            }
+            if let Some(ref rf) = repo_filter
+                && !rid
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase().contains(rf))
+            {
+                return None;
+            }
+            let data = serde_json::to_string(&ev).ok()?;
+            return Some(Ok(SseEvent::default().event(kind).data(data)));
         }
 
         let resolved_path = match ev.repo_path() {
@@ -1640,8 +1721,6 @@ async fn acl_grant(
     Json(req): Json<AclGrantReq>,
 ) -> std::result::Result<Json<Value>, ApiError> {
     require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
-    let policy_path = state.config.policy_path();
-    let mut policy = Policy::load_or_default(&policy_path)?;
     let rule = crate::acl::PolicyRule {
         id: req.id,
         principals: req.principals,
@@ -1657,9 +1736,12 @@ async fn acl_grant(
         require_approvals: None,
         require_ci: None,
         require_signed_commits: None,
+        require_codeowners: None,
+        commit_message_regex: None,
     };
-    policy.upsert_rule(rule.clone())?;
-    policy.save(&policy_path)?;
+    Policy::mutate_locked(&state.config.state_dir, &state.config.policy_path(), |p| {
+        p.upsert_rule(rule.clone())
+    })?;
     Ok(Json(serde_json::to_value(rule)?))
 }
 
@@ -1676,10 +1758,10 @@ async fn acl_revoke(
     Json(req): Json<AclRevokeReq>,
 ) -> std::result::Result<Json<Value>, ApiError> {
     require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
-    let policy_path = state.config.policy_path();
-    let mut policy = Policy::load_or_default(&policy_path)?;
-    let removed = policy.remove_rule(&req.id)?;
-    policy.save(&policy_path)?;
+    let removed =
+        Policy::mutate_locked(&state.config.state_dir, &state.config.policy_path(), |p| {
+            p.remove_rule(&req.id)
+        })?;
     Ok(Json(serde_json::to_value(removed)?))
 }
 
@@ -1770,7 +1852,7 @@ async fn acl_policy_put(
 ) -> std::result::Result<Json<Value>, ApiError> {
     require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
     let policy = Policy::from_toml(&req.toml)?;
-    policy.save(&state.config.policy_path())?;
+    policy.save_locked(&state.config.state_dir, &state.config.policy_path())?;
     Ok(Json(serde_json::to_value(policy)?))
 }
 
@@ -1966,27 +2048,363 @@ async fn activity_heatmap(
     Ok(Json(serde_json::to_value(heatmap)?))
 }
 
+fn ensure_radicle_read_access(
+    state: &AppState,
+    headers: &HeaderMap,
+    via_unix: bool,
+    peer_ip: Option<IpAddr>,
+) -> Result<Principal> {
+    let caller = extract_principal_with_peer(headers, via_unix, peer_ip, state)?;
+    let public_allowed = state.config.radicle.enabled
+        && state.config.radicle.web.enabled
+        && state.config.radicle.web.public_read;
+    if !public_allowed {
+        match &caller {
+            Principal::Anonymous => {
+                return Err(VecoError::Unauthorized("authentication required".into()));
+            }
+            Principal::DeployKey { .. }
+            | Principal::User {
+                repo_grants: Some(_),
+                ..
+            } => {
+                return Err(VecoError::Forbidden(
+                    "scoped tokens cannot access node-wide radicle endpoints".into(),
+                ));
+            }
+            Principal::User {
+                token_scopes: Some(scopes),
+                ..
+            } if !scopes.iter().any(|s| {
+                matches!(
+                    s,
+                    TokenScope::Admin
+                        | TokenScope::RepoRead
+                        | TokenScope::RepoWrite
+                        | TokenScope::RadicleAdmin
+                )
+            }) =>
+            {
+                return Err(VecoError::Forbidden(
+                    "token lacks read scope for radicle endpoints".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(caller)
+}
+
+fn serialize_radicle_status_for_caller(
+    status: &crate::radicle::RadicleStatus,
+    is_admin: bool,
+) -> Result<Value> {
+    if is_admin {
+        Ok(serde_json::to_value(status)?)
+    } else {
+        Ok(json!({
+            "enabled": status.enabled,
+            "nid": status.nid,
+            "node_online": status.node_online,
+            "seeds": Vec::<String>::new(),
+            "repo": status.repo,
+            "seeding_policy": status.seeding_policy,
+            "seeding_scope": status.seeding_scope,
+            "external_addresses": status.external_addresses,
+            "relay": status.relay,
+            "onion_mode": status.onion_mode,
+            "i2p_mode": status.i2p_mode,
+            "connected_peers": status.connected_peers,
+            "inbound_peers": status.inbound_peers,
+            "outbound_peers": status.outbound_peers,
+            "seeded_repos": status.seeded_repos,
+            "external_seeded_repos": status.external_seeded_repos,
+            "followed_peers": 0,
+            "routing_entries": status.routing_entries,
+            "pinned_repos": status.pinned_repos,
+        }))
+    }
+}
+
 async fn rad_status(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    let caller = ensure_radicle_read_access(&state, &headers, via_unix.0, peer_ip.0)?;
+    let is_admin = caller.is_admin();
+    let rad = state.radicle.clone();
+    let status = tokio::task::spawn_blocking(move || rad.status_for_caller(None, is_admin))
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle status join error: {e}")))??;
+    Ok(Json(serialize_radicle_status_for_caller(
+        &status, is_admin,
+    )?))
+}
+
+fn require_radicle_node_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+    via_unix: bool,
+    peer_ip: Option<IpAddr>,
+) -> Result<Principal> {
+    let p = extract_principal_with_peer(headers, via_unix, peer_ip, state)?;
+    if matches!(p, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()));
     }
-    let status = state.radicle.status(None)?;
-    if caller.is_admin() {
-        Ok(Json(serde_json::to_value(status)?))
-    } else {
-        Ok(Json(json!({
-            "enabled": status.enabled,
-            "nid": status.nid,
-            "node_online": status.node_online,
-            "seeds": status.seeds,
-        })))
+    if p.is_admin() {
+        return Ok(p);
     }
+    Err(VecoError::Forbidden(
+        "radicle node administration requires administrator privileges".into(),
+    ))
+}
+
+async fn rad_sessions(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let sessions = tokio::task::spawn_blocking(move || rad.list_sessions())
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle sessions join error: {e}")))??;
+    Ok(Json(serde_json::to_value(sessions)?))
+}
+
+#[derive(Deserialize)]
+struct RadConnectReq {
+    addr: String,
+    #[serde(default)]
+    persistent: bool,
+}
+
+async fn rad_connect(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadConnectReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let addr = req.addr;
+    let persistent = req.persistent;
+    let sess = tokio::task::spawn_blocking(move || rad.connect_peer_opts(&addr, persistent))
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle connect join error: {e}")))??;
+    Ok(Json(serde_json::to_value(sess)?))
+}
+
+#[derive(Deserialize)]
+struct RadDisconnectReq {
+    nid: String,
+}
+
+async fn rad_disconnect(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadDisconnectReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let nid = req.nid.clone();
+    match tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || rad.disconnect_peer(&nid)),
+    )
+    .await
+    {
+        Ok(Ok(res)) => res?,
+        Ok(Err(e)) => {
+            return Err(VecoError::Internal(format!("radicle disconnect join error: {e}")).into());
+        }
+        Err(_) => {
+            return Err(VecoError::Radicle("disconnect timed out waiting for peer".into()).into());
+        }
+    }
+    Ok(Json(json!({ "disconnected": req.nid })))
+}
+
+async fn rad_repos(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = ensure_radicle_read_access(&state, &headers, via_unix.0, peer_ip.0)?;
+    let is_admin = caller.is_admin();
+    let rad = state.radicle.clone();
+    let mut repos = tokio::task::spawn_blocking(move || rad.list_seeded_repos())
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle repos join error: {e}")))??;
+    if !is_admin {
+        repos.retain(|r| r.visibility != "private");
+    }
+    Ok(Json(serde_json::to_value(repos)?))
+}
+
+#[derive(Deserialize)]
+struct RadSeedReq {
+    rid: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    fetch: bool,
+}
+
+async fn rad_seed_external(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadSeedReq>,
+) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let scope = crate::radicle::sync::parse_rad_scope(req.scope.as_deref())?;
+    let rad = state.radicle.clone();
+    let rid = req.rid;
+    let fetch = req.fetch;
+    let (repo, fetch_report) =
+        tokio::task::spawn_blocking(move || rad.seed_external(&rid, scope, fetch))
+            .await
+            .map_err(|e| VecoError::Internal(format!("radicle seed join error: {e}")))??;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "repo": repo, "fetch": fetch_report })),
+    ))
+}
+
+async fn rad_unseed_external(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(rid): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let rid_clone = rid.clone();
+    let removed = tokio::task::spawn_blocking(move || rad.unseed_external(&rid_clone))
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle unseed join error: {e}")))??;
+    Ok(Json(json!({ "rid": rid, "unseeded": removed })))
+}
+
+#[derive(Deserialize)]
+struct RadFetchReq {
+    rid: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+async fn rad_fetch_rid(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadFetchReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let rid = req.rid;
+    let from = req.from;
+    let report = tokio::task::spawn_blocking(move || rad.fetch_rid(&rid, from.as_deref()))
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle fetch join error: {e}")))??;
+    Ok(Json(serde_json::to_value(report)?))
+}
+
+async fn rad_following(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let list = tokio::task::spawn_blocking(move || rad.list_followed_peers())
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle following join error: {e}")))??;
+    Ok(Json(serde_json::to_value(list)?))
+}
+
+#[derive(Deserialize)]
+struct RadFollowReq {
+    nid: String,
+    #[serde(default)]
+    alias: Option<String>,
+}
+
+async fn rad_follow_peer(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadFollowReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let entry =
+        tokio::task::spawn_blocking(move || rad.follow_peer(&req.nid, req.alias.as_deref()))
+            .await
+            .map_err(|e| VecoError::Internal(format!("radicle follow join error: {e}")))??;
+    Ok(Json(serde_json::to_value(entry)?))
+}
+
+async fn rad_unfollow_peer(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(nid): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let nid_clone = nid.clone();
+    let removed = tokio::task::spawn_blocking(move || rad.unfollow_peer(&nid_clone))
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle unfollow join error: {e}")))??;
+    Ok(Json(json!({ "nid": nid, "unfollowed": removed })))
+}
+
+#[derive(Deserialize)]
+struct RadBlockReq {
+    nid: String,
+}
+
+async fn rad_block_peer(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Json(req): Json<RadBlockReq>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let entry = tokio::task::spawn_blocking(move || rad.block_peer(&req.nid))
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle block join error: {e}")))??;
+    Ok(Json(serde_json::to_value(entry)?))
+}
+
+async fn rad_announce_inventory(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let announced = tokio::task::spawn_blocking(move || rad.announce_inventory())
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle inventory join error: {e}")))??;
+    Ok(Json(json!({ "announced": announced })))
 }
 
 async fn rad_seeds(
@@ -1995,10 +2413,7 @@ async fn rad_seeds(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
-    }
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
     Ok(Json(serde_json::to_value(
         &state.config.radicle.default_seeds,
     )?))
@@ -2010,11 +2425,101 @@ async fn rad_nid(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
-    }
-    Ok(Json(json!({ "nid": state.radicle.nid()? })))
+    let _ = ensure_radicle_read_access(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let nid = tokio::task::spawn_blocking(move || rad.nid())
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle nid join error: {e}")))??;
+    Ok(Json(json!({ "nid": nid })))
+}
+
+async fn rad_repo_seeds(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(rid): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = ensure_radicle_read_access(&state, &headers, via_unix.0, peer_ip.0)?;
+    let is_admin = caller.is_admin();
+    let rad = state.radicle.clone();
+    let seeds = tokio::task::spawn_blocking(move || rad.repo_seeds_for(&rid, is_admin))
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle repo_seeds join error: {e}")))??;
+    Ok(Json(serde_json::to_value(seeds)?))
+}
+
+#[derive(Deserialize, Default)]
+struct RadRoutingQuery {
+    #[serde(default)]
+    rid: Option<String>,
+    #[serde(default)]
+    nid: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn rad_routing(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Query(q): Query<RadRoutingQuery>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = ensure_radicle_read_access(&state, &headers, via_unix.0, peer_ip.0)?;
+    let is_admin = caller.is_admin();
+    let rad = state.radicle.clone();
+    let limit = q.limit.unwrap_or(100);
+    let entries = tokio::task::spawn_blocking(move || {
+        rad.routing_table_for(q.rid.as_deref(), q.nid.as_deref(), limit, is_admin)
+    })
+    .await
+    .map_err(|e| VecoError::Internal(format!("radicle routing join error: {e}")))??;
+    Ok(Json(serde_json::to_value(entries)?))
+}
+
+async fn rad_debug(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let info = tokio::task::spawn_blocking(move || rad.debug_info())
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle debug join error: {e}")))??;
+    Ok(Json(info))
+}
+
+#[derive(Deserialize)]
+struct RadImportReq {
+    target_path: String,
+    #[serde(default)]
+    private: bool,
+}
+
+async fn rad_import_external(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(rid): Path<String>,
+    Json(req): Json<RadImportReq>,
+) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
+    let caller = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let target_rp = RepoPath::parse(&req.target_path)?;
+    authorize(&state, &caller, "repo:create", &target_rp, None)?;
+    let rad = state.radicle.clone();
+    let bus = state.bus.clone();
+    let private = req.private;
+    let allow_private = caller.is_admin();
+    let rec = tokio::task::spawn_blocking(move || {
+        rad.import_external_rid(&rid, &target_rp, private, allow_private, bus)
+    })
+    .await
+    .map_err(|e| VecoError::Internal(format!("radicle import join error: {e}")))??;
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(rec)?)))
 }
 
 async fn list_all_mirrors(
@@ -2095,7 +2600,11 @@ async fn maint_gc(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let repo_str = body.and_then(|b| b.0.repo);
     let rp = authorize_maint_repo(&state, &headers, via_unix.0, peer_ip.0, repo_str.as_deref())?;
-    let res = crate::maint::run_gc(&state.config, &state.store, rp.as_ref())?;
+    let cfg = state.config.clone();
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || crate::maint::run_gc(&cfg, &store, rp.as_ref()))
+        .await
+        .map_err(|e| VecoError::Internal(format!("gc join error: {e}")))??;
     Ok(Json(serde_json::to_value(res)?))
 }
 
@@ -2108,7 +2617,12 @@ async fn maint_fsck(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let repo_str = body.and_then(|b| b.0.repo);
     let rp = authorize_maint_repo(&state, &headers, via_unix.0, peer_ip.0, repo_str.as_deref())?;
-    let res = crate::maint::run_fsck(&state.config, &state.store, rp.as_ref())?;
+    let cfg = state.config.clone();
+    let store = state.store.clone();
+    let res =
+        tokio::task::spawn_blocking(move || crate::maint::run_fsck(&cfg, &store, rp.as_ref()))
+            .await
+            .map_err(|e| VecoError::Internal(format!("fsck join error: {e}")))??;
     Ok(Json(serde_json::to_value(res)?))
 }
 
@@ -2121,7 +2635,13 @@ async fn maint_commit_graph(
 ) -> std::result::Result<Json<Value>, ApiError> {
     let repo_str = body.and_then(|b| b.0.repo);
     let rp = authorize_maint_repo(&state, &headers, via_unix.0, peer_ip.0, repo_str.as_deref())?;
-    let res = crate::maint::run_commit_graph(&state.config, &state.store, rp.as_ref())?;
+    let cfg = state.config.clone();
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::maint::run_commit_graph(&cfg, &store, rp.as_ref())
+    })
+    .await
+    .map_err(|e| VecoError::Internal(format!("commit-graph join error: {e}")))??;
     Ok(Json(serde_json::to_value(res)?))
 }
 
@@ -2296,6 +2816,22 @@ struct RepoOpQuery {
     max_commits: Option<usize>,
     #[serde(default)]
     top_hotspots: Option<usize>,
+    #[serde(default)]
+    from_rev: Option<String>,
+    #[serde(default)]
+    to_rev: Option<String>,
+    #[serde(default)]
+    from_base: Option<String>,
+    #[serde(default)]
+    from_head: Option<String>,
+    #[serde(default)]
+    to_base: Option<String>,
+    #[serde(default)]
+    to_head: Option<String>,
+    #[serde(default)]
+    change_id: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
 }
 
 fn split_repo_op(rest: &str) -> Result<(RepoPath, &str)> {
@@ -2384,7 +2920,135 @@ async fn repo_ops_get(
                 summary.repo.primary_language_oid = Some(tip_key);
                 summary.repo.pushed_at = latest_pushed_at;
             }
-            Ok(Json(summary).into_response())
+            if let Some(ref mut rel) = summary.latest_release {
+                let one = std::slice::from_mut(rel);
+                crate::git::write::hydrate_release_links(one, &rec.release_links);
+                crate::git::write::hydrate_release_meta(one, &rec.release_meta);
+            }
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let canonical = rec.path.clone();
+            let acl = AclEngine::new(policy.clone(), state.store.clone());
+            let can_admin = acl
+                .evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: "repo:admin".into(),
+                    path: rp.clone(),
+                    ref_name: None,
+                    repo: Some(rec.clone()),
+                })?
+                .allowed;
+            let can_write = can_admin
+                || acl
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: "repo:write".into(),
+                        path: rp.clone(),
+                        ref_name: None,
+                        repo: Some(rec.clone()),
+                    })?
+                    .allowed;
+            let mut val = serde_json::to_value(summary)?;
+            if let Some(repo_obj) = val.get_mut("repo").and_then(Value::as_object_mut) {
+                if can_write {
+                    repo_obj.insert(
+                        "collaborators".to_string(),
+                        Value::Array(list_repo_collaborators(&policy, &canonical, can_admin)),
+                    );
+                }
+                repo_obj.insert(
+                    "branch_protections".to_string(),
+                    Value::Array(list_repo_branch_protections(&policy, &canonical)),
+                );
+            }
+            Ok(Json(val).into_response())
+        }
+        "collaborators" => {
+            authorize(&state, &principal, "repo:write", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let can_admin = AclEngine::new(policy.clone(), state.store.clone())
+                .evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: "repo:admin".into(),
+                    path: rp.clone(),
+                    ref_name: None,
+                    repo: Some(rec.clone()),
+                })?
+                .allowed;
+            Ok(Json(list_repo_collaborators(&policy, &rec.path, can_admin)).into_response())
+        }
+        "branch-protections" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            Ok(Json(list_repo_branch_protections(&policy, &rec.path)).into_response())
+        }
+        "templates" => {
+            let rev = q.rev.clone();
+            let bare_c = bare.clone();
+            let templates = tokio::task::spawn_blocking(move || {
+                crate::git::read::discover_templates(&bare_c, rev.as_deref())
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("templates join error: {e}")))??;
+            Ok(Json(templates).into_response())
+        }
+        "forks" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let engine = AclEngine::new(policy, state.store.clone());
+            let mut forks = Vec::new();
+            for candidate in state.store.list_repos()? {
+                if candidate.forked_from != Some(rec.uuid) {
+                    continue;
+                }
+                let Ok(cand_rp) = RepoPath::parse(&candidate.path) else {
+                    continue;
+                };
+                if engine
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: "repo:read".to_string(),
+                        path: cand_rp.clone(),
+                        ref_name: None,
+                        repo: Some(candidate.clone()),
+                    })
+                    .is_ok_and(|d| d.allowed)
+                    && let Ok(sanitized) =
+                        sanitize_repo_record(&state, &principal, &cand_rp, candidate)
+                {
+                    forks.push(sanitized);
+                }
+            }
+            Ok(Json(forks).into_response())
+        }
+        "lfs/locks" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let locks: Vec<Value> = state
+                .store
+                .list_lfs_locks(rec.uuid)?
+                .into_iter()
+                .map(|l| {
+                    json!({
+                        "id": l.id,
+                        "path": l.path,
+                        "locked_at": l.locked_at.to_rfc3339(),
+                        "owner": { "name": l.owner },
+                    })
+                })
+                .collect();
+            Ok(Json(locks).into_response())
         }
         "deploy-keys" => {
             authorize(&state, &principal, "repo:admin", &rp, None)?;
@@ -2403,22 +3067,112 @@ async fn repo_ops_get(
             Ok(Json(keys).into_response())
         }
         "branches" => Ok(Json(list_branches(&bare)?).into_response()),
-        "tags" => Ok(Json(list_tags(&bare)?).into_response()),
-        "commits" => Ok(Json(list_commits(
-            &bare,
-            q.rev.as_deref(),
-            q.limit.unwrap_or(30).clamp(1, 500),
-            q.skip.unwrap_or(0),
-            q.path.as_deref(),
-        )?)
-        .into_response()),
-        "graph" => Ok(Json(build_commit_graph(
-            &bare,
-            q.rev.as_deref(),
-            q.limit.unwrap_or(100).clamp(1, 300),
-            q.revset.as_deref(),
-        )?)
-        .into_response()),
+        "tags" => {
+            let bare_c = bare.clone();
+            let store_c = state.store.clone();
+            let tags =
+                tokio::task::spawn_blocking(move || -> Result<Vec<crate::git::read::TagInfo>> {
+                    let mut tags = list_tags(&bare_c)?;
+                    crate::git::verify::verify_tags_in_bare_repo(&bare_c, &mut tags, &store_c)?;
+                    Ok(tags)
+                })
+                .await
+                .map_err(|e| VecoError::Internal(format!("tags verification join error: {e}")))??;
+            Ok(Json(tags).into_response())
+        }
+        "commits" => {
+            let limit = q.limit.unwrap_or(30).clamp(1, 500);
+            let skip = q.skip.unwrap_or(0);
+            if let Some(rs) = q.revset.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(rec) = state.store.get_repo_by_path(&rp)?
+            {
+                let permit = state
+                    .revset_semaphore
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| {
+                        VecoError::ServiceUnavailable("too many concurrent revset queries".into())
+                    })?;
+                let sd = state.config.state_dir.clone();
+                let bare_c = bare.clone();
+                let def_br = rec.default_branch.clone();
+                let rev_owned = q.rev.clone();
+                let path_owned = q.path.clone();
+                let rs_owned = rs.to_string();
+                let list = tokio::time::timeout(
+                    crate::jj::DEFAULT_REVSET_TIMEOUT + Duration::from_secs(1),
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        crate::jj::revset::list_commits_revset_jj(
+                            &sd,
+                            &bare_c,
+                            rec.uuid,
+                            Some(&def_br),
+                            rev_owned.as_deref(),
+                            path_owned.as_deref(),
+                            &rs_owned,
+                            limit,
+                            skip,
+                        )
+                    }),
+                )
+                .await
+                .map_err(|_| VecoError::ServiceUnavailable("revset evaluation timed out".into()))?
+                .map_err(|e| VecoError::Internal(format!("jj commits revset join error: {e}")))??;
+                return Ok(Json(list).into_response());
+            }
+            Ok(Json(list_commits(
+                &bare,
+                q.rev.as_deref(),
+                limit,
+                skip,
+                q.path.as_deref(),
+            )?)
+            .into_response())
+        }
+        "graph" => {
+            let limit = q.limit.unwrap_or(100).clamp(1, 300);
+            if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                let permit = state
+                    .revset_semaphore
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| {
+                        VecoError::ServiceUnavailable("too many concurrent revset queries".into())
+                    })?;
+                let sd = state.config.state_dir.clone();
+                let bare_c = bare.clone();
+                let def_br = rec.default_branch.clone();
+                let rev_owned = q.rev.clone();
+                let rs_owned = q.revset.clone();
+                let graph = tokio::time::timeout(
+                    crate::jj::DEFAULT_REVSET_TIMEOUT + Duration::from_secs(1),
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        crate::jj::revset::build_commit_graph_jj(
+                            &sd,
+                            &bare_c,
+                            rec.uuid,
+                            Some(&def_br),
+                            rev_owned.as_deref(),
+                            limit,
+                            rs_owned.as_deref(),
+                        )
+                    }),
+                )
+                .await
+                .map_err(|_| VecoError::ServiceUnavailable("revset evaluation timed out".into()))?
+                .map_err(|e| VecoError::Internal(format!("jj graph join error: {e}")))??;
+                return Ok(Json(graph).into_response());
+            }
+            Ok(Json(build_commit_graph(
+                &bare,
+                q.rev.as_deref(),
+                limit,
+                q.revset.as_deref(),
+            )?)
+            .into_response())
+        }
         "symbols" => {
             let file = q
                 .path
@@ -2444,8 +3198,66 @@ async fn repo_ops_get(
         )?)
         .into_response()),
         "commit" => {
-            let rev = q.rev.as_deref().unwrap_or("HEAD");
-            let mut detail = get_commit_detail(&bare, rev)?;
+            let rev = q.rev.as_deref().unwrap_or("HEAD").to_string();
+            let rec_opt = state.store.get_repo_by_path(&rp)?;
+            let mut hydrated_meta: Option<crate::jj::JjCommitMeta> = None;
+            let mut detail = match get_commit_detail(&bare, &rev) {
+                Ok(d) => d,
+                Err(VecoError::NotFound(_)) if rec_opt.is_some() => {
+                    let rec_uuid = rec_opt.as_ref().expect("checked").uuid;
+                    let sd = state.config.state_dir.clone();
+                    let bare_c = bare.clone();
+                    let rev_c = rev.clone();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        crate::jj::resolve_and_inspect_commit(&sd, &bare_c, rec_uuid, &rev_c)
+                    })
+                    .await
+                    .map_err(|e| VecoError::Internal(format!("jj lookup join error: {e}")))??;
+                    let meta = resolved
+                        .ok_or_else(|| VecoError::NotFound(format!("commit not found: {rev}")))?;
+                    let oid = meta.commit_oid.clone();
+                    hydrated_meta = Some(meta);
+                    get_commit_detail(&bare, &oid)?
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if hydrated_meta.is_none()
+                && let Some(ref rec) = rec_opt
+            {
+                let sd = state.config.state_dir.clone();
+                let bare_c = bare.clone();
+                let oid_c = detail.commit.oid.clone();
+                let rec_uuid = rec.uuid;
+                if let Ok(Ok(meta)) = tokio::task::spawn_blocking(move || {
+                    crate::jj::inspect_commit(&sd, &bare_c, rec_uuid, &oid_c)
+                })
+                .await
+                {
+                    hydrated_meta = Some(meta);
+                }
+            }
+            if let Some(meta) = hydrated_meta {
+                detail.commit.change_id = Some(meta.change_id);
+                detail.commit.change_id_prefix_len = Some(meta.change_id_prefix_len);
+                detail.commit.is_empty = meta.is_empty;
+                detail.commit.has_conflict = meta.has_conflict;
+                detail.commit.divergent = meta.divergent;
+                if meta.has_conflict
+                    && let Some(ref rec) = rec_opt
+                {
+                    let sd = state.config.state_dir.clone();
+                    let bare_c = bare.clone();
+                    let oid_c = detail.commit.oid.clone();
+                    let rec_uuid = rec.uuid;
+                    if let Ok(Ok(conflicts)) = tokio::task::spawn_blocking(move || {
+                        crate::jj::inspect_commit_conflicts(&sd, &bare_c, rec_uuid, &oid_c)
+                    })
+                    .await
+                    {
+                        detail.jj_conflicts = conflicts;
+                    }
+                }
+            }
             detail.signature =
                 crate::git::verify::verify_commit_at_rev(&bare, &detail.commit.oid, &state.store)
                     .ok();
@@ -2453,7 +3265,7 @@ async fn repo_ops_get(
         }
         "verify" => {
             let rev = q.rev.as_deref().unwrap_or("HEAD");
-            let sig = crate::git::verify::verify_commit_at_rev(&bare, rev, &state.store)?;
+            let sig = crate::git::verify::verify_object_at_rev(&bare, rev, &state.store)?;
             Ok(Json(sig).into_response())
         }
         "tree" => Ok(Json(list_tree(&bare, q.rev.as_deref(), q.path.as_deref())?).into_response()),
@@ -2506,15 +3318,49 @@ async fn repo_ops_get(
             let base = q
                 .base
                 .as_deref()
-                .ok_or_else(|| VecoError::InvalidInput("missing ?base=".into()))?;
+                .ok_or_else(|| VecoError::InvalidInput("missing ?base=".into()))?
+                .to_string();
             let head = q
                 .head
                 .as_deref()
-                .ok_or_else(|| VecoError::InvalidInput("missing ?head=".into()))?;
-            Ok(Json(compare_revs(&bare, base, head)?).into_response())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?head=".into()))?
+                .to_string();
+            let res = match compare_revs(&bare, &base, &head) {
+                Ok(r) => r,
+                Err(VecoError::NotFound(_)) => {
+                    if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                        let sd = state.config.state_dir.clone();
+                        let bare_c = bare.clone();
+                        let base_c = base.clone();
+                        let head_c = head.clone();
+                        let (resolved_base, resolved_head) =
+                            tokio::task::spawn_blocking(move || {
+                                let b =
+                                    crate::jj::resolve_change_id(&sd, &bare_c, rec.uuid, &base_c)?
+                                        .unwrap_or(base_c);
+                                let h =
+                                    crate::jj::resolve_change_id(&sd, &bare_c, rec.uuid, &head_c)?
+                                        .unwrap_or(head_c);
+                                Ok::<_, VecoError>((b, h))
+                            })
+                            .await
+                            .map_err(|e| {
+                                VecoError::Internal(format!("jj compare join error: {e}"))
+                            })??;
+                        compare_revs(&bare, &resolved_base, &resolved_head)?
+                    } else {
+                        return Err(VecoError::NotFound(format!(
+                            "revisions not found: {base}..{head}"
+                        ))
+                        .into());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            Ok(Json(res).into_response())
         }
         "archive" => {
-            let _permit = state
+            let permit = state
                 .archive_semaphore
                 .clone()
                 .try_acquire_owned()
@@ -2528,6 +3374,7 @@ async fn repo_ops_get(
             let bytes = tokio::time::timeout(
                 Duration::from_secs(60),
                 tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     validate_archive_ref(&bare_owned, rev_owned.as_deref())?;
                     build_archive_bytes(&bare_owned, rev_owned.as_deref(), &repo_name, fmt)
                 }),
@@ -2565,6 +3412,7 @@ async fn repo_ops_get(
             let mut releases = list_releases(&bare)?;
             if let Some(rec) = state.store.get_repo_by_path(&rp)? {
                 crate::git::write::hydrate_release_links(&mut releases, &rec.release_links);
+                crate::git::write::hydrate_release_meta(&mut releases, &rec.release_meta);
             }
             Ok(Json(releases).into_response())
         }
@@ -2593,6 +3441,83 @@ async fn repo_ops_get(
             } else {
                 Ok(Json(wiki_list(&wiki_dir)?).into_response())
             }
+        }
+        "wiki/history" => {
+            let slug = q
+                .slug
+                .as_deref()
+                .or(q.path.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?slug=<page>".into()))?
+                .to_string();
+            let limit = q.limit.unwrap_or(30).clamp(1, 200);
+            let diff_commit = q.commit.clone().or(q.rev.clone());
+            let wiki_dir = rp
+                .parent_repo()
+                .wiki_repo()
+                .bare_disk_path(&state.config.repos_dir);
+            let report = tokio::task::spawn_blocking(move || {
+                crate::git::write::wiki_page_history(
+                    &wiki_dir,
+                    &slug,
+                    limit,
+                    diff_commit.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("wiki history join error: {e}")))??;
+            Ok(Json(report).into_response())
+        }
+        other if other.starts_with("attachments/") => {
+            let rest_att = &other["attachments/".len()..];
+            let Some((att_id, att_name)) = rest_att.split_once('/') else {
+                return Err(VecoError::InvalidInput("invalid attachment path".into()).into());
+            };
+            let uid = Uuid::parse_str(att_id)
+                .map_err(|_| VecoError::InvalidInput("invalid attachment id".into()))?;
+            let safe_name = sanitize_attachment_filename(att_name)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let disk_path = state
+                .config
+                .state_dir
+                .join("attachments")
+                .join(rec.uuid.to_string())
+                .join(format!("{}-{safe_name}", uid.simple()));
+            if !disk_path.is_file() {
+                return Err(VecoError::NotFound("attachment not found".into()).into());
+            }
+            let data = tokio::fs::read(&disk_path).await.map_err(VecoError::from)?;
+            let ct = guess_safe_attachment_mime(&safe_name);
+            let disp = if ct.starts_with("image/") {
+                format!("inline; filename=\"{safe_name}\"")
+            } else {
+                format!("attachment; filename=\"{safe_name}\"")
+            };
+            let mut resp = axum::response::Response::new(axum::body::Body::from(data));
+            let hdrs = resp.headers_mut();
+            if let Ok(v) = axum::http::HeaderValue::from_str(ct) {
+                hdrs.insert(axum::http::header::CONTENT_TYPE, v);
+            }
+            if let Ok(v) = axum::http::HeaderValue::from_str(&disp) {
+                hdrs.insert(axum::http::header::CONTENT_DISPOSITION, v);
+            }
+            hdrs.insert(
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                axum::http::HeaderValue::from_static("default-src 'none'; sandbox"),
+            );
+            hdrs.insert(
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            );
+            hdrs.insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, no-store"),
+            );
+            Ok(resp)
         }
         "issues" => {
             if let Some(id) = q.id {
@@ -2630,7 +3555,24 @@ async fn repo_ops_get(
                     .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
             Ok(Json(CobStore::check_mergeable(&bare, id)?).into_response())
         }
-        "rad" => Ok(Json(state.radicle.status(Some(&rp))?).into_response()),
+        "rad" => {
+            let public_allowed = state.config.radicle.enabled
+                && state.config.radicle.web.enabled
+                && state.config.radicle.web.public_read;
+            if !public_allowed && matches!(principal, Principal::Anonymous) {
+                return Err(VecoError::Unauthorized("authentication required".into()).into());
+            }
+            let rad = state.radicle.clone();
+            let rp_c = rp.clone();
+            let is_admin = principal.is_admin();
+            let st =
+                tokio::task::spawn_blocking(move || rad.status_for_caller(Some(&rp_c), is_admin))
+                    .await
+                    .map_err(|e| {
+                        VecoError::Internal(format!("radicle status join error: {e}"))
+                    })??;
+            Ok(Json(serialize_radicle_status_for_caller(&st, is_admin)?).into_response())
+        }
         "mirrors" => {
             authorize(&state, &principal, "mirror:admin", &rp, None)?;
             let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
@@ -2830,8 +3772,231 @@ async fn repo_ops_get(
         "patches/conflicts" => {
             let id =
                 q.id.as_deref()
-                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
-            Ok(Json(crate::review::inspect_conflicts(&bare, id)?).into_response())
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?
+                    .to_string();
+            let bare_c = bare.clone();
+            let id_c = id.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::review::inspect_conflicts(&bare_c, &id_c)
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("conflicts join error: {e}")))??;
+            let mut val = serde_json::to_value(&report)?;
+            if let Some(rec) = state.store.get_repo_by_path(&rp)?
+                && let Ok(patch) = CobStore::get_patch(&bare, &id)
+            {
+                let sd = state.config.state_dir.clone();
+                let bare_c = bare.clone();
+                let base_b = patch.base_branch.clone();
+                let head_o = patch.head_oid.clone();
+                let _permit =
+                    state.revset_semaphore.acquire().await.map_err(|_| {
+                        VecoError::Internal("jj concurrency semaphore closed".into())
+                    })?;
+                if let Ok(Ok(Ok(mut jj_confs))) = tokio::time::timeout(
+                    crate::jj::DEFAULT_REVSET_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        let mut confs = crate::jj::inspect_merge_conflicts_jj(
+                            &sd, &bare_c, rec.uuid, &base_b, &head_o,
+                        )?;
+                        if confs.is_empty() {
+                            confs = crate::jj::inspect_commit_conflicts(
+                                &sd, &bare_c, rec.uuid, &head_o,
+                            )?;
+                        }
+                        Ok::<_, VecoError>(confs)
+                    }),
+                )
+                .await
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    if !jj_confs.is_empty() {
+                        obj.insert("has_conflicts".into(), serde_json::Value::Bool(true));
+                    }
+                    obj.insert(
+                        "jj_conflicts".into(),
+                        serde_json::to_value(std::mem::take(&mut jj_confs))?,
+                    );
+                }
+            }
+            Ok(Json(val).into_response())
+        }
+        "patches/interdiff" => {
+            let id =
+                q.id.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?
+                    .to_string();
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let from_rev = q.from_rev.clone().or_else(|| q.from.clone());
+            let to_rev = q.to_rev.clone().or_else(|| q.to.clone());
+            let _permit = state
+                .revset_semaphore
+                .acquire()
+                .await
+                .map_err(|_| VecoError::Internal("jj concurrency semaphore closed".into()))?;
+            let res = tokio::time::timeout(
+                crate::jj::DEFAULT_REVSET_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    crate::jj::patch_interdiff(
+                        &sd,
+                        &bare_c,
+                        rec.uuid,
+                        &id,
+                        from_rev.as_deref(),
+                        to_rev.as_deref(),
+                    )
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::Internal("jj interdiff timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("jj interdiff join error: {e}")))??;
+            Ok(Json(res).into_response())
+        }
+        "interdiff" => {
+            let from_base = q
+                .from_base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?from_base=".into()))?
+                .to_string();
+            let from_head = q
+                .from_head
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?from_head=".into()))?
+                .to_string();
+            let to_base = q
+                .to_base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?to_base=".into()))?
+                .to_string();
+            let to_head = q
+                .to_head
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?to_head=".into()))?
+                .to_string();
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let _permit = state
+                .revset_semaphore
+                .acquire()
+                .await
+                .map_err(|_| VecoError::Internal("jj concurrency semaphore closed".into()))?;
+            let res = tokio::time::timeout(
+                crate::jj::DEFAULT_REVSET_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    crate::jj::compute_interdiff(
+                        &sd, &bare_c, rec.uuid, &from_base, &from_head, &to_base, &to_head,
+                    )
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::Internal("jj interdiff timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("jj interdiff join error: {e}")))??;
+            Ok(Json(res).into_response())
+        }
+        "jj/evolog" => {
+            let spec = q
+                .change_id
+                .as_deref()
+                .or(q.rev.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?change_id=<id>".into()))?
+                .to_string();
+            let limit = q.limit.unwrap_or(50).clamp(1, 200);
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let _permit = state
+                .revset_semaphore
+                .acquire()
+                .await
+                .map_err(|_| VecoError::Internal("jj concurrency semaphore closed".into()))?;
+            let report = tokio::time::timeout(
+                crate::jj::DEFAULT_REVSET_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    crate::jj::get_evolog(&sd, &bare_c, rec.uuid, &spec, limit)
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::Internal("jj evolog timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("jj evolog join error: {e}")))??;
+            Ok(Json(report).into_response())
+        }
+        "jj/ops" => {
+            let limit = q.limit.unwrap_or(50).clamp(1, 200);
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let _permit = state
+                .revset_semaphore
+                .acquire()
+                .await
+                .map_err(|_| VecoError::Internal("jj concurrency semaphore closed".into()))?;
+            let ops = tokio::time::timeout(
+                crate::jj::DEFAULT_REVSET_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    crate::jj::list_ops(&sd, &bare_c, rec.uuid, limit)
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::Internal("jj ops timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("jj ops join error: {e}")))??;
+            Ok(Json(ops).into_response())
+        }
+        "jj/conflicts" => {
+            let rev = q
+                .rev
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("HEAD")
+                .to_string();
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let _permit = state
+                .revset_semaphore
+                .acquire()
+                .await
+                .map_err(|_| VecoError::Internal("jj concurrency semaphore closed".into()))?;
+            let confs = tokio::time::timeout(
+                crate::jj::DEFAULT_REVSET_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    crate::jj::inspect_commit_conflicts(&sd, &bare_c, rec.uuid, &rev)
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::Internal("jj conflicts timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("jj conflicts join error: {e}")))??;
+            Ok(Json(confs).into_response())
         }
         "evolution" => {
             let file = q
@@ -2964,12 +4129,39 @@ async fn repo_ops_get(
             )
             .into_response())
         }
-        "rad/availability" => Ok(Json(crate::integrations::radicle_availability(
-            &state.config,
-            &state.store,
-            &rp,
-        )?)
-        .into_response()),
+        "rad/availability" => {
+            let cfg = state.config.clone();
+            let store = state.store.clone();
+            let rp_c = rp.clone();
+            let avail = tokio::task::spawn_blocking(move || {
+                crate::integrations::radicle_availability(&cfg, &store, &rp_c)
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("radicle availability join error: {e}")))??;
+            Ok(Json(avail).into_response())
+        }
+        "rad/seeds" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let Some(rid) = rec.rid.or(rec.radicle.rid) else {
+                return Ok(Json(json!([])).into_response());
+            };
+            let rad = state.radicle.clone();
+            let seeds = tokio::task::spawn_blocking(move || rad.repo_seeds(&rid))
+                .await
+                .map_err(|e| VecoError::Internal(format!("radicle seeds join error: {e}")))??;
+            Ok(Json(seeds).into_response())
+        }
+        "rad/proposals" => {
+            let rad = state.radicle.clone();
+            let rp_c = rp.clone();
+            let proposals = tokio::task::spawn_blocking(move || rad.list_identity_proposals(&rp_c))
+                .await
+                .map_err(|e| VecoError::Internal(format!("radicle proposals join error: {e}")))??;
+            Ok(Json(proposals).into_response())
+        }
         "commands" => {
             let default_branch = state.store.get_repo_by_path(&rp)?.map(|r| r.default_branch);
             let branch = q
@@ -3114,25 +4306,71 @@ async fn repo_ops_post(
         }
         "release" => {
             authorize(&state, &principal, "release:write", &rp, None)?;
-            let rel = create_release(
+            let tag = str_field(&body, "tag")?;
+            let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
+            let prerelease = body
+                .get("prerelease")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut rel = create_release(
                 &bare,
-                &str_field(&body, "tag")?,
+                &tag,
                 body.get("target").and_then(Value::as_str).unwrap_or("HEAD"),
                 &str_field(&body, "title")?,
                 body.get("body").and_then(Value::as_str).unwrap_or(""),
                 &author,
             )?;
+            rel.draft = draft;
+            rel.prerelease = prerelease;
+            if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                let tag_key = rel.tag.clone();
+                let meta = crate::store::ReleaseMeta { draft, prerelease };
+                state.store.update_repo(rec.uuid, |r| {
+                    if meta.draft || meta.prerelease {
+                        r.release_meta.insert(tag_key, meta);
+                    } else {
+                        r.release_meta.remove(&tag_key);
+                    }
+                    Ok(())
+                })?;
+                spawn_jj_sync(&state, &rp, rec.uuid, &actor);
+            }
             Ok(Json(serde_json::to_value(rel)?))
         }
         "release/edit" => {
             authorize(&state, &principal, "release:write", &rp, None)?;
-            let rel = crate::git::write::edit_release(
+            let tag = str_field(&body, "tag")?;
+            let mut rel = crate::git::write::edit_release(
                 &bare,
-                &str_field(&body, "tag")?,
+                &tag,
                 &str_field(&body, "title")?,
                 body.get("body").and_then(Value::as_str).unwrap_or(""),
                 &author,
             )?;
+            let draft_opt = body.get("draft").and_then(Value::as_bool);
+            let pre_opt = body.get("prerelease").and_then(Value::as_bool);
+            if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                let tag_key = rel.tag.clone();
+                let updated = state.store.update_repo(rec.uuid, |r| {
+                    let mut meta = r.release_meta.get(&tag_key).cloned().unwrap_or_default();
+                    if let Some(d) = draft_opt {
+                        meta.draft = d;
+                    }
+                    if let Some(p) = pre_opt {
+                        meta.prerelease = p;
+                    }
+                    if meta.draft || meta.prerelease {
+                        r.release_meta.insert(tag_key.clone(), meta);
+                    } else {
+                        r.release_meta.remove(&tag_key);
+                    }
+                    Ok(())
+                })?;
+                let one = std::slice::from_mut(&mut rel);
+                crate::git::write::hydrate_release_links(one, &updated.release_links);
+                crate::git::write::hydrate_release_meta(one, &updated.release_meta);
+                spawn_jj_sync(&state, &rp, rec.uuid, &actor);
+            }
             Ok(Json(serde_json::to_value(rel)?))
         }
         "releases/links" => {
@@ -3287,6 +4525,22 @@ async fn repo_ops_post(
             publish_api_cob(&state, &rp, "issue", &issue.id, &raw_state, &actor);
             Ok(Json(serde_json::to_value(issue)?))
         }
+        "issues/react" => {
+            authorize(&state, &principal, "issue:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let target = CobStore::get_issue(&bare, &id)?;
+            scope.check_unlocked(target.locked)?;
+            let emoji = str_field(&body, "emoji")?;
+            let add = body.get("add").and_then(Value::as_bool).unwrap_or(true);
+            let comment_id = body
+                .get("comment_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let issue = CobStore::react_issue(&bare, &target.id, comment_id, &emoji, add, &author)?;
+            publish_api_cob(&state, &rp, "issue", &issue.id, "react", &actor);
+            Ok(Json(serde_json::to_value(issue)?))
+        }
         "patches" => {
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let rec = state
@@ -3295,26 +4549,69 @@ async fn repo_ops_post(
                 .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
             let milestone = scope.new_item_milestone(&body)?;
             let reviewers = str_vec_field(&body, "reviewers");
-            let mut patch = CobStore::create_patch(
-                &bare,
-                &NewPatchRequest {
-                    title: str_field(&body, "title")?,
-                    description: body
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    base_branch: body
-                        .get("base")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&rec.default_branch)
-                        .to_string(),
-                    head_branch: str_field(&body, "head")?,
-                    labels: str_vec_field(&body, "labels"),
-                    draft: body.get("draft").and_then(Value::as_bool).unwrap_or(false),
-                    author: author.clone(),
-                },
-            )?;
+            let base_branch = body
+                .get("base")
+                .or_else(|| body.get("base_branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.default_branch)
+                .to_string();
+            let head_branch = body
+                .get("head")
+                .or_else(|| body.get("head_branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing 'head' branch".into()))?
+                .to_string();
+            let description = body
+                .get("body")
+                .or_else(|| body.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let req = NewPatchRequest {
+                title: str_field(&body, "title")?,
+                description,
+                base_branch,
+                head_branch: head_branch.clone(),
+                labels: str_vec_field(&body, "labels"),
+                draft: body.get("draft").and_then(Value::as_bool).unwrap_or(false),
+                author: author.clone(),
+            };
+            let head_repo_spec = body
+                .get("head_repo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut patch = if let Some(fork_spec) = head_repo_spec {
+                let fork_rp = RepoPath::parse(fork_spec)?;
+                if fork_rp.canonical() == rp.canonical() {
+                    CobStore::create_patch(&bare, &req)?
+                } else {
+                    authorize(&state, &principal, "repo:read", &fork_rp, None)?;
+                    let fork_rec = state.store.get_repo_by_path(&fork_rp)?.ok_or_else(|| {
+                        VecoError::NotFound(format!("source fork not found: {fork_rp}"))
+                    })?;
+                    let fork_bare = fork_rp.bare_disk_path(&state.config.repos_dir);
+                    let fetched_oid = crate::review::fetch_fork_branch_into_repo(
+                        &bare,
+                        &fork_bare,
+                        &head_branch,
+                        &Uuid::new_v4().simple().to_string(),
+                    )?;
+                    CobStore::create_cross_fork_patch(
+                        &bare,
+                        &req,
+                        fork_rec.uuid,
+                        fork_rec.path,
+                        fetched_oid,
+                    )?
+                }
+            } else {
+                CobStore::create_patch(&bare, &req)?
+            };
             if milestone.is_some() {
                 patch = CobStore::set_patch_milestone(&bare, &patch.id, milestone, &author)?;
             }
@@ -3327,8 +4624,444 @@ async fn repo_ops_post(
                     &author,
                 )?;
             }
+            if let Ok(with_owners) =
+                crate::review::auto_request_codeowners(&state.store, &bare, &patch, &author)
+            {
+                patch = with_owners;
+            }
             publish_api_cob(&state, &rp, "patch", &patch.id, "create", &actor);
             Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/react" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let target = CobStore::get_patch(&bare, &id)?;
+            scope.check_unlocked(target.locked)?;
+            let emoji = str_field(&body, "emoji")?;
+            let add = body.get("add").and_then(Value::as_bool).unwrap_or(true);
+            let comment_id = body
+                .get("comment_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let patch = CobStore::react_patch(&bare, &target.id, comment_id, &emoji, add, &author)?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "react", &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/revert" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let patch = CobStore::get_patch(&bare, &id)?;
+            let revert_branch = crate::review::generate_revert_branch_name(&patch)?;
+            authorize(
+                &state,
+                &principal,
+                "ref:push",
+                &rp,
+                Some(&format!("refs/heads/{revert_branch}")),
+            )?;
+            let title = body
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
+            let bare_c = bare.clone();
+            let author_c = author.clone();
+            let branch_c = revert_branch.clone();
+            let revert_patch = tokio::task::spawn_blocking(move || {
+                crate::review::revert_merged_patch_on_branch(
+                    &bare_c,
+                    &patch,
+                    &branch_c,
+                    title.as_deref(),
+                    draft,
+                    &author_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("patch revert join error: {e}")))??;
+            publish_api_push(
+                &state,
+                &rp,
+                &actor,
+                &format!("refs/heads/{}", revert_patch.head_branch),
+                &revert_patch.head_oid,
+            );
+            publish_api_cob(&state, &rp, "patch", &revert_patch.id, "create", &actor);
+            Ok(Json(serde_json::to_value(revert_patch)?))
+        }
+        "commit/cherry-pick" => {
+            let rev = str_field(&body, "rev")?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let target_branch = body
+                .get("target_branch")
+                .or_else(|| body.get("branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.default_branch)
+                .to_string();
+            let dec = authorize(
+                &state,
+                &principal,
+                "ref:push",
+                &rp,
+                Some(&format!("refs/heads/{target_branch}")),
+            )?;
+            if dec.requirements.require_approvals > 0
+                || dec.requirements.require_ci
+                || dec.requirements.require_signed_commits
+                || dec.requirements.require_codeowners
+            {
+                return Err(VecoError::Forbidden(
+                    "cannot cherry-pick directly onto protected branch".into(),
+                )
+                .into());
+            }
+            let message = body
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let lint_pats: Vec<String> = dec
+                .requirements
+                .all_commit_message_regexes(state.config.limits.commit_message_regex.as_deref())
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+            let bare_c = bare.clone();
+            let target_c = target_branch.clone();
+            let author_c = author.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                if !lint_pats.is_empty() {
+                    let effective_subject = message
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|m| m.lines().next())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            crate::git::read::get_commit_detail(&bare_c, &rev)
+                                .map(|d| d.commit.subject)
+                                .unwrap_or_default()
+                        });
+                    enforce_commit_subject_regexes(&effective_subject, &lint_pats)?;
+                }
+                crate::git::write::cherry_pick_commit_in_bare_repo(
+                    &bare_c,
+                    &rev,
+                    &target_c,
+                    message.as_deref(),
+                    &author_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("cherry-pick join error: {e}")))??;
+            publish_api_push(
+                &state,
+                &rp,
+                &actor,
+                &format!("refs/heads/{}", res.branch),
+                &res.commit_oid,
+            );
+            Ok(Json(serde_json::to_value(res)?))
+        }
+        "commit/revert" => {
+            let rev = str_field(&body, "rev")?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let target_branch = body
+                .get("target_branch")
+                .or_else(|| body.get("branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.default_branch)
+                .to_string();
+            let dec = authorize(
+                &state,
+                &principal,
+                "ref:push",
+                &rp,
+                Some(&format!("refs/heads/{target_branch}")),
+            )?;
+            if dec.requirements.require_approvals > 0
+                || dec.requirements.require_ci
+                || dec.requirements.require_signed_commits
+                || dec.requirements.require_codeowners
+            {
+                return Err(VecoError::Forbidden(
+                    "cannot revert directly onto protected branch".into(),
+                )
+                .into());
+            }
+            let message = body
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let lint_pats: Vec<String> = dec
+                .requirements
+                .all_commit_message_regexes(state.config.limits.commit_message_regex.as_deref())
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+            let bare_c = bare.clone();
+            let target_c = target_branch.clone();
+            let author_c = author.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                if !lint_pats.is_empty() {
+                    let effective_subject = message
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|m| m.lines().next())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            let orig = crate::git::read::get_commit_detail(&bare_c, &rev)
+                                .map(|d| d.commit.subject)
+                                .unwrap_or_else(|_| "commit".to_string());
+                            format!("Revert \"{orig}\"")
+                        });
+                    enforce_commit_subject_regexes(&effective_subject, &lint_pats)?;
+                }
+                crate::git::write::revert_commit_in_bare_repo(
+                    &bare_c,
+                    &rev,
+                    &target_c,
+                    message.as_deref(),
+                    &author_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("commit revert join error: {e}")))??;
+            publish_api_push(
+                &state,
+                &rp,
+                &actor,
+                &format!("refs/heads/{}", res.branch),
+                &res.commit_oid,
+            );
+            Ok(Json(serde_json::to_value(res)?))
+        }
+        "commit-files" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let branch = body
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.default_branch)
+                .to_string();
+            let dec = authorize(
+                &state,
+                &principal,
+                "ref:push",
+                &rp,
+                Some(&format!("refs/heads/{branch}")),
+            )?;
+            if dec.requirements.require_approvals > 0
+                || dec.requirements.require_ci
+                || dec.requirements.require_signed_commits
+                || dec.requirements.require_codeowners
+            {
+                return Err(VecoError::Forbidden(
+                    "cannot commit files directly to protected branch".into(),
+                )
+                .into());
+            }
+            let message = body
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let expected_old_oid = body
+                .get("expected_old_oid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let raw_ops = body
+                .get("operations")
+                .and_then(Value::as_array)
+                .ok_or_else(|| VecoError::InvalidInput("missing 'operations' array".into()))?;
+            let lint_pats: Vec<String> = dec
+                .requirements
+                .all_commit_message_regexes(state.config.limits.commit_message_regex.as_deref())
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+            if !lint_pats.is_empty() {
+                let effective_subject = if message.trim().is_empty() {
+                    format!("Update {} file(s)", raw_ops.len())
+                } else {
+                    message.lines().next().unwrap_or("").trim().to_string()
+                };
+                enforce_commit_subject_regexes(&effective_subject, &lint_pats)?;
+            }
+            let mut ops = Vec::with_capacity(raw_ops.len());
+            for item in raw_ops {
+                let action = str_field(item, "action")?;
+                let path = str_field(item, "path")?;
+                let old_path = item
+                    .get("old_path")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let mode = item
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let content = match item.get("content").and_then(Value::as_str) {
+                    Some(raw_c) => {
+                        let enc = item
+                            .get("encoding")
+                            .and_then(Value::as_str)
+                            .unwrap_or("utf8")
+                            .trim();
+                        if enc.eq_ignore_ascii_case("base64") {
+                            let clean: String =
+                                raw_c.chars().filter(|c| !c.is_whitespace()).collect();
+                            Some(
+                                base64::Engine::decode(
+                                    &base64::engine::general_purpose::STANDARD,
+                                    clean,
+                                )
+                                .map_err(|e| {
+                                    VecoError::InvalidInput(format!("invalid base64: {e}"))
+                                })?,
+                            )
+                        } else if enc.eq_ignore_ascii_case("utf8")
+                            || enc.eq_ignore_ascii_case("utf-8")
+                        {
+                            Some(raw_c.as_bytes().to_vec())
+                        } else {
+                            return Err(VecoError::InvalidInput(format!(
+                                "unsupported encoding '{enc}' (expected 'utf8' or 'base64')"
+                            ))
+                            .into());
+                        }
+                    }
+                    None => None,
+                };
+                ops.push(crate::git::write::MultiFileOp {
+                    action,
+                    path,
+                    old_path,
+                    content,
+                    mode,
+                });
+            }
+            let bare_c = bare.clone();
+            let branch_c = branch.clone();
+            let author_c = author.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::git::write::write_files_in_bare_repo(
+                    &bare_c,
+                    &branch_c,
+                    &message,
+                    &ops,
+                    &author_c,
+                    expected_old_oid.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("commit-files join error: {e}")))??;
+            publish_api_push(
+                &state,
+                &rp,
+                &actor,
+                &format!("refs/heads/{}", res.branch),
+                &res.commit_oid,
+            );
+            Ok(Json(serde_json::to_value(res)?))
+        }
+        "attachments" => {
+            if matches!(principal, Principal::Anonymous) {
+                return Err(VecoError::Unauthorized(
+                    "authentication required to upload attachments".into(),
+                )
+                .into());
+            }
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            if rec.archived {
+                return Err(VecoError::Locked("repository is archived".into()).into());
+            }
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let engine = AclEngine::new(policy, state.store.clone());
+            let mut permitted_action: Option<&'static str> = None;
+            for act in ["issue:write", "patch:write", "wiki:write", "repo:write"] {
+                let dec = engine.evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: act.to_string(),
+                    path: rp.clone(),
+                    ref_name: None,
+                    repo: Some(rec.clone()),
+                })?;
+                if dec.allowed {
+                    permitted_action = Some(act);
+                    break;
+                }
+            }
+            if let Some(act) = permitted_action {
+                authorize(&state, &principal, act, &rp, None)?;
+            } else {
+                authorize(&state, &principal, "issue:write", &rp, None)?;
+            }
+            let raw_name = str_field(&body, "filename")?;
+            let safe_name = sanitize_attachment_filename(&raw_name)?;
+            let b64 = str_field(&body, "content_base64")?;
+            let clean_b64: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+            let bytes =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, clean_b64)
+                    .map_err(|e| {
+                        VecoError::InvalidInput(format!("invalid base64 attachment: {e}"))
+                    })?;
+            const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+            if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+                return Err(VecoError::InvalidInput(
+                    "attachment size must be between 1 byte and 10 MiB".into(),
+                )
+                .into());
+            }
+            let requested_ct = body
+                .get("content_type")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            let ct = resolve_safe_attachment_mime(&safe_name, requested_ct.as_deref())?;
+            let digest = {
+                use sha2::Digest as _;
+                hex::encode(sha2::Sha256::digest(&bytes))
+            };
+            let id = Uuid::new_v4();
+            let dir = state
+                .config
+                .state_dir
+                .join("attachments")
+                .join(rec.uuid.to_string());
+            std::fs::create_dir_all(&dir).map_err(VecoError::from)?;
+            let disk_path = dir.join(format!("{}-{safe_name}", id.simple()));
+            crate::store::write_atomic(&disk_path, &bytes, false)?;
+            let url = format!(
+                "/api/v1/veco/repo/{}/-/attachments/{id}/{safe_name}",
+                rec.path
+            );
+            Ok(Json(json!({
+                "id": id.to_string(),
+                "filename": safe_name,
+                "content_type": ct,
+                "size": bytes.len(),
+                "sha256": digest,
+                "url": url,
+            })))
         }
         "patches/review" => {
             authorize(&state, &principal, "patch:review", &rp, None)?;
@@ -3390,6 +5123,12 @@ async fn repo_ops_post(
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let id = str_field(&body, "id")?;
             let preview = CobStore::get_patch(&bare, &id)?;
+            if preview.head_repo_uuid.is_some() {
+                return Err(VecoError::Conflict(
+                    "cross-fork patches must be updated by pushing to their source fork".into(),
+                )
+                .into());
+            }
             let head = body
                 .get("head")
                 .and_then(Value::as_str)
@@ -3452,11 +5191,22 @@ async fn repo_ops_post(
                     )?;
                 }
             }
+            if dec.requirements.require_codeowners {
+                let co_eval =
+                    crate::review::evaluate_codeowners_for_patch(&state.store, &bare, &preview)?;
+                if !co_eval.satisfied {
+                    return Err(VecoError::Forbidden(format!(
+                        "CODEOWNERS approval required from: {}",
+                        co_eval.missing_owners.join(", ")
+                    ))
+                    .into());
+                }
+            }
             let delete_branch = body
                 .get("delete_branch")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if delete_branch {
+            if delete_branch && preview.head_repo_uuid.is_none() {
                 if preview.head_branch == rec.default_branch {
                     return Err(VecoError::Forbidden(
                         "cannot delete repository default branch during patch merge".into(),
@@ -3471,7 +5221,7 @@ async fn repo_ops_post(
                     Some(&format!("refs/heads/{}", preview.head_branch)),
                 )?;
             }
-            let (merged, res) = CobStore::merge_patch_with_options(
+            let (merged, res) = CobStore::merge_patch_with_store(
                 &bare,
                 &id,
                 strat,
@@ -3479,7 +5229,9 @@ async fn repo_ops_post(
                 dec.requirements,
                 rec.ci_statuses.clone(),
                 delete_branch,
+                Some(&state.store),
             )?;
+            let _ = crate::review::retarget_stack_children(&bare, &merged, &author);
             let _ =
                 crate::git::summary::refresh_repo_language_cache(&state.config, &state.store, &rec);
             publish_api_push(&state, &rp, &actor, &res.full_ref, &res.commit_oid);
@@ -3537,14 +5289,61 @@ async fn repo_ops_post(
                     .into());
                 }
             }
-            if body.get("private").and_then(Value::as_bool) == Some(true)
+            if let Some(new_priv) = body.get("private").and_then(Value::as_bool)
+                && new_priv != rec.private
                 && (rec.radicle.published || rec.radicle.rid.is_some() || rec.rid.is_some())
             {
-                let _ = state.radicle.unpublish(&rp);
+                let rad = state.radicle.clone();
+                let rp_unpub = rp.clone();
+                tokio::task::spawn_blocking(move || rad.unpublish(&rp_unpub))
+                    .await
+                    .map_err(|e| {
+                        VecoError::Internal(format!("radicle unpublish join error: {e}"))
+                    })??;
             }
+            let website_update = match body.get("website").and_then(Value::as_str) {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
+                        return Err(VecoError::InvalidInput(
+                            "repository website URL must be at most 512 printable characters"
+                                .into(),
+                        )
+                        .into());
+                    }
+                    if !trimmed.is_empty() {
+                        let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+                            VecoError::InvalidInput(format!("invalid repository website URL: {e}"))
+                        })?;
+                        if !matches!(parsed.scheme(), "http" | "https") {
+                            return Err(VecoError::InvalidInput(
+                                "repository website URL must use http or https".into(),
+                            )
+                            .into());
+                        }
+                        if parsed.host_str().is_none() {
+                            return Err(VecoError::InvalidInput(
+                                "repository website URL missing host".into(),
+                            )
+                            .into());
+                        }
+                        if !parsed.username().is_empty() || parsed.password().is_some() {
+                            return Err(VecoError::InvalidInput(
+                                "repository website URL must not contain userinfo".into(),
+                            )
+                            .into());
+                        }
+                    }
+                    Some(trimmed.to_string())
+                }
+                None => None,
+            };
             let updated = state.store.update_repo(rec.uuid, |r| {
                 if let Some(desc) = body.get("description").and_then(Value::as_str) {
                     r.description = desc.to_string();
+                }
+                if let Some(ref site) = website_update {
+                    r.website = site.clone();
                 }
                 if let Some(priv_flag) = body.get("private").and_then(Value::as_bool) {
                     r.private = priv_flag;
@@ -3565,6 +5364,17 @@ async fn repo_ops_post(
                 }
                 Ok(())
             })?;
+            if updated.radicle.published
+                && (!updated.private
+                    || (state.config.radicle.allow_private_publish
+                        && updated.radicle.private_federation))
+                && (body.get("description").is_some() || new_default_branch.is_some())
+            {
+                let rad = state.radicle.clone();
+                let rp_meta = rp.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || rad.sync_project_metadata(&rp_meta)).await;
+            }
             let sanitized = sanitize_repo_record(&state, &principal, &rp, updated)?;
             Ok(Json(serde_json::to_value(sanitized)?))
         }
@@ -3641,24 +5451,116 @@ async fn repo_ops_post(
         }
         "rad/publish" => {
             authorize(&state, &principal, "radicle:admin", &rp, None)?;
-            Ok(Json(serde_json::to_value(state.radicle.publish(&rp)?)?))
+            let scope =
+                crate::radicle::sync::parse_rad_scope(body.get("scope").and_then(Value::as_str))?;
+            let rad = state.radicle.clone();
+            let rp_c = rp.clone();
+            let rec = tokio::task::spawn_blocking(move || rad.publish_with_scope(&rp_c, scope))
+                .await
+                .map_err(|e| VecoError::Internal(format!("radicle publish join error: {e}")))??;
+            Ok(Json(serde_json::to_value(rec)?))
         }
         "rad/unpublish" => {
             authorize(&state, &principal, "radicle:admin", &rp, None)?;
-            Ok(Json(serde_json::to_value(state.radicle.unpublish(&rp)?)?))
+            let rad = state.radicle.clone();
+            let rp_c = rp.clone();
+            let rec = tokio::task::spawn_blocking(move || rad.unpublish(&rp_c))
+                .await
+                .map_err(|e| VecoError::Internal(format!("radicle unpublish join error: {e}")))??;
+            Ok(Json(serde_json::to_value(rec)?))
         }
         "rad/sync" => {
             authorize(&state, &principal, "radicle:admin", &rp, None)?;
-            Ok(Json(serde_json::to_value(state.radicle.sync(&rp)?)?))
+            let scope =
+                crate::radicle::sync::parse_rad_scope(body.get("scope").and_then(Value::as_str))?;
+            let confirm = body
+                .get("confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let rad = state.radicle.clone();
+            let rp_c = rp.clone();
+            let report =
+                tokio::task::spawn_blocking(move || rad.sync_with_options(&rp_c, scope, confirm))
+                    .await
+                    .map_err(|e| VecoError::Internal(format!("radicle sync join error: {e}")))??;
+            Ok(Json(serde_json::to_value(report)?))
         }
         "rad/delegates" => {
             authorize(&state, &principal, "radicle:admin", &rp, None)?;
-            let delegates = state.radicle.update_delegates(
-                &rp,
-                body.get("add").and_then(Value::as_str),
-                body.get("remove").and_then(Value::as_str),
-            )?;
+            let add = body
+                .get("add")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let remove = body
+                .get("remove")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let (add, remove) = if add.is_none() && remove.is_none() {
+                match (
+                    body.get("action").and_then(Value::as_str),
+                    body.get("did").and_then(Value::as_str),
+                ) {
+                    (Some("remove" | "rm" | "delete"), Some(d)) => (None, Some(d.to_string())),
+                    (_, Some(d)) => (Some(d.to_string()), None),
+                    _ => (None, None),
+                }
+            } else {
+                (add, remove)
+            };
+            let rad = state.radicle.clone();
+            let rp_c = rp.clone();
+            let delegates = tokio::task::spawn_blocking(move || {
+                rad.update_delegates(&rp_c, add.as_deref(), remove.as_deref())
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("radicle delegates join error: {e}")))??;
             Ok(Json(serde_json::to_value(delegates)?))
+        }
+        "rad/threshold" => {
+            authorize(&state, &principal, "radicle:admin", &rp, None)?;
+            let threshold = body
+                .get("threshold")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| VecoError::InvalidInput("missing integer 'threshold'".into()))?
+                as usize;
+            let rad = state.radicle.clone();
+            let rp_c = rp.clone();
+            let res = tokio::task::spawn_blocking(move || rad.update_threshold(&rp_c, threshold))
+                .await
+                .map_err(|e| VecoError::Internal(format!("radicle threshold join error: {e}")))??;
+            Ok(Json(res))
+        }
+        "rad/proposals" => {
+            authorize(&state, &principal, "radicle:admin", &rp, None)?;
+            let revision_id = str_field(&body, "revision_id")?;
+            let action = str_field(&body, "action")?;
+            let rad = state.radicle.clone();
+            let rp_c = rp.clone();
+            let prop = tokio::task::spawn_blocking(move || {
+                rad.act_identity_proposal(&rp_c, &revision_id, &action)
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("radicle proposal join error: {e}")))??;
+            Ok(Json(serde_json::to_value(prop)?))
+        }
+        "rad/allow" => {
+            authorize(&state, &principal, "radicle:admin", &rp, None)?;
+            let add = body
+                .get("add")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let remove = body
+                .get("remove")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let rad = state.radicle.clone();
+            let rp_c = rp.clone();
+            let allow = tokio::task::spawn_blocking(move || {
+                rad.update_private_allow(&rp_c, add.as_deref(), remove.as_deref())
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("radicle allow join error: {e}")))??;
+            Ok(Json(serde_json::to_value(allow)?))
         }
         "webhooks" => {
             authorize(&state, &principal, "webhook:admin", &rp, None)?;
@@ -3740,23 +5642,253 @@ async fn repo_ops_post(
             let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
             Ok(Json(serde_json::to_value(eng.sync_repo(&rp)?)?))
         }
+        "collaborators" => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let username = str_field(&body, "username")?;
+            let username = username.trim();
+            if username.is_empty() {
+                return Err(VecoError::InvalidInput("username is required".into()).into());
+            }
+            if state.store.get_user(username)?.is_none() {
+                return Err(VecoError::NotFound(format!("user not found: {username}")).into());
+            }
+            let perm = body
+                .get("permission")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "write".to_string());
+            let actions = collaborator_actions(&perm)?;
+            let canonical = rec.path;
+            let rule_id = format!("collab:{canonical}:{}", username.to_ascii_lowercase());
+            Policy::mutate_locked(
+                &state.config.state_dir,
+                &state.config.policy_path(),
+                |policy| {
+                    policy.rules.retain(|r| r.id != rule_id);
+                    policy.rules.push(PolicyRule {
+                        id: rule_id.clone(),
+                        principals: vec![format!("user:{username}")],
+                        paths: vec![canonical],
+                        refs: Vec::new(),
+                        actions,
+                        effect: Effect::Allow,
+                        bypass: Vec::new(),
+                        require_approvals: None,
+                        require_ci: None,
+                        require_signed_commits: None,
+                        require_codeowners: None,
+                        commit_message_regex: None,
+                    });
+                    Ok(())
+                },
+            )?;
+            Ok(Json(json!({
+                "username": username,
+                "permission": perm,
+                "rule_id": rule_id,
+            })))
+        }
+        "branch-protections" => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let raw_pattern = body
+                .get("branch_pattern")
+                .or_else(|| body.get("pattern"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("branch_pattern is required".into()))?;
+            let pattern = raw_pattern
+                .strip_prefix("refs/heads/")
+                .unwrap_or(raw_pattern);
+            let block_force_push = body
+                .get("block_force_push")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let require_approvals_raw = body
+                .get("require_approvals")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let require_approvals = u32::try_from(require_approvals_raw)
+                .map_err(|_| VecoError::InvalidInput("require_approvals out of range".into()))?;
+            if require_approvals > 100 {
+                return Err(VecoError::InvalidInput(
+                    "require_approvals must be at most 100".into(),
+                )
+                .into());
+            }
+            let require_ci = body
+                .get("require_ci")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let require_signed_commits = body
+                .get("require_signed_commits")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let require_codeowners = body
+                .get("require_codeowners")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let commit_message_regex = body
+                .get("commit_message_regex")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref pat) = commit_message_regex {
+                regex::Regex::new(pat).map_err(|e| {
+                    VecoError::InvalidInput(format!("invalid commit_message_regex '{pat}': {e}"))
+                })?;
+            }
+            if !block_force_push
+                && require_approvals == 0
+                && !require_ci
+                && !require_signed_commits
+                && !require_codeowners
+                && commit_message_regex.is_none()
+            {
+                return Err(VecoError::InvalidInput(
+                    "branch protection must enable at least one enforcement option".into(),
+                )
+                .into());
+            }
+            let ref_glob = if raw_pattern.starts_with("refs/") {
+                raw_pattern.to_string()
+            } else {
+                format!("refs/heads/{pattern}")
+            };
+            let canonical = rec.path;
+            let slug = sanitize_protection_slug(pattern)?;
+            let id = format!("protect:{canonical}:{slug}");
+            let deny_id = format!("protect-deny:{canonical}:{slug}");
+            let req_id = format!("protect-req:{canonical}:{slug}");
+            let regex_for_rule = commit_message_regex.clone();
+            Policy::mutate_locked(
+                &state.config.state_dir,
+                &state.config.policy_path(),
+                |policy| {
+                    policy.rules.retain(|r| r.id != deny_id && r.id != req_id);
+                    if block_force_push {
+                        policy.rules.push(PolicyRule {
+                            id: deny_id,
+                            principals: vec!["*".to_string()],
+                            paths: vec![canonical.clone()],
+                            refs: vec![ref_glob.clone()],
+                            actions: vec!["ref:force-push".to_string(), "ref:delete".to_string()],
+                            effect: Effect::Deny,
+                            bypass: vec!["@admins".to_string()],
+                            require_approvals: None,
+                            require_ci: None,
+                            require_signed_commits: None,
+                            require_codeowners: None,
+                            commit_message_regex: None,
+                        });
+                    }
+                    if require_approvals > 0
+                        || require_ci
+                        || require_signed_commits
+                        || require_codeowners
+                        || regex_for_rule.is_some()
+                    {
+                        policy.rules.push(PolicyRule {
+                            id: req_id,
+                            principals: vec!["*".to_string()],
+                            paths: vec![canonical],
+                            refs: vec![ref_glob],
+                            actions: vec![
+                                "ref:push".to_string(),
+                                "ref:force-push".to_string(),
+                                "patch:merge".to_string(),
+                            ],
+                            effect: Effect::Allow,
+                            bypass: Vec::new(),
+                            require_approvals: (require_approvals > 0).then_some(require_approvals),
+                            require_ci: require_ci.then_some(true),
+                            require_signed_commits: require_signed_commits.then_some(true),
+                            require_codeowners: require_codeowners.then_some(true),
+                            commit_message_regex: regex_for_rule,
+                        });
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(Json(json!({
+                "id": id,
+                "branch_pattern": pattern,
+                "block_force_push": block_force_push,
+                "require_approvals": require_approvals,
+                "require_ci": require_ci,
+                "require_signed_commits": require_signed_commits,
+                "require_codeowners": require_codeowners,
+                "commit_message_regex": commit_message_regex,
+            })))
+        }
         "ci/trigger" => {
             authorize(&state, &principal, "repo:write", &rp, None)?;
+            let rec = state.store.get_repo_by_path(&rp)?;
+            let default_ref = rec
+                .as_ref()
+                .map(|r| format!("refs/heads/{}", r.default_branch))
+                .unwrap_or_else(|| "refs/heads/main".to_string());
+            let raw_ref = body
+                .get("ref_name")
+                .or_else(|| body.get("ref"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let gix_repo = crate::git::read::open_gix(&bare)?;
+            let (ref_name, resolved_oid) = match raw_ref {
+                None | Some("HEAD") => {
+                    let oid = crate::git::read::resolve_commit_oid(&gix_repo, Some(&default_ref))?;
+                    (default_ref, oid)
+                }
+                Some(r) if r.starts_with("refs/") => {
+                    let oid = crate::git::read::resolve_commit_oid(&gix_repo, Some(r))?;
+                    (r.to_string(), oid)
+                }
+                Some(r) => {
+                    let head_ref = format!("refs/heads/{r}");
+                    if let Some(oid) =
+                        crate::git::read::resolve_commit_oid(&gix_repo, Some(&head_ref))?
+                    {
+                        (head_ref, Some(oid))
+                    } else {
+                        let tag_ref = format!("refs/tags/{r}");
+                        if let Some(oid) =
+                            crate::git::read::resolve_commit_oid(&gix_repo, Some(&tag_ref))?
+                        {
+                            (tag_ref, Some(oid))
+                        } else {
+                            (head_ref, None)
+                        }
+                    }
+                }
+            };
+            let commit = match body
+                .get("commit")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(c) => c.to_string(),
+                None => resolved_oid
+                    .ok_or_else(|| VecoError::NotFound(format!("ref not found: {ref_name}")))?
+                    .to_string(),
+            };
             let eng = crate::ci::CiEngine::new(
                 state.config.clone(),
                 state.store.clone(),
                 state.bus.clone(),
             );
-            let report = eng
-                .trigger(
-                    &rp,
-                    &str_field(&body, "commit")?,
-                    body.get("ref_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("refs/heads/main"),
-                    &actor,
-                )
-                .await?;
+            let report = eng.trigger(&rp, &commit, &ref_name, &actor).await?;
             Ok(Json(serde_json::to_value(report)?))
         }
         "ci/status" => {
@@ -3835,6 +5967,351 @@ async fn repo_ops_post(
             )?;
             publish_api_cob(&state, &rp, "patch", &patch.id, "stack", &actor);
             Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/stack/sync" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let base_branch = body
+                .get("base_branch")
+                .or_else(|| body.get("base"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.default_branch)
+                .to_string();
+            let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
+            let branches_filter: Option<Vec<String>> = body
+                .get("branches")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let author_c = author.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::review::sync_patch_stack(
+                    &sd,
+                    &bare_c,
+                    rec.uuid,
+                    &base_branch,
+                    draft,
+                    branches_filter.as_deref(),
+                    &author_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("stack sync join error: {e}")))??;
+            for p in &report.created {
+                publish_api_cob(&state, &rp, "patch", &p.id, "create", &actor);
+            }
+            Ok(Json(serde_json::to_value(report)?))
+        }
+        "patches/stack/restack" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let target = body
+                .get("stack_id")
+                .or_else(|| body.get("patch_id"))
+                .or_else(|| body.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("stack_id or patch_id is required".into()))?
+                .to_string();
+            let preview_all = CobStore::list_patches(&bare, None)?;
+            let anchor = preview_all
+                .iter()
+                .find(|p| p.stack_id.as_deref() == Some(target.as_str()))
+                .cloned()
+                .or_else(|| CobStore::get_patch(&bare, &target).ok())
+                .ok_or_else(|| {
+                    VecoError::NotFound(format!("stack or patch not found: {target}"))
+                })?;
+            let preview_stack =
+                crate::review::build_patch_stack(&bare, Some(&anchor.id), None, &[])?;
+            if preview_stack.has_cycle {
+                return Err(VecoError::Conflict(
+                    "cannot restack patch stack containing a dependency cycle".into(),
+                )
+                .into());
+            }
+            for node in &preview_stack.nodes {
+                if matches!(node.state, PatchState::Open | PatchState::Draft) {
+                    if node.head_branch == rec.default_branch
+                        || node.head_branch == node.base_branch
+                    {
+                        return Err(VecoError::Forbidden(format!(
+                            "cannot force-rebase protected or default branch '{}'",
+                            node.head_branch
+                        ))
+                        .into());
+                    }
+                    authorize(
+                        &state,
+                        &principal,
+                        "ref:force-push",
+                        &rp,
+                        Some(&format!("refs/heads/{}", node.head_branch)),
+                    )?;
+                }
+            }
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let author_c = author.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::review::restack_patch_stack(&sd, &bare_c, rec.uuid, &target, &author_c)
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("stack restack join error: {e}")))??;
+            for item in &report.restacked {
+                publish_api_cob(&state, &rp, "patch", &item.patch_id, "synchronize", &actor);
+                if item.new_head_oid != item.old_head_oid {
+                    publish_api_push(
+                        &state,
+                        &rp,
+                        &actor,
+                        &format!("refs/heads/{}", item.head_branch),
+                        &item.new_head_oid,
+                    );
+                }
+            }
+            Ok(Json(serde_json::to_value(report)?))
+        }
+        "patches/stack/merge" => {
+            authorize(&state, &principal, "repo:read", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let target = body
+                .get("stack_id")
+                .or_else(|| body.get("patch_id"))
+                .or_else(|| body.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("stack_id or patch_id is required".into()))?
+                .to_string();
+            let strat = MergeStrategy::parse(
+                body.get("strategy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rebase"),
+            )?;
+            let delete_branches = body
+                .get("delete_branches")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let preview_all = CobStore::list_patches(&bare, None)?;
+            let anchor = preview_all
+                .iter()
+                .find(|p| p.stack_id.as_deref() == Some(target.as_str()))
+                .cloned()
+                .or_else(|| CobStore::get_patch(&bare, &target).ok())
+                .ok_or_else(|| {
+                    VecoError::NotFound(format!("stack or patch not found: {target}"))
+                })?;
+            let preview_stack =
+                crate::review::build_patch_stack(&bare, Some(&anchor.id), None, &[])?;
+            if preview_stack.has_cycle {
+                return Err(VecoError::Conflict(
+                    "cannot merge patch stack containing a dependency cycle".into(),
+                )
+                .into());
+            }
+            let mut target_branches: std::collections::BTreeSet<String> = preview_stack
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.state, PatchState::Open | PatchState::Draft))
+                .map(|n| n.base_branch.clone())
+                .collect();
+            if target_branches.is_empty() {
+                target_branches.insert(rec.default_branch.clone());
+            }
+            let mut reqs_by_branch = std::collections::BTreeMap::new();
+            for br in &target_branches {
+                let dec = authorize(
+                    &state,
+                    &principal,
+                    "patch:merge",
+                    &rp,
+                    Some(&format!("refs/heads/{br}")),
+                )?;
+                reqs_by_branch.insert(br.clone(), dec.requirements);
+            }
+            let mut restack_allowed = std::collections::BTreeSet::new();
+            for node in &preview_stack.nodes {
+                if matches!(node.state, PatchState::Open | PatchState::Draft)
+                    && node.head_branch != rec.default_branch
+                    && authorize(
+                        &state,
+                        &principal,
+                        "ref:force-push",
+                        &rp,
+                        Some(&format!("refs/heads/{}", node.head_branch)),
+                    )
+                    .is_ok()
+                {
+                    restack_allowed.insert(node.head_branch.clone());
+                }
+            }
+            if delete_branches {
+                for node in &preview_stack.nodes {
+                    if node.head_branch == rec.default_branch {
+                        return Err(VecoError::Forbidden(
+                            "cannot delete repository default branch during stack merge".into(),
+                        )
+                        .into());
+                    }
+                    authorize(
+                        &state,
+                        &principal,
+                        "ref:delete",
+                        &rp,
+                        Some(&format!("refs/heads/{}", node.head_branch)),
+                    )?;
+                }
+            }
+            let gix_repo = crate::git::read::open_gix(&bare)?;
+            for node in &preview_stack.nodes {
+                if matches!(node.state, PatchState::Open | PatchState::Draft) {
+                    if reqs_by_branch
+                        .get(&node.base_branch)
+                        .is_some_and(|r| r.require_signed_commits)
+                        && let Some(base_oid) = crate::git::write::resolve_exact_ref(
+                            &gix_repo,
+                            &format!("refs/heads/{}", node.base_branch),
+                        )?
+                    {
+                        crate::git::merge::verify_range_signatures(
+                            &bare,
+                            &base_oid,
+                            &node.head_oid,
+                            &state.store,
+                        )?;
+                    }
+                    if reqs_by_branch
+                        .get(&node.base_branch)
+                        .is_some_and(|r| r.require_codeowners)
+                        && let Ok(patch_full) = CobStore::get_patch(&bare, &node.patch_id)
+                    {
+                        let co_eval = crate::review::evaluate_codeowners_for_patch(
+                            &state.store,
+                            &bare,
+                            &patch_full,
+                        )?;
+                        if !co_eval.satisfied {
+                            return Err(VecoError::Forbidden(format!(
+                                "patch !{} requires CODEOWNERS approval from: {}",
+                                node.number,
+                                co_eval.missing_owners.join(", ")
+                            ))
+                            .into());
+                        }
+                    }
+                }
+            }
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let author_c = author.clone();
+            let ci_statuses = rec.ci_statuses.clone();
+            let default_br = rec.default_branch.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::review::merge_patch_stack(
+                    &sd,
+                    &bare_c,
+                    rec.uuid,
+                    &target,
+                    strat,
+                    delete_branches,
+                    &ci_statuses,
+                    &reqs_by_branch,
+                    &default_br,
+                    &restack_allowed,
+                    &author_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("stack merge join error: {e}")))??;
+            for item in &report.merged {
+                publish_api_cob(&state, &rp, "patch", &item.patch_id, "merge", &actor);
+                if let Ok(p) = CobStore::get_patch(&bare, &item.patch_id) {
+                    publish_api_push(
+                        &state,
+                        &rp,
+                        &actor,
+                        &format!("refs/heads/{}", p.base_branch),
+                        &item.commit_oid,
+                    );
+                }
+            }
+            Ok(Json(serde_json::to_value(report)?))
+        }
+        "jj/undo" => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let dry_run = body
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if rec.archived && !dry_run {
+                return Err(
+                    VecoError::Forbidden("repository is archived and read-only".into()).into(),
+                );
+            }
+            let op_id = body
+                .get("op_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let actor_c = actor.clone();
+            let email_c = author.email.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::jj::undo_op(
+                    &sd,
+                    &bare_c,
+                    rec.uuid,
+                    op_id.as_deref(),
+                    dry_run,
+                    &actor_c,
+                    &email_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("jj undo join error: {e}")))??;
+            if !dry_run {
+                for delta in &report.bookmark_changes {
+                    let oid = delta
+                        .to_oid
+                        .as_deref()
+                        .unwrap_or("0000000000000000000000000000000000000000");
+                    publish_api_push(
+                        &state,
+                        &rp,
+                        &actor,
+                        &format!("refs/heads/{}", delta.name),
+                        oid,
+                    );
+                }
+            }
+            Ok(Json(serde_json::to_value(report)?))
         }
         "patches/reviewers" => {
             authorize(&state, &principal, "patch:write", &rp, None)?;
@@ -4002,11 +6479,18 @@ async fn repo_ops_post(
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let id = str_field(&body, "id")?;
             let patch = CobStore::get_patch(&bare, &id)?;
+            if patch.head_repo_uuid.is_some() {
+                return Err(VecoError::Conflict(
+                    "cannot apply suggestion directly to a cross-fork patch".into(),
+                )
+                .into());
+            }
             let head = format!("refs/heads/{}", patch.head_branch);
             let decision = authorize(&state, &principal, "ref:push", &rp, Some(&head))?;
             if decision.requirements.require_approvals > 0
                 || decision.requirements.require_ci
                 || decision.requirements.require_signed_commits
+                || decision.requirements.require_codeowners
             {
                 return Err(
                     VecoError::Forbidden("cannot edit protected branch directly".into()).into(),
@@ -4034,11 +6518,18 @@ async fn repo_ops_post(
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let id = str_field(&body, "id")?;
             let patch = CobStore::get_patch(&bare, &id)?;
+            if patch.head_repo_uuid.is_some() {
+                return Err(VecoError::Conflict(
+                    "cross-fork patch conflicts must be resolved in the source fork".into(),
+                )
+                .into());
+            }
             let head = format!("refs/heads/{}", patch.head_branch);
             let decision = authorize(&state, &principal, "ref:push", &rp, Some(&head))?;
             if decision.requirements.require_approvals > 0
                 || decision.requirements.require_ci
                 || decision.requirements.require_signed_commits
+                || decision.requirements.require_codeowners
             {
                 return Err(
                     VecoError::Forbidden("cannot edit protected branch directly".into()).into(),
@@ -4285,6 +6776,9 @@ async fn repo_ops_delete(
                 Some(&format!("refs/heads/{name}")),
             )?;
             delete_branch(&bare, name)?;
+            if let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) {
+                spawn_jj_sync(&state, &rp, rec.uuid, &actor);
+            }
             Ok(Json(json!({ "deleted": name })))
         }
         "tag" => {
@@ -4300,6 +6794,14 @@ async fn repo_ops_delete(
                 Some(&format!("refs/tags/{name}")),
             )?;
             delete_tag(&bare, name)?;
+            if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                state.store.update_repo(rec.uuid, |r| {
+                    r.release_links.retain(|l| l.tag != name);
+                    r.release_meta.remove(name);
+                    Ok(())
+                })?;
+                spawn_jj_sync(&state, &rp, rec.uuid, &actor);
+            }
             Ok(Json(json!({ "deleted": name })))
         }
         "release" => {
@@ -4310,10 +6812,12 @@ async fn repo_ops_delete(
             authorize(&state, &principal, "release:write", &rp, None)?;
             delete_release(&bare, tag)?;
             if let Some(rec) = state.store.get_repo_by_path(&rp)? {
-                let _ = state.store.update_repo(rec.uuid, |r| {
+                state.store.update_repo(rec.uuid, |r| {
                     r.release_links.retain(|l| l.tag != tag);
+                    r.release_meta.remove(tag);
                     Ok(())
-                });
+                })?;
+                spawn_jj_sync(&state, &rp, rec.uuid, &actor);
             }
             Ok(Json(json!({ "deleted": tag })))
         }
@@ -4402,6 +6906,84 @@ async fn repo_ops_delete(
             let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
             Ok(Json(serde_json::to_value(eng.remove_mirror(&rp, id)?)?))
         }
+        other if other == "collaborators" || other.starts_with("collaborators/") => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let username = other
+                .strip_prefix("collaborators/")
+                .filter(|s| !s.is_empty())
+                .or(q.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing collaborator username".into()))?;
+            let canonical = rec.path;
+            let rule_id = format!("collab:{canonical}:{}", username.to_ascii_lowercase());
+            Policy::mutate_locked(
+                &state.config.state_dir,
+                &state.config.policy_path(),
+                |policy| {
+                    let before = policy.rules.len();
+                    policy.rules.retain(|r| r.id != rule_id);
+                    if policy.rules.len() == before {
+                        return Err(VecoError::NotFound(format!(
+                            "collaborator not found: {username}"
+                        )));
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(Json(json!({ "username": username, "deleted": true })))
+        }
+        other if other == "branch-protections" || other.starts_with("branch-protections/") => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let raw_id = other
+                .strip_prefix("branch-protections/")
+                .filter(|s| !s.is_empty())
+                .or(q.id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing branch protection id".into()))?;
+            let canonical = rec.path;
+            let prefix = format!("protect:{canonical}:");
+            let slug = raw_id
+                .strip_prefix(&prefix)
+                .or_else(|| {
+                    if !raw_id.contains(':') {
+                        Some(raw_id)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    VecoError::NotFound(format!("branch protection not found: {raw_id}"))
+                })?;
+            let deny_id = format!("protect-deny:{canonical}:{slug}");
+            let req_id = format!("protect-req:{canonical}:{slug}");
+            Policy::mutate_locked(
+                &state.config.state_dir,
+                &state.config.policy_path(),
+                |policy| {
+                    let before = policy.rules.len();
+                    policy.rules.retain(|r| r.id != deny_id && r.id != req_id);
+                    if policy.rules.len() == before {
+                        return Err(VecoError::NotFound(format!(
+                            "branch protection not found: {raw_id}"
+                        )));
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(Json(
+                json!({ "id": format!("{prefix}{slug}"), "deleted": true }),
+            ))
+        }
         other => {
             let scope = Scope {
                 state: &state,
@@ -4415,6 +6997,394 @@ async fn repo_ops_delete(
     }
 }
 
+fn require_mirror_namespace_auth(principal: &Principal, is_org: bool) -> Result<()> {
+    match principal {
+        Principal::Anonymous => Err(VecoError::Unauthorized("authentication required".into())),
+        Principal::DeployKey { .. } | Principal::Service { .. } => Err(VecoError::Forbidden(
+            "only user principals can update mirror namespaces".into(),
+        )),
+        Principal::User {
+            is_admin,
+            token_scopes,
+            repo_grants,
+            ..
+        } => {
+            if *is_admin {
+                return Ok(());
+            }
+            if repo_grants.as_ref().is_some_and(|g| !g.is_empty()) {
+                return Err(VecoError::Forbidden(
+                    "repository-scoped tokens cannot update mirror namespaces".into(),
+                ));
+            }
+            if let Some(scopes) = token_scopes {
+                let allowed = if is_org {
+                    scopes.iter().any(|s| {
+                        matches!(
+                            s,
+                            TokenScope::Admin | TokenScope::MirrorAdmin | TokenScope::OrgAdmin
+                        )
+                    })
+                } else {
+                    scopes.iter().any(|s| {
+                        matches!(
+                            s,
+                            TokenScope::Admin | TokenScope::MirrorAdmin | TokenScope::Write
+                        )
+                    })
+                };
+                if !allowed {
+                    return Err(VecoError::Forbidden(
+                        "token lacks scope to update mirror namespace".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn set_mirror_namespace_handler(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(owner): Path<String>,
+    Json(body): Json<Value>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    let ns_raw = body
+        .get("namespace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if ns_raw.len() > 256 || ns_raw.chars().any(|c| c.is_control()) {
+        return Err(VecoError::InvalidInput(
+            "mirror namespace must be at most 256 printable characters".into(),
+        )
+        .into());
+    }
+    let ns_opt = (!ns_raw.is_empty()).then(|| ns_raw.to_string());
+    if state.store.get_user(&owner)?.is_some() {
+        require_mirror_namespace_auth(&caller, false)?;
+        require_self_or_admin(&caller, &owner)?;
+        let updated = state.store.update_user(&owner, |u| {
+            u.mirror_namespace = ns_opt.clone();
+            Ok(())
+        })?;
+        return Ok(Json(json!({
+            "owner": owner,
+            "kind": "user",
+            "namespace": updated.mirror_namespace,
+        })));
+    }
+    if let Some(org) = state.store.get_org(&owner)? {
+        require_mirror_namespace_auth(&caller, true)?;
+        let is_org_owner = caller.is_admin()
+            || caller.username().is_some_and(|u| {
+                org.members.iter().any(|m| {
+                    m.username.eq_ignore_ascii_case(u) && m.role == crate::store::OrgRole::Owner
+                })
+            });
+        if !is_org_owner {
+            return Err(VecoError::Forbidden(format!(
+                "only organization owners or admins can update mirror namespace for '{owner}'"
+            ))
+            .into());
+        }
+        let updated = state.store.set_org_mirror_namespace(&owner, ns_opt)?;
+        return Ok(Json(json!({
+            "owner": owner,
+            "kind": "org",
+            "namespace": updated.mirror_namespace,
+        })));
+    }
+    Err(VecoError::NotFound(format!("owner not found: {owner}")).into())
+}
+
+fn collaborator_actions(permission: &str) -> Result<Vec<String>> {
+    match permission {
+        "read" => Ok(vec![
+            "repo:read".into(),
+            "issue:read".into(),
+            "patch:read".into(),
+            "release:read".into(),
+        ]),
+        "write" => Ok(vec![
+            "repo:read".into(),
+            "repo:write".into(),
+            "ref:push".into(),
+            "tag:create".into(),
+            "issue:*".into(),
+            "patch:*".into(),
+            "release:read".into(),
+            "wiki:write".into(),
+        ]),
+        "admin" => Ok(vec![
+            "repo:*".into(),
+            "ref:*".into(),
+            "tag:*".into(),
+            "issue:*".into(),
+            "patch:*".into(),
+            "release:*".into(),
+            "webhook:*".into(),
+            "mirror:admin".into(),
+            "radicle:admin".into(),
+            "wiki:*".into(),
+        ]),
+        other => Err(VecoError::InvalidInput(format!(
+            "invalid collaborator permission '{other}' (expected read, write, or admin)"
+        ))),
+    }
+}
+
+fn infer_collaborator_permission(actions: &[String]) -> &'static str {
+    if actions.iter().any(|a| a == "*" || a == "repo:*") {
+        "admin"
+    } else if actions
+        .iter()
+        .any(|a| a == "repo:write" || a == "ref:push" || a == "patch:*")
+    {
+        "write"
+    } else {
+        "read"
+    }
+}
+
+fn list_repo_collaborators(policy: &Policy, canonical: &str, include_rule_id: bool) -> Vec<Value> {
+    let prefix = format!("collab:{canonical}:");
+    let mut out = Vec::new();
+    for rule in &policy.rules {
+        if rule.id.starts_with(&prefix) && rule.effect == Effect::Allow {
+            let username = rule
+                .principals
+                .first()
+                .and_then(|p| p.strip_prefix("user:"))
+                .or_else(|| rule.id.strip_prefix(&prefix))
+                .unwrap_or("");
+            if !username.is_empty() {
+                let mut entry = json!({
+                    "username": username,
+                    "permission": infer_collaborator_permission(&rule.actions),
+                });
+                if include_rule_id && let Some(obj) = entry.as_object_mut() {
+                    obj.insert("rule_id".to_string(), Value::String(rule.id.clone()));
+                }
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_protection_slug(pattern: &str) -> Result<String> {
+    let mut slug = String::new();
+    for b in pattern.trim().as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '*') {
+            slug.push(c);
+        } else {
+            slug.push_str(&format!("~{b:02x}"));
+        }
+    }
+    if slug.is_empty() || slug.len() > 128 {
+        return Err(VecoError::InvalidInput(format!(
+            "invalid branch protection pattern: {pattern}"
+        )));
+    }
+    Ok(slug)
+}
+
+fn sanitize_attachment_filename(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(VecoError::InvalidInput(format!(
+            "invalid attachment filename: '{raw}'"
+        )));
+    }
+    let clean: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return Err(VecoError::InvalidInput(
+            "invalid attachment filename".into(),
+        ));
+    }
+    Ok(clean)
+}
+
+fn guess_safe_attachment_mime(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".txt") || lower.ends_with(".log") {
+        "text/plain; charset=utf-8"
+    } else if lower.ends_with(".md") {
+        "text/markdown; charset=utf-8"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn resolve_safe_attachment_mime(filename: &str, requested: Option<&str>) -> Result<&'static str> {
+    if let Some(req) = requested {
+        let base = req.split(';').next().unwrap_or(req).trim();
+        if matches!(
+            base,
+            "text/html"
+                | "application/xhtml+xml"
+                | "image/svg+xml"
+                | "application/javascript"
+                | "text/javascript"
+        ) {
+            return Err(VecoError::InvalidInput(format!(
+                "disallowed active content type for attachment: {base}"
+            )));
+        }
+    }
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".xhtml")
+        || lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+    {
+        return Err(VecoError::InvalidInput(format!(
+            "disallowed active file extension for attachment: {filename}"
+        )));
+    }
+    Ok(guess_safe_attachment_mime(filename))
+}
+
+fn enforce_commit_subject_regexes(subject: &str, patterns: &[String]) -> Result<()> {
+    for pat in patterns {
+        let re = regex::Regex::new(pat).map_err(|e| {
+            VecoError::InvalidInput(format!("invalid commit_message_regex '{pat}': {e}"))
+        })?;
+        if !re.is_match(subject) {
+            return Err(VecoError::Forbidden(format!(
+                "commit subject '{subject}' does not match policy regex '{pat}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+struct BranchProtectionEntry {
+    pattern: String,
+    block_force_push: bool,
+    require_approvals: u32,
+    require_ci: bool,
+    require_signed: bool,
+    require_codeowners: bool,
+    commit_message_regex: Option<String>,
+}
+
+fn list_repo_branch_protections(policy: &Policy, canonical: &str) -> Vec<Value> {
+    let deny_prefix = format!("protect-deny:{canonical}:");
+    let req_prefix = format!("protect-req:{canonical}:");
+    let mut grouped: std::collections::BTreeMap<String, BranchProtectionEntry> =
+        std::collections::BTreeMap::new();
+    for rule in &policy.rules {
+        if let Some(slug) = rule.id.strip_prefix(&deny_prefix) {
+            let pat = rule
+                .refs
+                .first()
+                .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
+                .unwrap_or_else(|| slug.to_string());
+            let entry = grouped
+                .entry(slug.to_string())
+                .or_insert_with(|| BranchProtectionEntry {
+                    pattern: pat,
+                    block_force_push: false,
+                    require_approvals: 0,
+                    require_ci: false,
+                    require_signed: false,
+                    require_codeowners: false,
+                    commit_message_regex: None,
+                });
+            entry.block_force_push = true;
+        } else if let Some(slug) = rule.id.strip_prefix(&req_prefix) {
+            let pat = rule
+                .refs
+                .first()
+                .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
+                .unwrap_or_else(|| slug.to_string());
+            let entry = grouped
+                .entry(slug.to_string())
+                .or_insert_with(|| BranchProtectionEntry {
+                    pattern: pat,
+                    block_force_push: false,
+                    require_approvals: 0,
+                    require_ci: false,
+                    require_signed: false,
+                    require_codeowners: false,
+                    commit_message_regex: None,
+                });
+            entry.require_approvals = entry
+                .require_approvals
+                .max(rule.require_approvals.unwrap_or(0));
+            entry.require_ci |= rule.require_ci == Some(true);
+            entry.require_signed |= rule.require_signed_commits == Some(true);
+            entry.require_codeowners |= rule.require_codeowners == Some(true);
+            if let Some(ref re) = rule.commit_message_regex {
+                entry.commit_message_regex = Some(re.clone());
+            }
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(slug, e)| {
+            json!({
+                "id": format!("protect:{canonical}:{slug}"),
+                "branch_pattern": e.pattern,
+                "block_force_push": e.block_force_push,
+                "require_approvals": e.require_approvals,
+                "require_ci": e.require_ci,
+                "require_signed_commits": e.require_signed,
+                "require_codeowners": e.require_codeowners,
+                "commit_message_regex": e.commit_message_regex,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn spawn_jj_sync(state: &AppState, rp: &RepoPath, repo_uuid: Uuid, actor: &str) {
+    let sd = state.config.state_dir.clone();
+    let bare = rp.parent_repo().bare_disk_path(&state.config.repos_dir);
+    let actor_owned = actor.to_string();
+    let email = format!("{actor}@{}", state.config.domain);
+    tokio::task::spawn_blocking(move || {
+        let _ = crate::jj::store::sync_from_git(&sd, &bare, repo_uuid, &actor_owned, &email);
+    });
+}
+
 pub(super) fn publish_api_push(
     state: &AppState,
     rp: &RepoPath,
@@ -4424,6 +7394,7 @@ pub(super) fn publish_api_push(
 ) {
     state.metrics.inc_push();
     if let Ok(Some(rec)) = state.store.get_repo_by_path(rp) {
+        spawn_jj_sync(state, rp, rec.uuid, actor);
         state.bus.publish(VecoEvent::Push {
             repo_uuid: rec.uuid,
             repo_path: rec.path,

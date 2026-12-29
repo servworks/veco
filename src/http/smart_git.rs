@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt;
+use radicle::storage::ReadStorage as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::OwnedSemaphorePermit;
@@ -52,6 +53,13 @@ pub async fn handle_smart_git(
         return handle_lfs_batch_redirect(state, repo_part, headers, via_unix, peer_ip, body).await;
     }
 
+    if let Some((repo_part, lfs_sub)) = split_lfs_locks_route(trimmed) {
+        return handle_lfs_locks(
+            state, method, repo_part, lfs_sub, query, headers, via_unix, peer_ip, body,
+        )
+        .await;
+    }
+
     let (repo_part, endpoint) = if let Some(prefix) = trimmed.strip_suffix("/info/refs") {
         (prefix, "info/refs")
     } else if let Some(prefix) = trimmed.strip_suffix("/git-upload-pack") {
@@ -61,6 +69,16 @@ pub async fn handle_smart_git(
     } else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
+
+    if state.config.radicle.enabled
+        && state.config.radicle.web.enabled
+        && let Some(rid) = parse_radicle_transport_rid(repo_part)
+    {
+        return handle_radicle_smart_git(
+            state, method, rid, endpoint, query, headers, via_unix, peer_ip, body,
+        )
+        .await;
+    }
 
     let rp = match RepoPath::parse_transport(repo_part) {
         Ok(p) => p,
@@ -505,6 +523,268 @@ async fn serve_rpc_pack(
     resp
 }
 
+fn split_lfs_locks_route(trimmed: &str) -> Option<(&str, &str)> {
+    let idx = trimmed.find("/info/lfs/locks")?;
+    let repo_part = &trimmed[..idx];
+    let rest = &trimmed[idx + "/info/lfs/locks".len()..];
+    if rest.is_empty() || rest == "/verify" || (rest.starts_with('/') && rest.ends_with("/unlock"))
+    {
+        Some((repo_part, rest))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_lfs_locks(
+    state: AppState,
+    method: Method,
+    repo_part: &str,
+    subpath: &str,
+    query: Option<String>,
+    headers: HeaderMap,
+    via_unix: bool,
+    peer_ip: Option<IpAddr>,
+    body: Body,
+) -> Response {
+    let rp = match RepoPath::parse_transport(repo_part) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let ctx = match extract_auth_context(&headers, via_unix, peer_ip, &state) {
+        Ok(c) => c,
+        Err(_) => return unauthorized_challenge(),
+    };
+    let principal = ctx.principal;
+    let action = if method == Method::GET && subpath.is_empty() {
+        "repo:read"
+    } else {
+        "repo:write"
+    };
+    let policy = match Policy::load_or_default(&state.config.policy_path()) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let engine = AclEngine::new(policy, state.store.clone());
+    let dec = match engine.evaluate(&AuthzRequest {
+        principal: principal.clone(),
+        action: action.to_string(),
+        path: rp.clone(),
+        ref_name: None,
+        repo: None,
+    }) {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if !dec.allowed {
+        if matches!(principal, Principal::Anonymous) {
+            return unauthorized_challenge();
+        }
+        if dec.reason == crate::acl::DecisionReason::ArchivedLock {
+            return (StatusCode::LOCKED, "repository is archived").into_response();
+        }
+        return (
+            StatusCode::FORBIDDEN,
+            format!("access denied: {:?}", dec.reason),
+        )
+            .into_response();
+    }
+    let repo = match state.store.get_repo_by_path(&rp) {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, "repository not found").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    let lfs_json = |status: StatusCode, val: serde_json::Value| -> Response {
+        let mut resp = (status, axum::Json(val)).into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.git-lfs+json"),
+        );
+        resp
+    };
+    let fmt_lock = |l: &crate::store::LfsLockRecord| {
+        serde_json::json!({
+            "id": l.id,
+            "path": l.path,
+            "locked_at": l.locked_at.to_rfc3339(),
+            "owner": { "name": l.owner },
+        })
+    };
+
+    match (method, subpath) {
+        (Method::GET, "") => {
+            let path_filter = extract_query_param(query.as_deref(), "path");
+            let id_filter = extract_query_param(query.as_deref(), "id");
+            let limit = extract_query_param(query.as_deref(), "limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 500);
+            let mut locks = match state.store.list_lfs_locks(repo.uuid) {
+                Ok(l) => l,
+                Err(e) => {
+                    return lfs_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "message": e.to_string() }),
+                    );
+                }
+            };
+            if let Some(ref p) = path_filter {
+                let norm = p.trim().trim_start_matches('/');
+                locks.retain(|l| l.path == norm);
+            }
+            if let Some(ref id) = id_filter {
+                locks.retain(|l| l.id == *id);
+            }
+            locks.truncate(limit);
+            let items: Vec<_> = locks.iter().map(fmt_lock).collect();
+            lfs_json(
+                StatusCode::OK,
+                serde_json::json!({ "locks": items, "next_cursor": "" }),
+            )
+        }
+        (Method::POST, "") => {
+            let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+                Ok(b) => b,
+                Err(_) => {
+                    return lfs_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "message": "invalid request body" }),
+                    );
+                }
+            };
+            let payload: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    return lfs_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "message": format!("invalid json: {e}") }),
+                    );
+                }
+            };
+            let Some(path) = payload.get("path").and_then(serde_json::Value::as_str) else {
+                return lfs_json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "message": "path is required" }),
+                );
+            };
+            let owner = principal
+                .username()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| principal.label());
+            match state.store.create_lfs_lock(repo.uuid, path, &owner) {
+                Ok((lock, true)) => lfs_json(
+                    StatusCode::CREATED,
+                    serde_json::json!({ "lock": fmt_lock(&lock) }),
+                ),
+                Ok((lock, false)) => lfs_json(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "lock": fmt_lock(&lock),
+                        "message": "already created lock",
+                    }),
+                ),
+                Err(e) => lfs_json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "message": e.to_string() }),
+                ),
+            }
+        }
+        (Method::POST, "/verify") => {
+            let locks = match state.store.list_lfs_locks(repo.uuid) {
+                Ok(l) => l,
+                Err(e) => {
+                    return lfs_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "message": e.to_string() }),
+                    );
+                }
+            };
+            let actor = principal
+                .username()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| principal.label());
+            let mut ours = Vec::new();
+            let mut theirs = Vec::new();
+            for l in &locks {
+                if l.owner.eq_ignore_ascii_case(&actor) {
+                    ours.push(fmt_lock(l));
+                } else {
+                    theirs.push(fmt_lock(l));
+                }
+            }
+            lfs_json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ours": ours,
+                    "theirs": theirs,
+                    "next_cursor": "",
+                }),
+            )
+        }
+        (Method::POST, other) if other.starts_with('/') && other.ends_with("/unlock") => {
+            let lock_id = other.trim_start_matches('/').trim_end_matches("/unlock");
+            if lock_id.is_empty() || lock_id.contains('/') {
+                return lfs_json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "message": "invalid lock id" }),
+                );
+            }
+            let bytes = axum::body::to_bytes(body, 16 * 1024)
+                .await
+                .unwrap_or_default();
+            let force_req = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("force").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false);
+            let actor = principal
+                .username()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| principal.label());
+            let can_force = if force_req {
+                engine
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: "repo:admin".to_string(),
+                        path: rp.clone(),
+                        ref_name: None,
+                        repo: Some(repo.clone()),
+                    })
+                    .map(|d| d.allowed)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if force_req && !can_force {
+                return lfs_json(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({ "message": "force unlock requires repo:admin" }),
+                );
+            }
+            match state
+                .store
+                .delete_lfs_lock(repo.uuid, lock_id, &actor, can_force)
+            {
+                Ok(removed) => lfs_json(
+                    StatusCode::OK,
+                    serde_json::json!({ "lock": fmt_lock(&removed) }),
+                ),
+                Err(VecoError::NotFound(m)) => {
+                    lfs_json(StatusCode::NOT_FOUND, serde_json::json!({ "message": m }))
+                }
+                Err(VecoError::Forbidden(m)) => {
+                    lfs_json(StatusCode::FORBIDDEN, serde_json::json!({ "message": m }))
+                }
+                Err(e) => lfs_json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "message": e.to_string() }),
+                ),
+            }
+        }
+        _ => (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response(),
+    }
+}
+
 async fn handle_lfs_batch_redirect(
     state: AppState,
     repo_part: &str,
@@ -787,8 +1067,238 @@ fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
     for pair in q.split('&') {
         let mut parts = pair.splitn(2, '=');
         if parts.next() == Some(key) {
-            return parts.next().map(ToString::to_string);
+            return parts.next().map(percent_decode_query);
         }
     }
     None
+}
+
+fn percent_decode_query(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    && let Ok(val) = u8::from_str_radix(hex_str, 16)
+                {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_radicle_transport_rid(repo_part: &str) -> Option<radicle::identity::RepoId> {
+    let trimmed = repo_part.trim_matches('/');
+    if trimmed.contains('/') {
+        return None;
+    }
+    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    if !stripped.starts_with("rad:z") && !stripped.starts_with('z') {
+        return None;
+    }
+    stripped.parse::<radicle::identity::RepoId>().ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_radicle_smart_git(
+    state: AppState,
+    method: Method,
+    rid: radicle::identity::RepoId,
+    endpoint: &str,
+    query: Option<String>,
+    headers: HeaderMap,
+    via_unix: bool,
+    peer_ip: Option<IpAddr>,
+    body: Body,
+) -> Response {
+    let service = match endpoint {
+        "info/refs" => {
+            if method != Method::GET {
+                return (StatusCode::METHOD_NOT_ALLOWED, "GET required").into_response();
+            }
+            match extract_query_param(query.as_deref(), "service") {
+                Some(s) if s == "git-upload-pack" => s,
+                Some(s) if s == "git-receive-pack" => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        "radicle RID Smart HTTP transport is read-only",
+                    )
+                        .into_response();
+                }
+                _ => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        "smart HTTP requires ?service=git-upload-pack",
+                    )
+                        .into_response();
+                }
+            }
+        }
+        "git-upload-pack" => {
+            if method != Method::POST {
+                return (StatusCode::METHOD_NOT_ALLOWED, "POST required").into_response();
+            }
+            "git-upload-pack".to_string()
+        }
+        "git-receive-pack" => {
+            return (
+                StatusCode::FORBIDDEN,
+                "radicle RID Smart HTTP transport is read-only",
+            )
+                .into_response();
+        }
+        _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+    };
+
+    let ctx = match extract_auth_context(&headers, via_unix, peer_ip, &state) {
+        Ok(c) => c,
+        Err(_) => return unauthorized_challenge(),
+    };
+    let is_admin = ctx.principal.is_admin();
+    let is_anon = matches!(ctx.principal, Principal::Anonymous);
+    if !state.config.radicle.web.public_read {
+        if is_anon {
+            return unauthorized_challenge();
+        }
+        let restricted = matches!(ctx.principal, Principal::DeployKey { .. })
+            || matches!(
+                ctx.principal,
+                Principal::User {
+                    repo_grants: Some(_),
+                    ..
+                }
+            )
+            || matches!(
+                ctx.principal,
+                Principal::User {
+                    token_scopes: Some(ref scopes),
+                    ..
+                } if !scopes.iter().any(|s| matches!(
+                    s,
+                    crate::store::TokenScope::Admin
+                        | crate::store::TokenScope::RepoRead
+                        | crate::store::TokenScope::RepoWrite
+                        | crate::store::TokenScope::RadicleAdmin
+                ))
+            );
+        if restricted && !is_admin {
+            return (StatusCode::FORBIDDEN, "node-wide radicle read denied").into_response();
+        }
+    }
+
+    if endpoint == "git-upload-pack"
+        && let Some(len) = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+        && len > MAX_UPLOAD_PACK_BODY_BYTES
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "git-upload-pack request body exceeds limit",
+        )
+            .into_response();
+    }
+
+    let cfg = state.config.clone();
+    let check_res = tokio::task::spawn_blocking(
+        move || -> crate::error::Result<(std::path::PathBuf, bool)> {
+            let profile = crate::radicle::node::ensure_profile(&cfg)?;
+            let storage_path = profile.storage.path_of(&rid);
+            if !storage_path.exists() {
+                return Err(VecoError::NotFound("radicle repo not found".into()));
+            }
+            let repo = radicle::storage::ReadStorage::repository(&profile.storage, rid)
+                .map_err(|_| VecoError::NotFound("radicle repo not found".into()))?;
+            let doc = radicle::storage::ReadRepository::identity_doc(&repo)
+                .map_err(|e| VecoError::Radicle(format!("radicle identity doc unreadable: {e}")))?;
+            Ok((storage_path, doc.is_public()))
+        },
+    )
+    .await;
+
+    let (storage_dir, is_public) = match check_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(VecoError::NotFound(_))) => {
+            return (StatusCode::NOT_FOUND, "radicle repo not found").into_response();
+        }
+        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    if !is_public && !is_admin {
+        return (StatusCode::NOT_FOUND, "radicle repo not found").into_response();
+    }
+
+    let git_protocol = headers
+        .get("git-protocol")
+        .and_then(|v| v.to_str().ok())
+        .and_then(validate_git_protocol)
+        .map(ToString::to_string);
+
+    let permit = match state.git_semaphore.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many concurrent git subprocesses",
+            )
+                .into_response();
+        }
+    };
+
+    let git_timeout = Duration::from_secs(state.config.server.git_http_timeout_secs);
+    let envs: Vec<(String, String)> = Vec::new();
+
+    if endpoint == "info/refs" {
+        let resp = serve_info_refs(
+            &service,
+            &storage_dir,
+            &envs,
+            git_protocol.as_deref(),
+            git_timeout,
+        )
+        .await;
+        drop(permit);
+        return resp;
+    }
+
+    let max_body_bytes = state
+        .config
+        .server
+        .max_upload_bytes
+        .min(MAX_UPLOAD_PACK_BODY_BYTES);
+    let is_gzip = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+
+    serve_rpc_pack(
+        &service,
+        &storage_dir,
+        &envs,
+        git_protocol.as_deref(),
+        body,
+        is_gzip,
+        max_body_bytes,
+        git_timeout,
+        permit,
+    )
+    .await
 }

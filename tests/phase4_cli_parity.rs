@@ -412,10 +412,43 @@ async fn phase4_http_rbac_cascade_no_fallback_and_cli_parity() {
     );
 
     // 4. User GPG keys (`/api/v1/veco/users/{u}/gpg`) via CLI + RBAC.
+    let valid_armored_pgp = {
+        use pgp::composed::{ArmorOptions, KeyType, SecretKeyParamsBuilder};
+        use pgp::types::KeyVersion;
+        struct TestPgpRng(rand::rngs::ThreadRng);
+        impl hmac::digest::rand_core::TryRng for TestPgpRng {
+            type Error = std::convert::Infallible;
+            fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+                Ok(rand::RngCore::next_u32(&mut self.0))
+            }
+            fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+                Ok(rand::RngCore::next_u64(&mut self.0))
+            }
+            fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
+                rand::RngCore::fill_bytes(&mut self.0, dst);
+                Ok(())
+            }
+        }
+        impl hmac::digest::rand_core::TryCryptoRng for TestPgpRng {}
+        let mut rng = TestPgpRng(rand::rng());
+        SecretKeyParamsBuilder::default()
+            .version(KeyVersion::V4)
+            .key_type(KeyType::Ed25519Legacy)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("Alice <alice@example.com>".into())
+            .build()
+            .unwrap()
+            .generate(&mut rng)
+            .unwrap()
+            .to_public_key()
+            .to_armored_string(ArmorOptions::default())
+            .unwrap()
+    };
     assert_eq!(
         http.post(format!("{base_url}/api/v1/veco/users/alice/gpg"))
             .bearer_auth(&bob_jwt)
-            .json(&json!({ "key_id": "DEADBEEF", "key": "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfake\n-----END PGP PUBLIC KEY BLOCK-----" }))
+            .json(&json!({ "key_id": "DEADBEEF", "key": valid_armored_pgp }))
             .send()
             .await
             .unwrap()
@@ -433,7 +466,7 @@ async fn phase4_http_rbac_cascade_no_fallback_and_cli_parity() {
             "alice",
             "--key-id",
             "ABCDEF0123456789",
-            "-----BEGIN PGP PUBLIC KEY BLOCK-----\nTEST\n-----END PGP PUBLIC KEY BLOCK-----",
+            &valid_armored_pgp,
             "--json",
         ],
     );
