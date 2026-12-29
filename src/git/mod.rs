@@ -145,6 +145,7 @@ impl RepoManager {
             archived: false,
             is_template: false,
             description: description.unwrap_or("").to_string(),
+            website: String::new(),
             default_branch: branch,
             topics: Vec::new(),
             stars: Vec::new(),
@@ -156,6 +157,7 @@ impl RepoManager {
             radicle: RadicleRepoConfig::default(),
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
+            release_meta: std::collections::BTreeMap::new(),
             deployments: Vec::new(),
             labels: Vec::new(),
             milestones: Vec::new(),
@@ -243,8 +245,8 @@ impl RepoManager {
             move_dir(&src_wiki, &dst_wiki)?;
         }
 
-        // Revoke deploy keys if ownership changed.
-        if src.owner().to_lower() != dst_owner {
+        let owner_changed = src.owner().to_lower() != dst_owner;
+        if owner_changed {
             self.store.revoke_repo_deploy_keys(rec.uuid)?;
         }
 
@@ -253,6 +255,13 @@ impl RepoManager {
             r.path = dst.canonical();
             Ok(())
         })?;
+        let policy_path = self.config.policy_path();
+        if policy_path.exists() {
+            crate::acl::Policy::mutate_locked(&self.config.state_dir, &policy_path, |p| {
+                p.migrate_repo_rules(&old_path, &updated.path, owner_changed);
+                Ok(())
+            })?;
+        }
 
         self.bus.publish(VecoEvent::RepoMoved {
             repo_uuid: updated.uuid,
@@ -315,6 +324,7 @@ impl RepoManager {
             archived: false,
             is_template: false,
             description: src_rec.description,
+            website: src_rec.website,
             default_branch: src_rec.default_branch,
             topics: src_rec.topics,
             stars: Vec::new(),
@@ -326,6 +336,7 @@ impl RepoManager {
             radicle: RadicleRepoConfig::default(),
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
+            release_meta: std::collections::BTreeMap::new(),
             deployments: Vec::new(),
             labels: src_rec.labels,
             milestones: Vec::new(),
@@ -562,6 +573,13 @@ impl RepoManager {
         };
         self.store.insert_trash(&entry)?;
         self.store.delete_repo_meta(rec.uuid)?;
+        let policy_path = self.config.policy_path();
+        if policy_path.exists() {
+            crate::acl::Policy::mutate_locked(&self.config.state_dir, &policy_path, |p| {
+                p.remove_repo_rules(&rec.path);
+                Ok(())
+            })?;
+        }
 
         self.bus.publish(VecoEvent::RepoTrashed {
             repo_uuid: rec.uuid,
@@ -805,21 +823,33 @@ impl RepoManager {
 
         move_dir(&src_disk, &dst_disk)?;
 
+        let mut moved_pairs = Vec::with_capacity(affected.len());
         for repo in &affected {
             let old_rp = RepoPath::parse(&repo.path)?;
             let new_rp = old_rp.rebase_namespace(src, dst)?;
             if owner_changed {
                 self.store.revoke_repo_deploy_keys(repo.uuid)?;
             }
+            let new_canon = new_rp.canonical();
             self.store.update_repo(repo.uuid, |r| {
-                r.path = new_rp.canonical();
+                r.path = new_canon.clone();
                 Ok(())
             })?;
+            moved_pairs.push((repo.path.clone(), new_canon.clone()));
             self.bus.publish(VecoEvent::RepoMoved {
                 repo_uuid: repo.uuid,
                 old_path: repo.path.clone(),
-                new_path: new_rp.canonical(),
+                new_path: new_canon,
             });
+        }
+        let policy_path = self.config.policy_path();
+        if !moved_pairs.is_empty() && policy_path.exists() {
+            crate::acl::Policy::mutate_locked(&self.config.state_dir, &policy_path, |p| {
+                for (old_p, new_p) in &moved_pairs {
+                    p.migrate_repo_rules(old_p, new_p, owner_changed);
+                }
+                Ok(())
+            })?;
         }
         Ok(affected.len())
     }

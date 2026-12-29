@@ -155,6 +155,9 @@ pub struct OrgRecord {
     /// Organization visibility.
     #[serde(default)]
     pub visibility: OrgVisibility,
+    /// Optional default mirror namespace for this organization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_namespace: Option<String>,
     /// Organization members.
     #[serde(default)]
     pub members: Vec<OrgMember>,
@@ -570,6 +573,17 @@ pub struct MilestoneRecord {
     pub created_at: DateTime<Utc>,
 }
 
+/// Per-tag release flags persisted alongside Git annotated tags.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReleaseMeta {
+    /// Whether this release is marked as a draft.
+    #[serde(default)]
+    pub draft: bool,
+    /// Whether this release is marked as a pre-release.
+    #[serde(default)]
+    pub prerelease: bool,
+}
+
 /// Persistent repository metadata record stored in `state_dir/repos/<uuid>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRecord {
@@ -592,6 +606,9 @@ pub struct RepoRecord {
     /// Repository description.
     #[serde(default)]
     pub description: String,
+    /// Optional repository homepage or documentation URL.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub website: String,
     /// Default branch name.
     pub default_branch: String,
     /// Repository topics/tags.
@@ -624,6 +641,9 @@ pub struct RepoRecord {
     /// External release artifact links (e.g. static binaries hosted in `bank`).
     #[serde(default)]
     pub release_links: Vec<ReleaseAssetLink>,
+    /// Per-tag release flags (`draft` / `prerelease`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub release_meta: BTreeMap<String, ReleaseMeta>,
     /// Recorded deployments targeting this repository's commits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deployments: Vec<DeploymentRecord>,
@@ -1008,6 +1028,7 @@ impl StateStore {
             display_name: display_name.unwrap_or(&canonical).to_string(),
             description: description.unwrap_or("").to_string(),
             visibility,
+            mirror_namespace: None,
             members,
             teams: Vec::new(),
             created_at: Utc::now(),
@@ -1041,6 +1062,25 @@ impl StateStore {
         if let Some(vis) = visibility {
             org.visibility = vis;
         }
+        let updated = org.clone();
+        write_json_atomic(&self.orgs_path(), &orgs, false)?;
+        Ok(updated)
+    }
+
+    /// Sets or clears an organization's default mirror namespace.
+    pub fn set_org_mirror_namespace(
+        &self,
+        name: &str,
+        namespace: Option<String>,
+    ) -> Result<OrgRecord> {
+        let needle = name.to_ascii_lowercase();
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "namespaces"))?;
+        let mut orgs: Vec<OrgRecord> = read_json_or_default(&self.orgs_path())?;
+        let org = orgs
+            .iter_mut()
+            .find(|o| o.name == needle)
+            .ok_or_else(|| VecoError::NotFound(format!("organization not found: {needle}")))?;
+        org.mirror_namespace = namespace;
         let updated = org.clone();
         write_json_atomic(&self.orgs_path(), &orgs, false)?;
         Ok(updated)
@@ -1816,6 +1856,7 @@ mod tests {
             archived: false,
             is_template: false,
             description: String::new(),
+            website: String::new(),
             default_branch: "main".into(),
             topics: Vec::new(),
             stars: Vec::new(),
@@ -1833,6 +1874,7 @@ mod tests {
             },
             ci_statuses: Vec::new(),
             release_links: Vec::new(),
+            release_meta: BTreeMap::new(),
             deployments: Vec::new(),
             labels: Vec::new(),
             milestones: Vec::new(),

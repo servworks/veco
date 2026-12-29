@@ -261,7 +261,6 @@ pub fn handle_acl(cmd: AclCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             deny,
             bypass,
         } => {
-            let mut policy = Policy::load_or_default(&policy_path)?;
             let rule = PolicyRule {
                 id,
                 principals: split_csv(&principals),
@@ -274,8 +273,9 @@ pub fn handle_acl(cmd: AclCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
                 require_ci: None,
                 require_signed_commits: None,
             };
-            policy.upsert_rule(rule.clone())?;
-            policy.save(&policy_path)?;
+            Policy::mutate_locked(&cfg.state_dir, &policy_path, |policy| {
+                policy.upsert_rule(rule.clone())
+            })?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rule)?);
             } else {
@@ -284,9 +284,9 @@ pub fn handle_acl(cmd: AclCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             Ok(())
         }
         AclAction::Revoke { id } => {
-            let mut policy = Policy::load_or_default(&policy_path)?;
-            let removed = policy.remove_rule(&id)?;
-            policy.save(&policy_path)?;
+            let removed = Policy::mutate_locked(&cfg.state_dir, &policy_path, |policy| {
+                policy.remove_rule(&id)
+            })?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&removed)?);
             } else {
@@ -348,7 +348,7 @@ pub fn handle_acl(cmd: AclCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             PolicyFileAction::Apply { file } => {
                 let candidate = Policy::from_toml(&fs::read_to_string(&file)?)?;
-                candidate.save(&policy_path)?;
+                candidate.save_locked(&cfg.state_dir, &policy_path)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&candidate)?);
                 } else {

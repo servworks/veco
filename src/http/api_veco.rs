@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::acl::{AclEngine, AuditFilter, AuditLog, AuthzRequest, DecisionReason, Policy};
+use crate::acl::{
+    AclEngine, AuditFilter, AuditLog, AuthzRequest, DecisionReason, Effect, Policy, PolicyRule,
+};
 use crate::auth::{Principal, VecoRepoPerm};
 use crate::error::{Result, VecoError};
 use crate::events::VecoEvent;
@@ -167,6 +169,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/veco/rad/inventory", post(rad_announce_inventory))
         .route("/api/v1/veco/mirrors", get(list_all_mirrors))
         .route("/api/v1/veco/mirrors/probe", post(probe_mirror_url))
+        .route(
+            "/api/v1/veco/mirrors/namespace/{owner}",
+            post(set_mirror_namespace_handler),
+        )
         .route("/api/v1/veco/webhooks/replay", post(replay_webhook_global))
         .route("/api/v1/veco/doctor", get(doctor_check))
         .route("/api/v1/veco/stats", get(storage_stats))
@@ -1715,8 +1721,6 @@ async fn acl_grant(
     Json(req): Json<AclGrantReq>,
 ) -> std::result::Result<Json<Value>, ApiError> {
     require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
-    let policy_path = state.config.policy_path();
-    let mut policy = Policy::load_or_default(&policy_path)?;
     let rule = crate::acl::PolicyRule {
         id: req.id,
         principals: req.principals,
@@ -1733,8 +1737,9 @@ async fn acl_grant(
         require_ci: None,
         require_signed_commits: None,
     };
-    policy.upsert_rule(rule.clone())?;
-    policy.save(&policy_path)?;
+    Policy::mutate_locked(&state.config.state_dir, &state.config.policy_path(), |p| {
+        p.upsert_rule(rule.clone())
+    })?;
     Ok(Json(serde_json::to_value(rule)?))
 }
 
@@ -1751,10 +1756,10 @@ async fn acl_revoke(
     Json(req): Json<AclRevokeReq>,
 ) -> std::result::Result<Json<Value>, ApiError> {
     require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
-    let policy_path = state.config.policy_path();
-    let mut policy = Policy::load_or_default(&policy_path)?;
-    let removed = policy.remove_rule(&req.id)?;
-    policy.save(&policy_path)?;
+    let removed =
+        Policy::mutate_locked(&state.config.state_dir, &state.config.policy_path(), |p| {
+            p.remove_rule(&req.id)
+        })?;
     Ok(Json(serde_json::to_value(removed)?))
 }
 
@@ -1845,7 +1850,7 @@ async fn acl_policy_put(
 ) -> std::result::Result<Json<Value>, ApiError> {
     require_admin(&state, &headers, via_unix.0, peer_ip.0)?;
     let policy = Policy::from_toml(&req.toml)?;
-    policy.save(&state.config.policy_path())?;
+    policy.save_locked(&state.config.state_dir, &state.config.policy_path())?;
     Ok(Json(serde_json::to_value(policy)?))
 }
 
@@ -2897,7 +2902,73 @@ async fn repo_ops_get(
                 summary.repo.primary_language_oid = Some(tip_key);
                 summary.repo.pushed_at = latest_pushed_at;
             }
-            Ok(Json(summary).into_response())
+            if let Some(ref mut rel) = summary.latest_release {
+                let one = std::slice::from_mut(rel);
+                crate::git::write::hydrate_release_links(one, &rec.release_links);
+                crate::git::write::hydrate_release_meta(one, &rec.release_meta);
+            }
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let canonical = rec.path.clone();
+            let acl = AclEngine::new(policy.clone(), state.store.clone());
+            let can_admin = acl
+                .evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: "repo:admin".into(),
+                    path: rp.clone(),
+                    ref_name: None,
+                    repo: Some(rec.clone()),
+                })?
+                .allowed;
+            let can_write = can_admin
+                || acl
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: "repo:write".into(),
+                        path: rp.clone(),
+                        ref_name: None,
+                        repo: Some(rec.clone()),
+                    })?
+                    .allowed;
+            let mut val = serde_json::to_value(summary)?;
+            if let Some(repo_obj) = val.get_mut("repo").and_then(Value::as_object_mut) {
+                if can_write {
+                    repo_obj.insert(
+                        "collaborators".to_string(),
+                        Value::Array(list_repo_collaborators(&policy, &canonical, can_admin)),
+                    );
+                }
+                repo_obj.insert(
+                    "branch_protections".to_string(),
+                    Value::Array(list_repo_branch_protections(&policy, &canonical)),
+                );
+            }
+            Ok(Json(val).into_response())
+        }
+        "collaborators" => {
+            authorize(&state, &principal, "repo:write", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let can_admin = AclEngine::new(policy.clone(), state.store.clone())
+                .evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: "repo:admin".into(),
+                    path: rp.clone(),
+                    ref_name: None,
+                    repo: Some(rec.clone()),
+                })?
+                .allowed;
+            Ok(Json(list_repo_collaborators(&policy, &rec.path, can_admin)).into_response())
+        }
+        "branch-protections" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            Ok(Json(list_repo_branch_protections(&policy, &rec.path)).into_response())
         }
         "deploy-keys" => {
             authorize(&state, &principal, "repo:admin", &rp, None)?;
@@ -3079,6 +3150,7 @@ async fn repo_ops_get(
             let mut releases = list_releases(&bare)?;
             if let Some(rec) = state.store.get_repo_by_path(&rp)? {
                 crate::git::write::hydrate_release_links(&mut releases, &rec.release_links);
+                crate::git::write::hydrate_release_meta(&mut releases, &rec.release_meta);
             }
             Ok(Json(releases).into_response())
         }
@@ -3672,25 +3744,69 @@ async fn repo_ops_post(
         }
         "release" => {
             authorize(&state, &principal, "release:write", &rp, None)?;
-            let rel = create_release(
+            let tag = str_field(&body, "tag")?;
+            let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
+            let prerelease = body
+                .get("prerelease")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut rel = create_release(
                 &bare,
-                &str_field(&body, "tag")?,
+                &tag,
                 body.get("target").and_then(Value::as_str).unwrap_or("HEAD"),
                 &str_field(&body, "title")?,
                 body.get("body").and_then(Value::as_str).unwrap_or(""),
                 &author,
             )?;
+            rel.draft = draft;
+            rel.prerelease = prerelease;
+            if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                let tag_key = rel.tag.clone();
+                let meta = crate::store::ReleaseMeta { draft, prerelease };
+                state.store.update_repo(rec.uuid, |r| {
+                    if meta.draft || meta.prerelease {
+                        r.release_meta.insert(tag_key, meta);
+                    } else {
+                        r.release_meta.remove(&tag_key);
+                    }
+                    Ok(())
+                })?;
+            }
             Ok(Json(serde_json::to_value(rel)?))
         }
         "release/edit" => {
             authorize(&state, &principal, "release:write", &rp, None)?;
-            let rel = crate::git::write::edit_release(
+            let tag = str_field(&body, "tag")?;
+            let mut rel = crate::git::write::edit_release(
                 &bare,
-                &str_field(&body, "tag")?,
+                &tag,
                 &str_field(&body, "title")?,
                 body.get("body").and_then(Value::as_str).unwrap_or(""),
                 &author,
             )?;
+            let draft_opt = body.get("draft").and_then(Value::as_bool);
+            let pre_opt = body.get("prerelease").and_then(Value::as_bool);
+            if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                let tag_key = rel.tag.clone();
+                let updated = state.store.update_repo(rec.uuid, |r| {
+                    let mut meta = r.release_meta.get(&tag_key).cloned().unwrap_or_default();
+                    if let Some(d) = draft_opt {
+                        meta.draft = d;
+                    }
+                    if let Some(p) = pre_opt {
+                        meta.prerelease = p;
+                    }
+                    if meta.draft || meta.prerelease {
+                        r.release_meta.insert(tag_key.clone(), meta);
+                    } else {
+                        r.release_meta.remove(&tag_key);
+                    }
+                    Ok(())
+                })?;
+                let one = std::slice::from_mut(&mut rel);
+                crate::git::write::hydrate_release_links(one, &updated.release_links);
+                crate::git::write::hydrate_release_meta(one, &updated.release_meta);
+            }
             Ok(Json(serde_json::to_value(rel)?))
         }
         "releases/links" => {
@@ -4107,9 +4223,49 @@ async fn repo_ops_post(
                         VecoError::Internal(format!("radicle unpublish join error: {e}"))
                     })??;
             }
+            let website_update = match body.get("website").and_then(Value::as_str) {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
+                        return Err(VecoError::InvalidInput(
+                            "repository website URL must be at most 512 printable characters"
+                                .into(),
+                        )
+                        .into());
+                    }
+                    if !trimmed.is_empty() {
+                        let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+                            VecoError::InvalidInput(format!("invalid repository website URL: {e}"))
+                        })?;
+                        if !matches!(parsed.scheme(), "http" | "https") {
+                            return Err(VecoError::InvalidInput(
+                                "repository website URL must use http or https".into(),
+                            )
+                            .into());
+                        }
+                        if parsed.host_str().is_none() {
+                            return Err(VecoError::InvalidInput(
+                                "repository website URL missing host".into(),
+                            )
+                            .into());
+                        }
+                        if !parsed.username().is_empty() || parsed.password().is_some() {
+                            return Err(VecoError::InvalidInput(
+                                "repository website URL must not contain userinfo".into(),
+                            )
+                            .into());
+                        }
+                    }
+                    Some(trimmed.to_string())
+                }
+                None => None,
+            };
             let updated = state.store.update_repo(rec.uuid, |r| {
                 if let Some(desc) = body.get("description").and_then(Value::as_str) {
                     r.description = desc.to_string();
+                }
+                if let Some(ref site) = website_update {
+                    r.website = site.clone();
                 }
                 if let Some(priv_flag) = body.get("private").and_then(Value::as_bool) {
                     r.private = priv_flag;
@@ -4408,23 +4564,219 @@ async fn repo_ops_post(
             let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
             Ok(Json(serde_json::to_value(eng.sync_repo(&rp)?)?))
         }
+        "collaborators" => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let username = str_field(&body, "username")?;
+            let username = username.trim();
+            if username.is_empty() {
+                return Err(VecoError::InvalidInput("username is required".into()).into());
+            }
+            if state.store.get_user(username)?.is_none() {
+                return Err(VecoError::NotFound(format!("user not found: {username}")).into());
+            }
+            let perm = body
+                .get("permission")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "write".to_string());
+            let actions = collaborator_actions(&perm)?;
+            let canonical = rec.path;
+            let rule_id = format!("collab:{canonical}:{}", username.to_ascii_lowercase());
+            Policy::mutate_locked(
+                &state.config.state_dir,
+                &state.config.policy_path(),
+                |policy| {
+                    policy.rules.retain(|r| r.id != rule_id);
+                    policy.rules.push(PolicyRule {
+                        id: rule_id.clone(),
+                        principals: vec![format!("user:{username}")],
+                        paths: vec![canonical],
+                        refs: Vec::new(),
+                        actions,
+                        effect: Effect::Allow,
+                        bypass: Vec::new(),
+                        require_approvals: None,
+                        require_ci: None,
+                        require_signed_commits: None,
+                    });
+                    Ok(())
+                },
+            )?;
+            Ok(Json(json!({
+                "username": username,
+                "permission": perm,
+                "rule_id": rule_id,
+            })))
+        }
+        "branch-protections" => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let raw_pattern = body
+                .get("branch_pattern")
+                .or_else(|| body.get("pattern"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("branch_pattern is required".into()))?;
+            let pattern = raw_pattern
+                .strip_prefix("refs/heads/")
+                .unwrap_or(raw_pattern);
+            let block_force_push = body
+                .get("block_force_push")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let require_approvals_raw = body
+                .get("require_approvals")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let require_approvals = u32::try_from(require_approvals_raw)
+                .map_err(|_| VecoError::InvalidInput("require_approvals out of range".into()))?;
+            if require_approvals > 100 {
+                return Err(VecoError::InvalidInput(
+                    "require_approvals must be at most 100".into(),
+                )
+                .into());
+            }
+            let require_ci = body
+                .get("require_ci")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let require_signed_commits = body
+                .get("require_signed_commits")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !block_force_push && require_approvals == 0 && !require_ci && !require_signed_commits
+            {
+                return Err(VecoError::InvalidInput(
+                    "branch protection must enable at least one enforcement option".into(),
+                )
+                .into());
+            }
+            let ref_glob = if raw_pattern.starts_with("refs/") {
+                raw_pattern.to_string()
+            } else {
+                format!("refs/heads/{pattern}")
+            };
+            let canonical = rec.path;
+            let slug = sanitize_protection_slug(pattern)?;
+            let id = format!("protect:{canonical}:{slug}");
+            let deny_id = format!("protect-deny:{canonical}:{slug}");
+            let req_id = format!("protect-req:{canonical}:{slug}");
+            Policy::mutate_locked(
+                &state.config.state_dir,
+                &state.config.policy_path(),
+                |policy| {
+                    policy.rules.retain(|r| r.id != deny_id && r.id != req_id);
+                    if block_force_push {
+                        policy.rules.push(PolicyRule {
+                            id: deny_id,
+                            principals: vec!["*".to_string()],
+                            paths: vec![canonical.clone()],
+                            refs: vec![ref_glob.clone()],
+                            actions: vec!["ref:force-push".to_string(), "ref:delete".to_string()],
+                            effect: Effect::Deny,
+                            bypass: vec!["@admins".to_string()],
+                            require_approvals: None,
+                            require_ci: None,
+                            require_signed_commits: None,
+                        });
+                    }
+                    if require_approvals > 0 || require_ci || require_signed_commits {
+                        policy.rules.push(PolicyRule {
+                            id: req_id,
+                            principals: vec!["*".to_string()],
+                            paths: vec![canonical],
+                            refs: vec![ref_glob],
+                            actions: vec![
+                                "ref:push".to_string(),
+                                "ref:force-push".to_string(),
+                                "patch:merge".to_string(),
+                            ],
+                            effect: Effect::Allow,
+                            bypass: Vec::new(),
+                            require_approvals: (require_approvals > 0).then_some(require_approvals),
+                            require_ci: require_ci.then_some(true),
+                            require_signed_commits: require_signed_commits.then_some(true),
+                        });
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(Json(json!({
+                "id": id,
+                "branch_pattern": pattern,
+                "block_force_push": block_force_push,
+                "require_approvals": require_approvals,
+                "require_ci": require_ci,
+                "require_signed_commits": require_signed_commits,
+            })))
+        }
         "ci/trigger" => {
             authorize(&state, &principal, "repo:write", &rp, None)?;
+            let rec = state.store.get_repo_by_path(&rp)?;
+            let default_ref = rec
+                .as_ref()
+                .map(|r| format!("refs/heads/{}", r.default_branch))
+                .unwrap_or_else(|| "refs/heads/main".to_string());
+            let raw_ref = body
+                .get("ref_name")
+                .or_else(|| body.get("ref"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let gix_repo = crate::git::read::open_gix(&bare)?;
+            let (ref_name, resolved_oid) = match raw_ref {
+                None | Some("HEAD") => {
+                    let oid = crate::git::read::resolve_commit_oid(&gix_repo, Some(&default_ref))?;
+                    (default_ref, oid)
+                }
+                Some(r) if r.starts_with("refs/") => {
+                    let oid = crate::git::read::resolve_commit_oid(&gix_repo, Some(r))?;
+                    (r.to_string(), oid)
+                }
+                Some(r) => {
+                    let head_ref = format!("refs/heads/{r}");
+                    if let Some(oid) =
+                        crate::git::read::resolve_commit_oid(&gix_repo, Some(&head_ref))?
+                    {
+                        (head_ref, Some(oid))
+                    } else {
+                        let tag_ref = format!("refs/tags/{r}");
+                        if let Some(oid) =
+                            crate::git::read::resolve_commit_oid(&gix_repo, Some(&tag_ref))?
+                        {
+                            (tag_ref, Some(oid))
+                        } else {
+                            (head_ref, None)
+                        }
+                    }
+                }
+            };
+            let commit = match body
+                .get("commit")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(c) => c.to_string(),
+                None => resolved_oid
+                    .ok_or_else(|| VecoError::NotFound(format!("ref not found: {ref_name}")))?
+                    .to_string(),
+            };
             let eng = crate::ci::CiEngine::new(
                 state.config.clone(),
                 state.store.clone(),
                 state.bus.clone(),
             );
-            let report = eng
-                .trigger(
-                    &rp,
-                    &str_field(&body, "commit")?,
-                    body.get("ref_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("refs/heads/main"),
-                    &actor,
-                )
-                .await?;
+            let report = eng.trigger(&rp, &commit, &ref_name, &actor).await?;
             Ok(Json(serde_json::to_value(report)?))
         }
         "ci/status" => {
@@ -4968,6 +5320,13 @@ async fn repo_ops_delete(
                 Some(&format!("refs/tags/{name}")),
             )?;
             delete_tag(&bare, name)?;
+            if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                state.store.update_repo(rec.uuid, |r| {
+                    r.release_links.retain(|l| l.tag != name);
+                    r.release_meta.remove(name);
+                    Ok(())
+                })?;
+            }
             Ok(Json(json!({ "deleted": name })))
         }
         "release" => {
@@ -4978,10 +5337,11 @@ async fn repo_ops_delete(
             authorize(&state, &principal, "release:write", &rp, None)?;
             delete_release(&bare, tag)?;
             if let Some(rec) = state.store.get_repo_by_path(&rp)? {
-                let _ = state.store.update_repo(rec.uuid, |r| {
+                state.store.update_repo(rec.uuid, |r| {
                     r.release_links.retain(|l| l.tag != tag);
+                    r.release_meta.remove(tag);
                     Ok(())
-                });
+                })?;
             }
             Ok(Json(json!({ "deleted": tag })))
         }
@@ -5070,6 +5430,84 @@ async fn repo_ops_delete(
             let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
             Ok(Json(serde_json::to_value(eng.remove_mirror(&rp, id)?)?))
         }
+        other if other == "collaborators" || other.starts_with("collaborators/") => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let username = other
+                .strip_prefix("collaborators/")
+                .filter(|s| !s.is_empty())
+                .or(q.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing collaborator username".into()))?;
+            let canonical = rec.path;
+            let rule_id = format!("collab:{canonical}:{}", username.to_ascii_lowercase());
+            Policy::mutate_locked(
+                &state.config.state_dir,
+                &state.config.policy_path(),
+                |policy| {
+                    let before = policy.rules.len();
+                    policy.rules.retain(|r| r.id != rule_id);
+                    if policy.rules.len() == before {
+                        return Err(VecoError::NotFound(format!(
+                            "collaborator not found: {username}"
+                        )));
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(Json(json!({ "username": username, "deleted": true })))
+        }
+        other if other == "branch-protections" || other.starts_with("branch-protections/") => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let raw_id = other
+                .strip_prefix("branch-protections/")
+                .filter(|s| !s.is_empty())
+                .or(q.id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing branch protection id".into()))?;
+            let canonical = rec.path;
+            let prefix = format!("protect:{canonical}:");
+            let slug = raw_id
+                .strip_prefix(&prefix)
+                .or_else(|| {
+                    if !raw_id.contains(':') {
+                        Some(raw_id)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    VecoError::NotFound(format!("branch protection not found: {raw_id}"))
+                })?;
+            let deny_id = format!("protect-deny:{canonical}:{slug}");
+            let req_id = format!("protect-req:{canonical}:{slug}");
+            Policy::mutate_locked(
+                &state.config.state_dir,
+                &state.config.policy_path(),
+                |policy| {
+                    let before = policy.rules.len();
+                    policy.rules.retain(|r| r.id != deny_id && r.id != req_id);
+                    if policy.rules.len() == before {
+                        return Err(VecoError::NotFound(format!(
+                            "branch protection not found: {raw_id}"
+                        )));
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(Json(
+                json!({ "id": format!("{prefix}{slug}"), "deleted": true }),
+            ))
+        }
         other => {
             let scope = Scope {
                 state: &state,
@@ -5081,6 +5519,251 @@ async fn repo_ops_delete(
             Ok(Json(api_tracker::repo_delete(&scope, other, name)?))
         }
     }
+}
+
+fn require_mirror_namespace_auth(principal: &Principal, is_org: bool) -> Result<()> {
+    match principal {
+        Principal::Anonymous => Err(VecoError::Unauthorized("authentication required".into())),
+        Principal::DeployKey { .. } | Principal::Service { .. } => Err(VecoError::Forbidden(
+            "only user principals can update mirror namespaces".into(),
+        )),
+        Principal::User {
+            is_admin,
+            token_scopes,
+            repo_grants,
+            ..
+        } => {
+            if *is_admin {
+                return Ok(());
+            }
+            if repo_grants.as_ref().is_some_and(|g| !g.is_empty()) {
+                return Err(VecoError::Forbidden(
+                    "repository-scoped tokens cannot update mirror namespaces".into(),
+                ));
+            }
+            if let Some(scopes) = token_scopes {
+                let allowed = if is_org {
+                    scopes.iter().any(|s| {
+                        matches!(
+                            s,
+                            TokenScope::Admin | TokenScope::MirrorAdmin | TokenScope::OrgAdmin
+                        )
+                    })
+                } else {
+                    scopes.iter().any(|s| {
+                        matches!(
+                            s,
+                            TokenScope::Admin | TokenScope::MirrorAdmin | TokenScope::Write
+                        )
+                    })
+                };
+                if !allowed {
+                    return Err(VecoError::Forbidden(
+                        "token lacks scope to update mirror namespace".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn set_mirror_namespace_handler(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    Path(owner): Path<String>,
+    Json(body): Json<Value>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    let ns_raw = body
+        .get("namespace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if ns_raw.len() > 256 || ns_raw.chars().any(|c| c.is_control()) {
+        return Err(VecoError::InvalidInput(
+            "mirror namespace must be at most 256 printable characters".into(),
+        )
+        .into());
+    }
+    let ns_opt = (!ns_raw.is_empty()).then(|| ns_raw.to_string());
+    if state.store.get_user(&owner)?.is_some() {
+        require_mirror_namespace_auth(&caller, false)?;
+        require_self_or_admin(&caller, &owner)?;
+        let updated = state.store.update_user(&owner, |u| {
+            u.mirror_namespace = ns_opt.clone();
+            Ok(())
+        })?;
+        return Ok(Json(json!({
+            "owner": owner,
+            "kind": "user",
+            "namespace": updated.mirror_namespace,
+        })));
+    }
+    if let Some(org) = state.store.get_org(&owner)? {
+        require_mirror_namespace_auth(&caller, true)?;
+        let is_org_owner = caller.is_admin()
+            || caller.username().is_some_and(|u| {
+                org.members.iter().any(|m| {
+                    m.username.eq_ignore_ascii_case(u) && m.role == crate::store::OrgRole::Owner
+                })
+            });
+        if !is_org_owner {
+            return Err(VecoError::Forbidden(format!(
+                "only organization owners or admins can update mirror namespace for '{owner}'"
+            ))
+            .into());
+        }
+        let updated = state.store.set_org_mirror_namespace(&owner, ns_opt)?;
+        return Ok(Json(json!({
+            "owner": owner,
+            "kind": "org",
+            "namespace": updated.mirror_namespace,
+        })));
+    }
+    Err(VecoError::NotFound(format!("owner not found: {owner}")).into())
+}
+
+fn collaborator_actions(permission: &str) -> Result<Vec<String>> {
+    match permission {
+        "read" => Ok(vec![
+            "repo:read".into(),
+            "issue:read".into(),
+            "patch:read".into(),
+            "release:read".into(),
+        ]),
+        "write" => Ok(vec![
+            "repo:read".into(),
+            "repo:write".into(),
+            "ref:push".into(),
+            "tag:create".into(),
+            "issue:*".into(),
+            "patch:*".into(),
+            "release:read".into(),
+            "wiki:write".into(),
+        ]),
+        "admin" => Ok(vec![
+            "repo:*".into(),
+            "ref:*".into(),
+            "tag:*".into(),
+            "issue:*".into(),
+            "patch:*".into(),
+            "release:*".into(),
+            "webhook:*".into(),
+            "mirror:admin".into(),
+            "radicle:admin".into(),
+            "wiki:*".into(),
+        ]),
+        other => Err(VecoError::InvalidInput(format!(
+            "invalid collaborator permission '{other}' (expected read, write, or admin)"
+        ))),
+    }
+}
+
+fn infer_collaborator_permission(actions: &[String]) -> &'static str {
+    if actions.iter().any(|a| a == "*" || a == "repo:*") {
+        "admin"
+    } else if actions
+        .iter()
+        .any(|a| a == "repo:write" || a == "ref:push" || a == "patch:*")
+    {
+        "write"
+    } else {
+        "read"
+    }
+}
+
+fn list_repo_collaborators(policy: &Policy, canonical: &str, include_rule_id: bool) -> Vec<Value> {
+    let prefix = format!("collab:{canonical}:");
+    let mut out = Vec::new();
+    for rule in &policy.rules {
+        if rule.id.starts_with(&prefix) && rule.effect == Effect::Allow {
+            let username = rule
+                .principals
+                .first()
+                .and_then(|p| p.strip_prefix("user:"))
+                .or_else(|| rule.id.strip_prefix(&prefix))
+                .unwrap_or("");
+            if !username.is_empty() {
+                let mut entry = json!({
+                    "username": username,
+                    "permission": infer_collaborator_permission(&rule.actions),
+                });
+                if include_rule_id && let Some(obj) = entry.as_object_mut() {
+                    obj.insert("rule_id".to_string(), Value::String(rule.id.clone()));
+                }
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_protection_slug(pattern: &str) -> Result<String> {
+    let mut slug = String::new();
+    for b in pattern.trim().as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '*') {
+            slug.push(c);
+        } else {
+            slug.push_str(&format!("~{b:02x}"));
+        }
+    }
+    if slug.is_empty() || slug.len() > 128 {
+        return Err(VecoError::InvalidInput(format!(
+            "invalid branch protection pattern: {pattern}"
+        )));
+    }
+    Ok(slug)
+}
+
+fn list_repo_branch_protections(policy: &Policy, canonical: &str) -> Vec<Value> {
+    let deny_prefix = format!("protect-deny:{canonical}:");
+    let req_prefix = format!("protect-req:{canonical}:");
+    let mut grouped: std::collections::BTreeMap<String, (String, bool, u32, bool, bool)> =
+        std::collections::BTreeMap::new();
+    for rule in &policy.rules {
+        if let Some(slug) = rule.id.strip_prefix(&deny_prefix) {
+            let pat = rule
+                .refs
+                .first()
+                .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
+                .unwrap_or_else(|| slug.to_string());
+            let entry = grouped
+                .entry(slug.to_string())
+                .or_insert((pat, false, 0, false, false));
+            entry.1 = true;
+        } else if let Some(slug) = rule.id.strip_prefix(&req_prefix) {
+            let pat = rule
+                .refs
+                .first()
+                .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
+                .unwrap_or_else(|| slug.to_string());
+            let entry = grouped
+                .entry(slug.to_string())
+                .or_insert((pat, false, 0, false, false));
+            entry.2 = entry.2.max(rule.require_approvals.unwrap_or(0));
+            entry.3 |= rule.require_ci == Some(true);
+            entry.4 |= rule.require_signed_commits == Some(true);
+        }
+    }
+    grouped
+        .into_iter()
+        .map(
+            |(slug, (pat, block_force_push, require_approvals, require_ci, require_signed))| {
+                json!({
+                    "id": format!("protect:{canonical}:{slug}"),
+                    "branch_pattern": pat,
+                    "block_force_push": block_force_push,
+                    "require_approvals": require_approvals,
+                    "require_ci": require_ci,
+                    "require_signed_commits": require_signed,
+                })
+            },
+        )
+        .collect()
 }
 
 pub(super) fn publish_api_push(

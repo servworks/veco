@@ -80,6 +80,12 @@ pub struct ReleaseInfo {
     /// External binary/artifact links attached to this release (e.g. hosted in `bank`).
     #[serde(default)]
     pub links: Vec<crate::store::ReleaseAssetLink>,
+    /// Whether this release is marked as a draft.
+    #[serde(default)]
+    pub draft: bool,
+    /// Whether this release is marked as a pre-release.
+    #[serde(default)]
+    pub prerelease: bool,
 }
 
 /// Wiki page summary.
@@ -423,6 +429,8 @@ pub fn list_releases(bare_dir: &Path) -> Result<Vec<ReleaseInfo>> {
             author: t.tagger,
             created_at: t.timestamp,
             links: Vec::new(),
+            draft: false,
+            prerelease: false,
         });
     }
     Ok(releases)
@@ -435,6 +443,19 @@ pub fn hydrate_release_links(
 ) {
     for rel in releases {
         rel.links = links.iter().filter(|l| l.tag == rel.tag).cloned().collect();
+    }
+}
+
+/// Attaches persisted `draft` / `prerelease` flags onto each `ReleaseInfo`.
+pub fn hydrate_release_meta(
+    releases: &mut [ReleaseInfo],
+    meta: &std::collections::BTreeMap<String, crate::store::ReleaseMeta>,
+) {
+    for rel in releases {
+        if let Some(m) = meta.get(&rel.tag) {
+            rel.draft = m.draft;
+            rel.prerelease = m.prerelease;
+        }
     }
 }
 
@@ -524,17 +545,33 @@ pub fn delete_release(bare_dir: &Path, tag: &str) -> Result<()> {
 // Wiki (backed by `<repo>.wiki.git`)
 // -----------------------------------------------------------------------------
 
-/// Lists markdown pages in a bare wiki repository.
+/// Lists markdown pages recursively in a bare wiki repository.
 pub fn wiki_list(wiki_dir: &Path) -> Result<Vec<WikiPageInfo>> {
     if !wiki_dir.exists() {
         return Ok(Vec::new());
     }
-    let entries = crate::git::read::list_tree(wiki_dir, None, None)?;
     let mut pages = Vec::new();
+    collect_wiki_pages(wiki_dir, None, 0, &mut pages)?;
+    pages.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(pages)
+}
+
+fn collect_wiki_pages(
+    wiki_dir: &Path,
+    subdir: Option<&str>,
+    depth: usize,
+    out: &mut Vec<WikiPageInfo>,
+) -> Result<()> {
+    if depth > 8 {
+        return Ok(());
+    }
+    let entries = crate::git::read::list_tree(wiki_dir, None, subdir)?;
     for e in entries {
-        if e.kind == "blob" && e.name.ends_with(".md") {
-            let slug = e.name.trim_end_matches(".md").to_string();
-            pages.push(WikiPageInfo {
+        if e.kind == "tree" {
+            collect_wiki_pages(wiki_dir, Some(&e.path), depth + 1, out)?;
+        } else if e.kind == "blob" && e.name.ends_with(".md") {
+            let slug = e.path.strip_suffix(".md").unwrap_or(&e.path).to_string();
+            out.push(WikiPageInfo {
                 slug,
                 path: e.path,
                 oid: e.oid,
@@ -542,7 +579,7 @@ pub fn wiki_list(wiki_dir: &Path) -> Result<Vec<WikiPageInfo>> {
             });
         }
     }
-    Ok(pages)
+    Ok(())
 }
 
 /// Reads a wiki page markdown body by slug.
@@ -600,11 +637,31 @@ pub fn wiki_delete(
 }
 
 fn normalize_wiki_filename(slug: &str) -> Result<String> {
-    let clean = slug.trim().trim_end_matches(".md");
-    if clean.is_empty() || clean.contains('/') || clean.contains("..") || clean.starts_with('.') {
+    let trimmed = slug.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
         return Err(VecoError::InvalidPath(format!("invalid wiki slug: {slug}")));
     }
-    Ok(format!("{clean}.md"))
+    let clean = trimmed.strip_suffix(".md").unwrap_or(trimmed);
+    if clean.is_empty() || clean.ends_with('/') {
+        return Err(VecoError::InvalidPath(format!("invalid wiki slug: {slug}")));
+    }
+    let parts: Vec<&str> = clean.split('/').collect();
+    if parts.len() > 8 {
+        return Err(VecoError::InvalidPath(format!(
+            "wiki slug too deeply nested: {slug}"
+        )));
+    }
+    for seg in &parts {
+        if seg.is_empty() || *seg == "." || *seg == ".." || *seg == ".git" || seg.starts_with('.') {
+            return Err(VecoError::InvalidPath(format!("invalid wiki slug: {slug}")));
+        }
+    }
+    Ok(format!("{}.md", parts.join("/")))
 }
 
 // -----------------------------------------------------------------------------

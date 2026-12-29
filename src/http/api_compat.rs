@@ -112,6 +112,10 @@ struct CreateReleasePayload {
     name: Option<String>,
     #[serde(default)]
     body: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -253,8 +257,8 @@ fn to_compat_release(rel: &ReleaseInfo, domain: &str, repo_canonical: &str) -> V
         "target_commitish": rel.target_commit_oid,
         "name": rel.title,
         "body": rel.body,
-        "draft": false,
-        "prerelease": false,
+        "draft": rel.draft,
+        "prerelease": rel.prerelease,
         "author": { "login": rel.author, "username": rel.author },
         "created_at": rel.created_at,
         "published_at": rel.created_at,
@@ -446,6 +450,7 @@ async fn repo_wildcard_get(
         let mut releases = list_releases(&bare)?;
         if let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) {
             hydrate_release_links(&mut releases, &rec.release_links);
+            crate::git::write::hydrate_release_meta(&mut releases, &rec.release_meta);
         }
         let rel = releases
             .into_iter()
@@ -469,6 +474,7 @@ async fn repo_wildcard_get(
         let mut releases = list_releases(&bare)?;
         if let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) {
             hydrate_release_links(&mut releases, &rec.release_links);
+            crate::git::write::hydrate_release_meta(&mut releases, &rec.release_meta);
         }
         let canonical = rp.canonical();
         let out: Vec<Value> = releases
@@ -893,7 +899,7 @@ async fn repo_wildcard_post(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&payload.tag_name);
-        let rel = create_release(
+        let mut rel = create_release(
             &bare,
             &payload.tag_name,
             target,
@@ -901,6 +907,23 @@ async fn repo_wildcard_post(
             &payload.body,
             &author,
         )?;
+        rel.draft = payload.draft;
+        rel.prerelease = payload.prerelease;
+        if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+            let tag_key = rel.tag.clone();
+            let meta = crate::store::ReleaseMeta {
+                draft: payload.draft,
+                prerelease: payload.prerelease,
+            };
+            state.store.update_repo(rec.uuid, |r| {
+                if meta.draft || meta.prerelease {
+                    r.release_meta.insert(tag_key, meta);
+                } else {
+                    r.release_meta.remove(&tag_key);
+                }
+                Ok(())
+            })?;
+        }
         return Ok((
             StatusCode::CREATED,
             Json(to_compat_release(

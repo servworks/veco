@@ -209,13 +209,13 @@ pub(crate) fn prepare_merge(bare_dir: &Path, req: &MergeRequest) -> Result<(Stri
     Ok((base_oid, result))
 }
 
-/// Verifies that a commit carries a valid cryptographic signature (SSH) or PGP signature header.
+/// Verifies that a commit carries a verified cryptographic signature.
 pub fn commit_has_signature(repo: &gix::Repository, oid_hex: &str) -> Result<bool> {
     let sig = crate::git::verify::verify_commit_signature_self(repo, oid_hex)?;
-    Ok(sig.verified || sig.format == "pgp")
+    Ok(sig.verified)
 }
 
-/// Verifies all commits in `base_oid..head_oid` against registered user SSH keys in `StateStore`.
+/// Verifies all commits in `base_oid..head_oid` against registered user keys in `StateStore`.
 pub fn verify_range_signatures(
     bare_dir: &Path,
     base_oid: &str,
@@ -223,7 +223,7 @@ pub fn verify_range_signatures(
     store: &crate::store::StateStore,
 ) -> Result<()> {
     let repo = open_gix(bare_dir)?;
-    let to_check = list_commits_to_replay(bare_dir, base_oid, head_oid)?;
+    let to_check = list_commits_in_range(bare_dir, base_oid, head_oid)?;
     for cid in &to_check {
         let sig = crate::git::verify::verify_commit_signature(&repo, cid, store)?;
         if !sig.verified {
@@ -242,6 +242,29 @@ struct ReplayCommitMeta {
     author_email: String,
     author_date: String,
     message: String,
+}
+
+fn list_commits_in_range(bare_dir: &Path, base_oid: &str, head_oid: &str) -> Result<Vec<String>> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(bare_dir)
+        .arg("rev-list")
+        .arg("--reverse")
+        .arg("--topo-order")
+        .arg(format!("{base_oid}..{head_oid}"))
+        .output()?;
+    if !out.status.success() {
+        return Err(VecoError::Git(format!(
+            "git rev-list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect())
 }
 
 fn list_commits_to_replay(bare_dir: &Path, base_oid: &str, head_oid: &str) -> Result<Vec<String>> {

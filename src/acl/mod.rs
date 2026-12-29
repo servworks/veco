@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VecoError};
 use crate::path::RepoPath;
-use crate::store::write_atomic;
+use crate::store::{FileLock, lock_file, write_atomic};
 
 pub use audit::{AuditEntry, AuditFilter, AuditLog};
 pub use eval::{AclEngine, AuthzRequest, BranchRequirements, Decision, DecisionReason, TraceStep};
@@ -199,6 +199,84 @@ impl Policy {
         self.validate()?;
         let text = self.to_toml()?;
         write_atomic(path, text.as_bytes(), false)
+    }
+
+    /// Acquires the shared policy lock, validates, and atomically writes `policy.toml`.
+    pub fn save_locked(&self, state_dir: &Path, policy_path: &Path) -> Result<()> {
+        let _lock = FileLock::exclusive(&lock_file(state_dir, "policy"))?;
+        self.save(policy_path)
+    }
+
+    /// Runs a read-modify-write mutation on `policy.toml` under an exclusive advisory lock.
+    pub fn mutate_locked<T, F>(state_dir: &Path, policy_path: &Path, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Policy) -> Result<T>,
+    {
+        let _lock = FileLock::exclusive(&lock_file(state_dir, "policy"))?;
+        let mut policy = Self::load_or_default(policy_path)?;
+        let out = f(&mut policy)?;
+        policy.save(policy_path)?;
+        Ok(out)
+    }
+
+    /// Rewrites repo-scoped collaborator and branch-protection rules when a repository moves.
+    pub fn migrate_repo_rules(
+        &mut self,
+        old_canonical: &str,
+        new_canonical: &str,
+        owner_changed: bool,
+    ) -> bool {
+        let old_collab = format!("collab:{old_canonical}:");
+        let old_deny = format!("protect-deny:{old_canonical}:");
+        let old_req = format!("protect-req:{old_canonical}:");
+        let mut changed = false;
+
+        let mut next = Vec::with_capacity(self.rules.len());
+        for mut rule in self.rules.drain(..) {
+            if let Some(suffix) = rule.id.strip_prefix(&old_collab) {
+                changed = true;
+                if owner_changed {
+                    continue;
+                }
+                rule.id = format!("collab:{new_canonical}:{suffix}");
+                for p in &mut rule.paths {
+                    if p == old_canonical {
+                        *p = new_canonical.to_string();
+                    }
+                }
+            } else if let Some(suffix) = rule.id.strip_prefix(&old_deny) {
+                changed = true;
+                rule.id = format!("protect-deny:{new_canonical}:{suffix}");
+                for p in &mut rule.paths {
+                    if p == old_canonical {
+                        *p = new_canonical.to_string();
+                    }
+                }
+            } else if let Some(suffix) = rule.id.strip_prefix(&old_req) {
+                changed = true;
+                rule.id = format!("protect-req:{new_canonical}:{suffix}");
+                for p in &mut rule.paths {
+                    if p == old_canonical {
+                        *p = new_canonical.to_string();
+                    }
+                }
+            }
+            next.push(rule);
+        }
+        self.rules = next;
+        changed
+    }
+
+    /// Removes repo-scoped collaborator and branch-protection rules when a repository is trashed.
+    pub fn remove_repo_rules(&mut self, canonical: &str) -> bool {
+        let collab = format!("collab:{canonical}:");
+        let deny = format!("protect-deny:{canonical}:");
+        let req = format!("protect-req:{canonical}:");
+        let before = self.rules.len();
+        self.rules.retain(|r| {
+            !r.id.starts_with(&collab) && !r.id.starts_with(&deny) && !r.id.starts_with(&req)
+        });
+        self.rules.len() != before
     }
 
     /// Validates all rule IDs, globs, and group references.

@@ -144,6 +144,22 @@ pub async fn record_post_receive_with_options(
 
     if let Some(ref rec) = repo_rec {
         let _ = crate::git::summary::refresh_repo_language_cache(cfg, store, rec);
+
+        // Clean up stored release metadata and links for tags deleted by push.
+        let deleted_tags: Vec<&str> = updates
+            .iter()
+            .filter(|u| u.new_oid == ZERO_OID)
+            .filter_map(|u| u.ref_name.strip_prefix("refs/tags/"))
+            .collect();
+        if !deleted_tags.is_empty() {
+            let _ = store.update_repo(rec.uuid, |r| {
+                for tag in &deleted_tags {
+                    r.release_meta.remove(*tag);
+                    r.release_links.retain(|l| l.tag != *tag);
+                }
+                Ok(())
+            });
+        }
     }
 
     if create_patch

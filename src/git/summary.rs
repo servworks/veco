@@ -14,7 +14,7 @@ use crate::git::read::{
     CommitInfo, commit_to_info, is_binary_bytes, list_branches, list_tags, open_gix,
     resolve_commit_oid,
 };
-use crate::git::write::{ReleaseInfo, hydrate_release_links, list_releases};
+use crate::git::write::{ReleaseInfo, hydrate_release_links, hydrate_release_meta, list_releases};
 use crate::radicle::{CobStore, IssueState, PatchState};
 use crate::store::{CiStatusRecord, RepoRecord};
 
@@ -81,6 +81,7 @@ pub fn build_repo_summary_with_registry(
     let tags = list_tags(bare_dir).unwrap_or_default();
     let mut releases = list_releases(bare_dir).unwrap_or_default();
     hydrate_release_links(&mut releases, &repo_record.release_links);
+    hydrate_release_meta(&mut releases, &repo_record.release_meta);
     let open_issues = CobStore::list_issues(bare_dir, Some(IssueState::Open))
         .map(|v| v.len())
         .unwrap_or(0);
