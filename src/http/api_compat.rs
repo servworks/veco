@@ -9,7 +9,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
@@ -43,18 +43,37 @@ use crate::store::{
 /// Builds the `/api/v1/*` Gitea-compatibility router.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/v1/version", get(get_version_compat))
+        .route("/api/v1/settings/api", get(get_api_settings_compat))
         .route("/api/v1/user", get(get_current_user))
-        .route("/api/v1/user/repos", post(create_user_repo))
+        .route(
+            "/api/v1/user/repos",
+            get(list_user_repos_compat).post(create_user_repo),
+        )
         .route(
             "/api/v1/user/keys",
             get(list_user_keys_compat).post(create_user_key_compat),
         )
         .route("/api/v1/user/keys/{id}", delete(delete_user_key_compat))
         .route("/api/v1/user/orgs", get(list_user_orgs_compat))
+        .route("/api/v1/users/{username}", get(get_user_compat))
+        .route(
+            "/api/v1/users/{username}/repos",
+            get(list_owner_repos_compat),
+        )
+        .route(
+            "/api/v1/users/{username}/orgs",
+            get(list_named_user_orgs_compat),
+        )
+        .route("/api/v1/orgs", get(list_orgs_compat))
         .route("/api/v1/orgs/{org}", get(get_org_compat))
         .route(
             "/api/v1/orgs/{org}/repos",
             get(list_org_repos_compat).post(create_org_repo),
+        )
+        .route(
+            "/api/v1/notifications",
+            get(list_notifications_compat).put(mark_notifications_read_compat),
         )
         .route("/api/v1/repos/search", get(search_repos_compat))
         .route(
@@ -89,14 +108,23 @@ struct SearchQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CompatLabelRef {
+    Id(i64),
+    Name(String),
+}
+
+#[derive(Debug, Deserialize)]
 struct CreateIssuePayload {
     title: String,
     #[serde(default)]
     body: String,
     #[serde(default)]
-    labels: Vec<String>,
+    labels: Vec<CompatLabelRef>,
     #[serde(default)]
     assignees: Vec<String>,
+    #[serde(default)]
+    assignee: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,9 +185,31 @@ struct CreateAssetJsonPayload {
     platform: Option<String>,
 }
 
+/// Computes a deterministic positive 53-bit signed integer ID safe for Go `int64` and JSON numbers.
+fn stable_compat_id(namespace: &str, raw: &str) -> i64 {
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update(b":");
+    hasher.update(raw.as_bytes());
+    let digest = hasher.finalize();
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&digest[..8]);
+    let val = (u64::from_be_bytes(buf) & 0x001F_FFFF_FFFF_FFFF) as i64;
+    if val == 0 { 1 } else { val }
+}
+
+fn compat_user_stub(username: &str) -> Value {
+    json!({
+        "id": stable_compat_id("user", username),
+        "login": username,
+        "username": username,
+        "full_name": username,
+    })
+}
+
 #[derive(Debug, Serialize)]
 struct CompatRepo {
-    id: String,
+    id: i64,
     name: String,
     full_name: String,
     description: String,
@@ -169,12 +219,18 @@ struct CompatRepo {
     clone_url: String,
     ssh_url: String,
     html_url: String,
+    has_issues: bool,
+    has_pull_requests: bool,
+    has_wiki: bool,
+    has_releases: bool,
     stars_count: usize,
     watchers_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pushed_at: Option<DateTime<Utc>>,
     updated_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
     owner: Value,
+    permissions: Value,
 }
 
 fn to_compat_repo(rec: &RepoRecord, domain: &str, ssh_user: &str) -> CompatRepo {
@@ -182,7 +238,7 @@ fn to_compat_repo(rec: &RepoRecord, domain: &str, ssh_user: &str) -> CompatRepo 
     let owner = parts.first().copied().unwrap_or("");
     let name = parts.last().copied().unwrap_or(&rec.path);
     CompatRepo {
-        id: rec.uuid.to_string(),
+        id: stable_compat_id("repo", &rec.uuid.to_string()),
         name: name.to_string(),
         full_name: rec.path.clone(),
         description: rec.description.clone(),
@@ -192,20 +248,30 @@ fn to_compat_repo(rec: &RepoRecord, domain: &str, ssh_user: &str) -> CompatRepo 
         clone_url: format!("https://{domain}/{}.git", rec.path),
         ssh_url: format!("ssh://{ssh_user}@{domain}/{}.git", rec.path),
         html_url: format!("https://{domain}/{}", rec.path),
+        has_issues: true,
+        has_pull_requests: true,
+        has_wiki: rec.has_wiki,
+        has_releases: true,
         stars_count: rec.stars.len(),
         watchers_count: rec.watchers.len(),
         pushed_at: rec.pushed_at,
         updated_at: rec.last_activity_at(),
-        owner: json!({
-            "login": owner,
-            "username": owner,
+        created_at: rec.created_at,
+        owner: compat_user_stub(owner),
+        permissions: json!({
+            "admin": true,
+            "push": true,
+            "pull": true,
         }),
     }
 }
 
-fn to_compat_issue(issue: &Issue) -> Value {
+fn to_compat_issue(issue: &Issue, domain: &str, repo_canonical: &str) -> Value {
+    let parts: Vec<&str> = repo_canonical.split('/').collect();
+    let owner = parts.first().copied().unwrap_or("");
+    let name = parts.last().copied().unwrap_or(repo_canonical);
     json!({
-        "id": issue.id,
+        "id": stable_compat_id("issue", &issue.id),
         "number": issue.number,
         "title": issue.title,
         "body": issue.description,
@@ -213,10 +279,22 @@ fn to_compat_issue(issue: &Issue) -> Value {
             IssueState::Open => "open",
             IssueState::Closed => "closed",
         },
-        "user": { "login": issue.author, "username": issue.author },
-        "labels": issue.labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>(),
-        "assignees": issue.assignees.iter().map(|a| json!({ "login": a })).collect::<Vec<_>>(),
+        "user": compat_user_stub(&issue.author),
+        "labels": issue.labels.iter().map(|l| json!({
+            "id": stable_compat_id("label", l),
+            "name": l,
+            "color": "6b7280",
+        })).collect::<Vec<_>>(),
+        "assignees": issue.assignees.iter().map(|a| compat_user_stub(a)).collect::<Vec<_>>(),
         "comments": issue.comments.len(),
+        "html_url": format!("https://{domain}/{repo_canonical}/issues/{}", issue.number),
+        "url": format!("https://{domain}/api/v1/repos/{repo_canonical}/issues/{}", issue.number),
+        "repository": {
+            "id": stable_compat_id("repo", repo_canonical),
+            "name": name,
+            "owner": owner,
+            "full_name": repo_canonical,
+        },
         "created_at": issue.created_at,
         "updated_at": issue.updated_at,
     })
@@ -224,9 +302,9 @@ fn to_compat_issue(issue: &Issue) -> Value {
 
 fn to_compat_comment(comment: &CobComment) -> Value {
     json!({
-        "id": comment.id,
+        "id": stable_compat_id("comment", &comment.id),
         "body": comment.body,
-        "user": { "login": comment.author, "username": comment.author },
+        "user": compat_user_stub(&comment.author),
         "created_at": comment.created_at,
         "updated_at": comment.edited_at.unwrap_or(comment.created_at),
     })
@@ -240,29 +318,60 @@ fn to_compat_pull(patch: &Patch, domain: &str, repo_canonical: &str) -> Value {
     let merged = patch.state == PatchState::Merged;
     let merged_at = patch.merges.last().map(|m| m.merged_at);
     let merge_commit_sha = patch.merges.last().map(|m| m.commit_oid.clone());
+    let base_repo_id = stable_compat_id("repo", repo_canonical);
+    let head_repo_id = patch
+        .head_repo_uuid
+        .map(|u| stable_compat_id("repo", &u.to_string()))
+        .unwrap_or(base_repo_id);
+    let base_parts: Vec<&str> = repo_canonical.split('/').collect();
+    let base_owner = base_parts.first().copied().unwrap_or("");
+    let base_name = base_parts.last().copied().unwrap_or(repo_canonical);
+    let head_canonical = patch.head_repo_path.as_deref().unwrap_or(repo_canonical);
+    let head_parts: Vec<&str> = head_canonical.split('/').collect();
+    let head_owner = head_parts.first().copied().unwrap_or("");
+    let head_name = head_parts.last().copied().unwrap_or(head_canonical);
+    let make_branch_repo = |id: i64, owner: &str, name: &str, full: &str| {
+        json!({
+            "id": id,
+            "name": name,
+            "full_name": full,
+            "owner": compat_user_stub(owner),
+            "clone_url": format!("https://{domain}/{full}.git"),
+            "html_url": format!("https://{domain}/{full}"),
+        })
+    };
     json!({
-        "id": patch.id,
+        "id": stable_compat_id("pull", &patch.id),
         "number": patch.number,
         "title": patch.title,
         "body": patch.description,
         "state": state,
         "draft": patch.state == PatchState::Draft,
         "merged": merged,
+        "mergeable": !merged,
         "merged_at": merged_at,
         "merge_commit_sha": merge_commit_sha,
-        "user": { "login": patch.author, "username": patch.author },
+        "user": compat_user_stub(&patch.author),
         "base": {
             "ref": patch.base_branch,
             "sha": patch.base_oid,
             "label": patch.base_branch,
+            "repo_id": base_repo_id,
+            "repo": make_branch_repo(base_repo_id, base_owner, base_name, repo_canonical),
         },
         "head": {
             "ref": patch.head_branch,
             "sha": patch.head_oid,
             "label": patch.head_repo_path.as_ref().map(|p| format!("{p}:{}", patch.head_branch)).unwrap_or_else(|| patch.head_branch.clone()),
+            "repo_id": head_repo_id,
+            "repo": make_branch_repo(head_repo_id, head_owner, head_name, head_canonical),
             "repo_path": patch.head_repo_path,
         },
-        "labels": patch.labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>(),
+        "labels": patch.labels.iter().map(|l| json!({
+            "id": stable_compat_id("label", l),
+            "name": l,
+            "color": "6b7280",
+        })).collect::<Vec<_>>(),
         "comments": patch.comments.len(),
         "html_url": format!("https://{domain}/{repo_canonical}/pulls/{}", patch.number),
         "created_at": patch.created_at,
@@ -277,8 +386,8 @@ fn to_compat_review(rev: &PatchReview) -> Value {
         ReviewVerdict::Comment => "COMMENT",
     };
     json!({
-        "id": rev.id,
-        "user": { "login": rev.reviewer, "username": rev.reviewer },
+        "id": stable_compat_id("review", &rev.id),
+        "user": compat_user_stub(&rev.reviewer),
         "body": rev.summary,
         "state": state,
         "commit_id": rev.revision_id,
@@ -288,7 +397,8 @@ fn to_compat_review(rev: &PatchReview) -> Value {
 
 fn to_compat_hook(hook: &WebhookConfig) -> Value {
     json!({
-        "id": hook.id.to_string(),
+        "id": stable_compat_id("hook", &hook.id.to_string()),
+        "uuid": hook.id.to_string(),
         "type": "gitea",
         "active": hook.active,
         "events": hook.events,
@@ -307,7 +417,8 @@ fn to_compat_key(key: &SshKeyRecord) -> Value {
         SshKeyKind::User { .. } => false,
     };
     json!({
-        "id": key.id.to_string(),
+        "id": stable_compat_id("key", &key.id.to_string()),
+        "uuid": key.id.to_string(),
         "title": key.title,
         "key": key.public_key,
         "fingerprint": key.fingerprint,
@@ -320,7 +431,7 @@ fn to_compat_label(label: &LabelRecord, idx: usize) -> Value {
     json!({
         "id": idx + 1,
         "name": label.name,
-        "color": label.color,
+        "color": label.color.trim_start_matches('#'),
         "description": label.description,
     })
 }
@@ -343,7 +454,7 @@ fn to_compat_org(org: &OrgRecord) -> Value {
         OrgVisibility::Private => "private",
     };
     json!({
-        "id": org.name,
+        "id": stable_compat_id("org", &org.name),
         "username": org.name,
         "name": org.name,
         "full_name": org.display_name,
@@ -471,7 +582,9 @@ async fn delete_user_key_compat(
         .into_iter()
         .find(|k| {
             matches!(k.kind, SshKeyKind::User { .. })
-                && (k.id.to_string() == id || k.fingerprint == id)
+                && (k.id.to_string() == id
+                    || k.fingerprint == id
+                    || stable_compat_id("key", &k.id.to_string()).to_string() == id)
         })
         .ok_or_else(|| VecoError::NotFound(format!("SSH key not found: {id}")))?;
     let owns = matches!(&existing.kind, SshKeyKind::User { username: u, .. } if u.eq_ignore_ascii_case(username));
@@ -642,12 +755,215 @@ fn to_compat_release(rel: &ReleaseInfo, domain: &str, repo_canonical: &str) -> V
         "body": rel.body,
         "draft": rel.draft,
         "prerelease": rel.prerelease,
-        "author": { "login": rel.author, "username": rel.author },
+        "author": compat_user_stub(&rel.author),
         "created_at": rel.created_at,
         "published_at": rel.created_at,
         "html_url": format!("https://{domain}/{repo_canonical}/releases/tag/{}", rel.tag),
         "assets": assets,
     })
+}
+
+async fn get_version_compat() -> Json<Value> {
+    Json(json!({
+        "version": format!("1.22.0+veco-{}", env!("CARGO_PKG_VERSION")),
+    }))
+}
+
+async fn get_api_settings_compat() -> Json<Value> {
+    Json(json!({
+        "default_paging_num": 30,
+        "max_response_items": 200,
+        "default_git_trees_per_page": 1000,
+        "default_max_blob_size": 10485760,
+    }))
+}
+
+async fn get_user_compat(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let user = state
+        .store
+        .get_user(&username)?
+        .ok_or_else(|| VecoError::NotFound(format!("user not found: {username}")))?;
+    Ok(Json(json!({
+        "id": stable_compat_id("user", &user.username),
+        "login": user.username,
+        "username": user.username,
+        "full_name": user.display_name,
+        "active": true,
+        "created": user.created_at,
+    })))
+}
+
+async fn list_named_user_orgs_compat(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    let orgs: Vec<Value> = state
+        .store
+        .list_orgs()?
+        .into_iter()
+        .filter(|o| {
+            let member = o
+                .members
+                .iter()
+                .any(|m| m.username.eq_ignore_ascii_case(&username));
+            if !member {
+                return false;
+            }
+            match o.visibility {
+                OrgVisibility::Public => true,
+                OrgVisibility::Limited => !matches!(principal, Principal::Anonymous),
+                OrgVisibility::Private => {
+                    principal.is_admin()
+                        || principal.username().is_some_and(|u| {
+                            o.members.iter().any(|m| m.username.eq_ignore_ascii_case(u))
+                        })
+                }
+            }
+        })
+        .map(|o| to_compat_org(&o))
+        .collect();
+    Ok(Json(Value::Array(orgs)))
+}
+
+async fn list_owner_repos_compat(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    Path(owner): Path<String>,
+    Query(q): Query<SearchQuery>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    let prefix = format!("{}/", owner.trim().to_ascii_lowercase());
+    let policy = Policy::load_or_default(&state.config.policy_path())?;
+    let acl = AclEngine::new(policy, state.store.clone());
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let page = q.page.unwrap_or(1).max(1);
+    let skip = (page - 1).saturating_mul(limit);
+    let mut repos = Vec::new();
+    for rec in state.store.list_repos()? {
+        if !rec.path.to_ascii_lowercase().starts_with(&prefix) {
+            continue;
+        }
+        if let Ok(rp) = RepoPath::parse(&rec.path)
+            && acl
+                .evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: "repo:read".into(),
+                    path: rp,
+                    ref_name: None,
+                    repo: Some(rec.clone()),
+                })?
+                .allowed
+        {
+            repos.push(serde_json::to_value(to_compat_repo(
+                &rec,
+                &state.config.domain,
+                &state.config.server.ssh_user,
+            ))?);
+        }
+    }
+    let slice: Vec<_> = repos.into_iter().skip(skip).take(limit).collect();
+    Ok(Json(Value::Array(slice)))
+}
+
+async fn list_orgs_compat(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    let orgs: Vec<Value> = state
+        .store
+        .list_orgs()?
+        .into_iter()
+        .filter(|o| match o.visibility {
+            OrgVisibility::Public => true,
+            OrgVisibility::Limited => !matches!(principal, Principal::Anonymous),
+            OrgVisibility::Private => {
+                principal.is_admin()
+                    || principal.username().is_some_and(|u| {
+                        o.members.iter().any(|m| m.username.eq_ignore_ascii_case(u))
+                    })
+            }
+        })
+        .map(|o| to_compat_org(&o))
+        .collect();
+    Ok(Json(Value::Array(orgs)))
+}
+
+async fn list_user_repos_compat(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    Query(q): Query<SearchQuery>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    if matches!(principal, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    }
+    let policy = Policy::load_or_default(&state.config.policy_path())?;
+    let acl = AclEngine::new(policy, state.store.clone());
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let page = q.page.unwrap_or(1).max(1);
+    let skip = (page - 1).saturating_mul(limit);
+    let mut repos = Vec::new();
+    for rec in state.store.list_repos()? {
+        if let Ok(rp) = RepoPath::parse(&rec.path)
+            && acl
+                .evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: "repo:read".into(),
+                    path: rp,
+                    ref_name: None,
+                    repo: Some(rec.clone()),
+                })?
+                .allowed
+        {
+            repos.push(serde_json::to_value(to_compat_repo(
+                &rec,
+                &state.config.domain,
+                &state.config.server.ssh_user,
+            ))?);
+        }
+    }
+    let slice: Vec<_> = repos.into_iter().skip(skip).take(limit).collect();
+    Ok(Json(Value::Array(slice)))
+}
+
+async fn list_notifications_compat(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    if matches!(principal, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    }
+    Ok(Json(Value::Array(Vec::new())))
+}
+
+async fn mark_notifications_read_compat(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> std::result::Result<StatusCode, ApiError> {
+    let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
+    if matches!(principal, Principal::Anonymous) {
+        return Err(VecoError::Unauthorized("authentication required".into()).into());
+    }
+    Ok(StatusCode::RESET_CONTENT)
 }
 
 async fn get_current_user(
@@ -666,11 +982,13 @@ async fn get_current_user(
         .get_user(&username)?
         .ok_or_else(|| VecoError::NotFound(format!("user not found: {username}")))?;
     Ok(Json(json!({
+        "id": stable_compat_id("user", &user.username),
         "login": user.username,
         "username": user.username,
         "full_name": user.display_name,
         "email": user.email,
         "is_admin": is_admin,
+        "active": true,
         "created": user.created_at,
     })))
 }
@@ -911,6 +1229,60 @@ async fn repo_wildcard_get(
         return Ok(Json(Value::Array(out)).into_response());
     }
 
+    // GET /api/v1/repos/{*repo}/branch_protections
+    if let Some(repo_str) = trimmed
+        .strip_suffix("/branch_protections")
+        .filter(|s| s.contains('/'))
+    {
+        let rp = RepoPath::parse(repo_str)?;
+        check_acl(&state, &principal, "repo:read", &rp)?;
+        let policy = Policy::load_or_default(&state.config.policy_path())?;
+        let canonical = rp.canonical();
+        let deny_prefix = format!("protect-deny:{canonical}:");
+        let req_prefix = format!("protect-req:{canonical}:");
+        let mut by_rule: std::collections::BTreeMap<String, (String, bool, u32, bool, bool)> =
+            std::collections::BTreeMap::new();
+        for rule in &policy.rules {
+            if let Some(slug) = rule.id.strip_prefix(&deny_prefix) {
+                let pat = rule
+                    .refs
+                    .first()
+                    .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
+                    .unwrap_or_else(|| slug.to_string());
+                let entry = by_rule
+                    .entry(pat.clone())
+                    .or_insert((pat, false, 0, false, false));
+                entry.1 = true;
+            } else if let Some(slug) = rule.id.strip_prefix(&req_prefix) {
+                let pat = rule
+                    .refs
+                    .first()
+                    .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
+                    .unwrap_or_else(|| slug.to_string());
+                let entry = by_rule
+                    .entry(pat.clone())
+                    .or_insert((pat, false, 0, false, false));
+                entry.2 = entry.2.max(rule.require_approvals.unwrap_or(0));
+                entry.3 |= rule.require_ci == Some(true);
+                entry.4 |= rule.require_signed_commits == Some(true);
+            }
+        }
+        let out: Vec<Value> = by_rule
+            .into_values()
+            .map(|(pat, block_force, approvals, req_ci, req_signed)| {
+                json!({
+                    "rule_name": pat,
+                    "branch_name": pat,
+                    "enable_push": !block_force,
+                    "required_approvals": approvals,
+                    "enable_status_check": req_ci,
+                    "require_signed_commits": req_signed,
+                })
+            })
+            .collect();
+        return Ok(Json(Value::Array(out)).into_response());
+    }
+
     // GET /api/v1/repos/{*repo}/branches/{*branch}
     if let Some((repo_str, branch_name)) =
         split_compat_repo_subpath(&state.store, trimmed, "/branches/")
@@ -924,7 +1296,13 @@ async fn repo_wildcard_get(
             .ok_or_else(|| VecoError::NotFound(format!("branch not found: {branch_name}")))?;
         return Ok(Json(json!({
             "name": br.name,
-            "commit": { "id": br.commit_oid, "message": br.subject, "timestamp": br.timestamp },
+            "commit": {
+                "id": br.commit_oid,
+                "message": br.subject,
+                "author": { "name": br.author, "email": "", "username": br.author },
+                "committer": { "name": br.author, "email": "", "username": br.author },
+                "timestamp": br.timestamp,
+            },
         }))
         .into_response());
     }
@@ -942,7 +1320,13 @@ async fn repo_wildcard_get(
             .map(|b| {
                 json!({
                     "name": b.name,
-                    "commit": { "id": b.commit_oid, "message": b.subject, "timestamp": b.timestamp },
+                    "commit": {
+                        "id": b.commit_oid,
+                        "message": b.subject,
+                        "author": { "name": b.author, "email": "", "username": b.author },
+                        "committer": { "name": b.author, "email": "", "username": b.author },
+                        "timestamp": b.timestamp,
+                    },
                 })
             })
             .collect();
@@ -1029,6 +1413,27 @@ async fn repo_wildcard_get(
         return download_release_asset_compat(&state, &principal, repo_str, release_id, asset_name);
     }
 
+    // GET /api/v1/repos/{*repo}/notifications
+    if let Some(repo_str) = trimmed
+        .strip_suffix("/notifications")
+        .filter(|s| s.contains('/'))
+    {
+        let rp = RepoPath::parse(repo_str)?;
+        check_acl(&state, &principal, "repo:read", &rp)?;
+        return Ok(Json(Value::Array(Vec::new())).into_response());
+    }
+
+    // GET /api/v1/repos/{*repo}/commits/{ref}/status (combined commit status for `tea pulls <n>`)
+    if let Some(prefix) = trimmed.strip_suffix("/status")
+        && let Some((repo_str, ref_spec)) = prefix.rsplit_once("/commits/")
+        && repo_str.contains('/')
+        && !ref_spec.is_empty()
+    {
+        return Ok(
+            combined_commit_status_compat(&state, &principal, repo_str, ref_spec)?.into_response(),
+        );
+    }
+
     if let Some(prefix) = trimmed.strip_suffix("/statuses")
         && let Some((repo_str, ref_spec)) = prefix.rsplit_once("/commits/")
         && repo_str.contains('/')
@@ -1111,11 +1516,174 @@ async fn repo_wildcard_get(
         return Ok(Json(Value::Array(out)).into_response());
     }
 
+    // GET /api/v1/repos/{*repo}/issues/{index}/reactions
+    if let Some(prefix) = trimmed.strip_suffix("/reactions")
+        && let Some((repo_str, index)) = prefix.rsplit_once("/issues/")
+        && repo_str.contains('/')
+        && !index.is_empty()
+        && !index.contains('/')
+    {
+        let rp = RepoPath::parse(repo_str)?;
+        check_acl(&state, &principal, "issue:read", &rp)?;
+        let bare = rp.bare_disk_path(&state.config.repos_dir);
+        let (reactions, created_at) = if let Ok(issue) = CobStore::get_issue(&bare, index) {
+            (issue.reactions, issue.updated_at)
+        } else {
+            let patch = CobStore::get_patch(&bare, index)?;
+            (patch.reactions, patch.updated_at)
+        };
+        let mut out = Vec::new();
+        for (emoji, users) in reactions {
+            for u in users {
+                out.push(json!({
+                    "user": compat_user_stub(&u),
+                    "content": emoji,
+                    "created_at": created_at,
+                }));
+            }
+        }
+        return Ok(Json(Value::Array(out)).into_response());
+    }
+
+    // GET /api/v1/repos/{*repo}/issues/{index}/comments
+    if let Some(prefix) = trimmed.strip_suffix("/comments")
+        && let Some((repo_str, index)) = prefix.rsplit_once("/issues/")
+        && repo_str.contains('/')
+        && !index.is_empty()
+        && !index.contains('/')
+    {
+        let rp = RepoPath::parse(repo_str)?;
+        check_acl(&state, &principal, "issue:read", &rp)?;
+        let bare = rp.bare_disk_path(&state.config.repos_dir);
+        let comments = if let Ok(issue) = CobStore::get_issue(&bare, index) {
+            issue.comments
+        } else {
+            CobStore::get_patch(&bare, index)?.comments
+        };
+        let out: Vec<Value> = comments.iter().map(to_compat_comment).collect();
+        return Ok(Json(Value::Array(out)).into_response());
+    }
+
+    // GET /api/v1/repos/{*repo}/issues/{index}/timeline
+    if let Some(prefix) = trimmed.strip_suffix("/timeline")
+        && let Some((repo_str, index)) = prefix.rsplit_once("/issues/")
+        && repo_str.contains('/')
+        && !index.is_empty()
+        && !index.contains('/')
+    {
+        let rp = RepoPath::parse(repo_str)?;
+        check_acl(&state, &principal, "issue:read", &rp)?;
+        let bare = rp.bare_disk_path(&state.config.repos_dir);
+        let comments = if let Ok(issue) = CobStore::get_issue(&bare, index) {
+            issue.comments
+        } else {
+            CobStore::get_patch(&bare, index)?.comments
+        };
+        let out: Vec<Value> = comments
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": stable_compat_id("comment", &c.id),
+                    "type": "comment",
+                    "body": c.body,
+                    "user": compat_user_stub(&c.author),
+                    "created_at": c.created_at,
+                    "updated_at": c.edited_at.unwrap_or(c.created_at),
+                })
+            })
+            .collect();
+        return Ok(Json(Value::Array(out)).into_response());
+    }
+
+    // GET /api/v1/repos/{*repo}/issues/{index}
+    if let Some((repo_str, index)) = trimmed.rsplit_once("/issues/")
+        && repo_str.contains('/')
+        && !index.is_empty()
+        && !index.contains('/')
+    {
+        let rp = RepoPath::parse(repo_str)?;
+        check_acl(&state, &principal, "issue:read", &rp)?;
+        let issue = CobStore::get_issue(&rp.bare_disk_path(&state.config.repos_dir), index)?;
+        return Ok(Json(to_compat_issue(
+            &issue,
+            &state.config.domain,
+            &rp.canonical(),
+        ))
+        .into_response());
+    }
+
+    // GET /api/v1/repos/{*repo}/releases/{id}
+    if let Some((repo_str, rel_id)) = trimmed.rsplit_once("/releases/")
+        && repo_str.contains('/')
+        && !rel_id.is_empty()
+        && !rel_id.contains('/')
+    {
+        let rp = RepoPath::parse(repo_str)?;
+        check_acl(&state, &principal, "release:read", &rp)?;
+        let bare = rp.bare_disk_path(&state.config.repos_dir);
+        let mut releases = list_releases(&bare)?;
+        if let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) {
+            hydrate_release_links(&mut releases, &rec.release_links);
+            crate::git::write::hydrate_release_meta(&mut releases, &rec.release_meta);
+        }
+        let rel = releases
+            .into_iter()
+            .find(|r| release_id_for_tag(&r.tag).to_string() == rel_id || r.tag == rel_id)
+            .ok_or_else(|| VecoError::NotFound(format!("release not found: {rel_id}")))?;
+        return Ok(Json(to_compat_release(
+            &rel,
+            &state.config.domain,
+            &rp.canonical(),
+        ))
+        .into_response());
+    }
+
+    // GET /api/v1/repos/{*repo}/milestones/{id}
+    if let Some((repo_str, ms_id)) = trimmed.rsplit_once("/milestones/")
+        && repo_str.contains('/')
+        && !ms_id.is_empty()
+        && !ms_id.contains('/')
+    {
+        let rp = RepoPath::parse(repo_str)?;
+        check_acl(&state, &principal, "issue:read", &rp)?;
+        let rec = state
+            .store
+            .get_repo_by_path(&rp)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+        let found = rec
+            .milestones
+            .iter()
+            .enumerate()
+            .find(|(i, m)| (i + 1).to_string() == ms_id || m.title.eq_ignore_ascii_case(ms_id))
+            .ok_or_else(|| VecoError::NotFound(format!("milestone not found: {ms_id}")))?;
+        return Ok(Json(to_compat_milestone(found.1, found.0)).into_response());
+    }
+
     if let Some(repo_str) = trimmed.strip_suffix("/issues").filter(|s| s.contains('/')) {
         let rp = RepoPath::parse(repo_str)?;
         check_acl(&state, &principal, "issue:read", &rp)?;
-        let issues = CobStore::list_issues(&rp.bare_disk_path(&state.config.repos_dir), None)?;
-        let out: Vec<Value> = issues.iter().map(to_compat_issue).collect();
+        let state_filter = query.get("state").map(|s| s.to_ascii_lowercase());
+        let q_filter = query
+            .get("q")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let mut issues = CobStore::list_issues(&rp.bare_disk_path(&state.config.repos_dir), None)?;
+        match state_filter.as_deref() {
+            Some("open") => issues.retain(|i| i.state == IssueState::Open),
+            Some("closed") => issues.retain(|i| i.state == IssueState::Closed),
+            _ => {}
+        }
+        if let Some(needle) = q_filter {
+            issues.retain(|i| {
+                i.title.to_ascii_lowercase().contains(&needle)
+                    || i.description.to_ascii_lowercase().contains(&needle)
+            });
+        }
+        let canonical = rp.canonical();
+        let out: Vec<Value> = issues
+            .iter()
+            .map(|i| to_compat_issue(i, &state.config.domain, &canonical))
+            .collect();
         return Ok(Json(Value::Array(out)).into_response());
     }
 
@@ -1184,6 +1752,51 @@ fn download_release_asset_compat(
     }
 
     Err(VecoError::NotFound(format!("release asset not found: {safe_name}")).into())
+}
+
+fn combined_commit_status_compat(
+    state: &AppState,
+    principal: &Principal,
+    repo_str: &str,
+    ref_spec: &str,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let rp = RepoPath::parse(repo_str)?;
+    check_acl(state, principal, "repo:read", &rp)?;
+    let bare = rp.bare_disk_path(&state.config.repos_dir);
+    let resolved_sha =
+        if (7..=64).contains(&ref_spec.len()) && ref_spec.bytes().all(|b| b.is_ascii_hexdigit()) {
+            ref_spec.to_ascii_lowercase()
+        } else {
+            let repo = open_gix(&bare)?;
+            resolve_commit_oid(&repo, Some(ref_spec))?
+                .ok_or_else(|| VecoError::NotFound(format!("ref not found: {ref_spec}")))?
+                .to_string()
+        };
+    let ci = CiEngine::new(state.config.clone(), state.store.clone(), state.bus.clone());
+    let statuses = ci.list_statuses(&rp, Some(&resolved_sha))?;
+    let overall = if statuses.is_empty() {
+        ""
+    } else if statuses
+        .iter()
+        .any(|s| matches!(s.state.as_str(), "failure" | "error"))
+    {
+        "failure"
+    } else if statuses.iter().any(|s| s.state == "pending") {
+        "pending"
+    } else {
+        "success"
+    };
+    let out: Vec<Value> = statuses
+        .iter()
+        .enumerate()
+        .map(|(i, s)| to_compat_status(s, i + 1))
+        .collect();
+    Ok(Json(json!({
+        "state": overall,
+        "sha": resolved_sha,
+        "total_count": out.len(),
+        "statuses": out,
+    })))
 }
 
 fn list_commit_statuses_compat(
@@ -2049,12 +2662,36 @@ async fn repo_wildcard_post(
     let payload: CreateIssuePayload = serde_json::from_slice(&body)
         .map_err(|e| VecoError::InvalidInput(format!("invalid issue payload: {e}")))?;
 
+    let repo_rec = state.store.get_repo_by_path(&rp)?;
+    let labels: Vec<String> = payload
+        .labels
+        .into_iter()
+        .filter_map(|l| match l {
+            CompatLabelRef::Name(name) => Some(name),
+            CompatLabelRef::Id(id) => repo_rec
+                .as_ref()
+                .and_then(|r| {
+                    id.checked_sub(1)
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|idx| r.labels.get(idx))
+                })
+                .map(|lbl| lbl.name.clone()),
+        })
+        .collect();
+    let mut assignees = payload.assignees;
+    if let Some(single) = payload.assignee
+        && !single.trim().is_empty()
+        && !assignees.contains(&single)
+    {
+        assignees.push(single);
+    }
+
     let issue = CobStore::create_issue(
         &rp.bare_disk_path(&state.config.repos_dir),
         &payload.title,
         &payload.body,
-        payload.labels,
-        payload.assignees,
+        labels,
+        assignees,
         &author,
     )?;
     if let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) {
@@ -2066,7 +2703,14 @@ async fn repo_wildcard_post(
             actor,
         });
     }
-    Ok((StatusCode::CREATED, Json(to_compat_issue(&issue))))
+    Ok((
+        StatusCode::CREATED,
+        Json(to_compat_issue(
+            &issue,
+            &state.config.domain,
+            &rp.canonical(),
+        )),
+    ))
 }
 
 async fn repo_wildcard_patch(
@@ -2184,7 +2828,11 @@ async fn repo_wildcard_patch(
             actor,
         });
     }
-    Ok(Json(to_compat_issue(&issue)))
+    Ok(Json(to_compat_issue(
+        &issue,
+        &state.config.domain,
+        &rp.canonical(),
+    )))
 }
 
 async fn repo_wildcard_put(
@@ -2301,8 +2949,19 @@ async fn repo_wildcard_delete(
     {
         let rp = RepoPath::parse(repo_str)?;
         check_acl(&state, &principal, "webhook:admin", &rp)?;
-        let uid = uuid::Uuid::parse_str(hook_id)
-            .map_err(|_| VecoError::InvalidInput(format!("invalid webhook id: {hook_id}")))?;
+        let uid = if let Ok(parsed) = uuid::Uuid::parse_str(hook_id) {
+            parsed
+        } else {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            rec.webhooks
+                .iter()
+                .find(|h| stable_compat_id("hook", &h.id.to_string()).to_string() == hook_id)
+                .map(|h| h.id)
+                .ok_or_else(|| VecoError::NotFound(format!("webhook not found: {hook_id}")))?
+        };
         let engine = crate::webhooks::WebhookEngine::new(state.config.clone(), state.store.clone());
         engine.remove_webhook(&rp, uid)?;
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -2325,7 +2984,9 @@ async fn repo_wildcard_delete(
             .list_ssh_keys()?
             .into_iter()
             .find(|k| {
-                (k.id.to_string() == key_id || k.fingerprint == key_id)
+                (k.id.to_string() == key_id
+                    || k.fingerprint == key_id
+                    || stable_compat_id("key", &k.id.to_string()).to_string() == key_id)
                     && matches!(k.kind, SshKeyKind::Deploy { repo_uuid, .. } if repo_uuid == rec.uuid)
             })
             .ok_or_else(|| VecoError::NotFound(format!("deploy key not found: {key_id}")))?;
