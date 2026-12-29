@@ -496,7 +496,7 @@ impl RadicleEngine {
             .count();
 
         let all_seeded = if self.config.radicle.enabled {
-            self.list_seeded_repos().unwrap_or_default()
+            self.list_seeded_repos_inner(is_admin).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -532,14 +532,22 @@ impl RadicleEngine {
         };
         let routing_entries = profile
             .as_ref()
-            .and_then(|p| p.routing().ok())
-            .map(|r| {
+            .and_then(|p| {
+                let r = p.routing().ok()?;
+                let total = r.len().unwrap_or(0);
                 if is_admin {
-                    r.len().unwrap_or(0)
+                    Some(total)
                 } else {
-                    r.entries()
-                        .map(|iter| iter.filter(|(rid, _)| self.is_rid_public(*rid)).count())
-                        .unwrap_or(0)
+                    let private_rids = self.private_rids_set(p);
+                    if private_rids.is_empty() {
+                        Some(total)
+                    } else {
+                        let hidden: usize = private_rids
+                            .iter()
+                            .map(|rid| r.get(rid).map(|nids| nids.len()).unwrap_or(0))
+                            .sum();
+                        Some(total.saturating_sub(hidden))
+                    }
                 }
             })
             .unwrap_or(0);
@@ -656,6 +664,54 @@ impl RadicleEngine {
             guard.insert(cache_key, (Instant::now(), summary.clone()));
         }
         summary
+    }
+
+    /// Collects the set of local private RIDs in a single pass over storage, repos, and trash.
+    pub(crate) fn private_rids_set(
+        &self,
+        profile: &radicle::Profile,
+    ) -> std::collections::HashSet<RepoId> {
+        let mut private = std::collections::HashSet::new();
+        let mut public_in_storage = std::collections::HashSet::new();
+        if let Ok(infos) = profile.storage.repositories() {
+            for info in infos {
+                if info.doc.is_public() {
+                    public_in_storage.insert(info.rid);
+                } else {
+                    private.insert(info.rid);
+                }
+            }
+        }
+        if let Ok(repos) = self.store.list_repos() {
+            for rec in repos {
+                if rec.private
+                    && let Some(rid) = rec
+                        .rid
+                        .as_deref()
+                        .or(rec.radicle.rid.as_deref())
+                        .and_then(|s| RepoId::from_str(s).ok())
+                    && !public_in_storage.contains(&rid)
+                {
+                    private.insert(rid);
+                }
+            }
+        }
+        if let Ok(trashed) = self.store.list_trash() {
+            for entry in trashed {
+                if entry.repo.private
+                    && let Some(rid) = entry
+                        .repo
+                        .rid
+                        .as_deref()
+                        .or(entry.repo.radicle.rid.as_deref())
+                        .and_then(|s| RepoId::from_str(s).ok())
+                    && !public_in_storage.contains(&rid)
+                {
+                    private.insert(rid);
+                }
+            }
+        }
+        private
     }
 
     /// Returns `true` unless `rid` corresponds to a locally stored, hosted, or trashed private repository.
@@ -800,6 +856,10 @@ impl RadicleEngine {
 
     /// Lists all repositories seeded by policy or physically stored in `RAD_HOME/storage`.
     pub fn list_seeded_repos(&self) -> Result<Vec<RadicleSeededRepo>> {
+        self.list_seeded_repos_inner(true)
+    }
+
+    fn list_seeded_repos_inner(&self, include_disk_bytes: bool) -> Result<Vec<RadicleSeededRepo>> {
         if !self.config.radicle.enabled {
             return Ok(Vec::new());
         }
@@ -854,7 +914,7 @@ impl RadicleEngine {
             let info = stored_by_rid.get(&rid);
             let repo_path = profile.storage.path_of(&rid);
             let in_storage = repo_path.exists();
-            let disk_bytes = if in_storage {
+            let disk_bytes = if in_storage && include_disk_bytes {
                 dir_size_bytes(&repo_path)
             } else {
                 0
@@ -1390,9 +1450,14 @@ impl RadicleEngine {
             None => None,
         };
 
+        let private_rids = if is_admin {
+            std::collections::HashSet::new()
+        } else {
+            self.private_rids_set(&profile)
+        };
         let mut grouped: BTreeMap<RepoId, Vec<String>> = BTreeMap::new();
         if let Some(rid) = rid_target {
-            if (is_admin || self.is_rid_public(rid))
+            if (is_admin || !private_rids.contains(&rid))
                 && let Ok(seeds) = routing.get(&rid)
             {
                 let mut list: Vec<String> = seeds
@@ -1408,7 +1473,7 @@ impl RadicleEngine {
         } else if let Some(nid) = nid_target {
             if let Ok(rids) = routing.get_inventory(&nid) {
                 for rid in rids {
-                    if !is_admin && !self.is_rid_public(rid) {
+                    if !is_admin && private_rids.contains(&rid) {
                         continue;
                     }
                     grouped.entry(rid).or_default().push(nid.to_string());
@@ -1416,10 +1481,10 @@ impl RadicleEngine {
             }
         } else if let Ok(entries) = routing.entries() {
             for (rid, nid) in entries {
+                if !is_admin && private_rids.contains(&rid) {
+                    continue;
+                }
                 grouped.entry(rid).or_default().push(nid.to_string());
-            }
-            if !is_admin {
-                grouped.retain(|rid, _| self.is_rid_public(*rid));
             }
         }
 
@@ -1461,11 +1526,16 @@ impl RadicleEngine {
         let routing = profile
             .routing()
             .map_err(|e| VecoError::Radicle(format!("failed to open routing store: {e}")))?;
+        let private_rids = if is_admin {
+            std::collections::HashSet::new()
+        } else {
+            self.private_rids_set(&profile)
+        };
         let mut rids: Vec<String> = routing
             .get_inventory(&nid)
             .map_err(|e| VecoError::Radicle(format!("failed to query peer inventory: {e}")))?
             .into_iter()
-            .filter(|r| is_admin || self.is_rid_public(*r))
+            .filter(|r| is_admin || !private_rids.contains(r))
             .map(|r| r.to_string())
             .collect();
         rids.sort();
@@ -1492,10 +1562,15 @@ impl RadicleEngine {
             .map_err(|e| VecoError::Radicle(format!("failed to open node db: {e}")))?;
         let node_info = AddressStore::get(&db, &nid)
             .map_err(|e| VecoError::Radicle(format!("failed to read peer info: {e}")))?;
+        let private_rids = if is_admin {
+            std::collections::HashSet::new()
+        } else {
+            self.private_rids_set(&profile)
+        };
         let inventory_count = RoutingStore::get_inventory(&db, &nid)
             .map(|s| {
                 s.into_iter()
-                    .filter(|rid| is_admin || self.is_rid_public(*rid))
+                    .filter(|rid| is_admin || !private_rids.contains(rid))
                     .count()
             })
             .unwrap_or(0);
