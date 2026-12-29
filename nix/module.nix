@@ -997,6 +997,12 @@ in
       description = "systemd LoadCredential entries (name -> host path) exposed under /run/credentials/veco.service/<name>.";
     };
 
+    extraPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = "Extra packages added to veco and veco-admin PATH.";
+    };
+
     extraSettings = lib.mkOption {
       type = tomlFormat.type;
       default = { };
@@ -1108,7 +1114,7 @@ in
         pkgs.git
         pkgs.coreutils
         pkgs.sqlite
-      ];
+      ] ++ cfg.extraPackages;
 
       environment = {
         VECO_SERVER_CONFIG = "${configToml}";
