@@ -1608,3 +1608,313 @@ async fn phase4_revert_cherry_pick_multifile_attachments_wiki_history_notify_and
     sink_srv.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn tea_cli_gitea_sdk_compat() {
+    let tmp = tempdir().unwrap();
+    let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store.create_user("alice", None, None, true, false).unwrap();
+    store
+        .create_org(
+            "acme",
+            Some("Acme Corp"),
+            Some("Acme org"),
+            veco::store::OrgVisibility::Public,
+            Some("alice"),
+        )
+        .unwrap();
+
+    let auth = AuthService::new(store.clone());
+    let (alice_tok, _) = auth
+        .create_token("alice", "tea-pat", vec![TokenScope::Admin], None)
+        .unwrap();
+
+    let mgr = RepoManager::new(cfg.clone(), store.clone(), EventBus::default());
+    let rp = RepoPath::parse("alice/demo").unwrap();
+    mgr.create_repo(&rp, Some(false), Some("Demo repo for tea"), Some("main"))
+        .unwrap();
+    let bare = rp.bare_disk_path(&cfg.repos_dir);
+    let alice = CommitAuthor {
+        name: "alice".into(),
+        email: "alice@example.com".into(),
+    };
+    write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "main".into(),
+            file_path: "README.md".into(),
+            content: b"# Demo\n".to_vec(),
+            message: "feat: initial commit".into(),
+            author: alice.clone(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    veco::git::write::create_branch(&bare, "feat/tea", "main").unwrap();
+    write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "feat/tea".into(),
+            file_path: "tea.txt".into(),
+            content: b"tea compat\n".to_vec(),
+            message: "feat: tea branch commit".into(),
+            author: alice.clone(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    veco::git::write::create_release(&bare, "v1.0.0", "main", "Release v1.0.0", "Notes", &alice)
+        .unwrap();
+    let state = AppState::try_new(cfg, store, EventBus::default()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let app = veco::http::build_router(state, false);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+    assert_eq!(
+        http.post(format!("{base}/api/v1/repos/alice/demo/labels"))
+            .header("Authorization", format!("token {alice_tok}"))
+            .json(&serde_json::json!({ "name": "bug", "color": "#e11d48", "description": "Bug report" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    assert_eq!(
+        http.post(format!("{base}/api/v1/repos/alice/demo/milestones"))
+            .header("Authorization", format!("token {alice_tok}"))
+            .json(&serde_json::json!({ "title": "v1", "description": "First milestone" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    let ver: serde_json::Value = http
+        .get(format!("{base}/api/v1/version"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ver["version"].as_str().unwrap().starts_with("1.22.0"));
+
+    let me: serde_json::Value = http
+        .get(format!("{base}/api/v1/user"))
+        .header("Authorization", format!("token {alice_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(me["id"].as_i64().unwrap() > 0);
+    assert_eq!(me["login"], "alice");
+
+    let user_repos: serde_json::Value = http
+        .get(format!("{base}/api/v1/user/repos"))
+        .header("Authorization", format!("token {alice_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(user_repos.as_array().unwrap().len(), 1);
+    assert!(user_repos[0]["id"].as_i64().unwrap() > 0);
+
+    let orgs: serde_json::Value = http
+        .get(format!("{base}/api/v1/orgs"))
+        .header("Authorization", format!("token {alice_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(orgs[0]["username"], "acme");
+    assert!(orgs[0]["id"].as_i64().unwrap() > 0);
+
+    // Create issue with numeric label ID (as `tea` / `gitea-sdk` sends).
+    let created_issue: serde_json::Value = http
+        .post(format!("{base}/api/v1/repos/alice/demo/issues"))
+        .header("Authorization", format!("token {alice_tok}"))
+        .json(&serde_json::json!({
+            "title": "Test tea issue",
+            "body": "Created via Gitea SDK payload",
+            "labels": [1],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(created_issue["id"].as_i64().unwrap() > 0);
+    assert_eq!(created_issue["number"], 1);
+    assert_eq!(created_issue["labels"][0]["name"], "bug");
+
+    // If real `tea` CLI is available in PATH, run end-to-end `tea` commands against this server.
+    if std::process::Command::new("tea")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let tea_xdg = tmp.path().join("tea-xdg");
+        std::fs::create_dir_all(&tea_xdg).unwrap();
+        let run_tea = |label: &str, args: &[&str]| {
+            let tea_xdg = tea_xdg.clone();
+            let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let label = label.to_string();
+            async move {
+                eprintln!("==> tea {label}: {:?}", owned_args);
+                let out = tokio::process::Command::new("tea")
+                    .args(&owned_args)
+                    .stdin(std::process::Stdio::null())
+                    .env("XDG_CONFIG_HOME", &tea_xdg)
+                    .env("XDG_CACHE_HOME", &tea_xdg)
+                    .env("HOME", &tea_xdg)
+                    .output()
+                    .await
+                    .expect("run tea");
+                (
+                    out.status.success(),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            }
+        };
+
+        for (label, args) in [
+            (
+                "login add",
+                vec![
+                    "login",
+                    "add",
+                    "--name",
+                    "localveco",
+                    "--url",
+                    &base,
+                    "--token",
+                    &alice_tok,
+                ],
+            ),
+            ("whoami", vec!["whoami"]),
+            ("repos ls", vec!["repos", "ls", "-l", "localveco"]),
+            ("org ls", vec!["org", "ls", "-l", "localveco"]),
+            (
+                "issues ls",
+                vec!["issues", "ls", "-l", "localveco", "-r", "alice/demo"],
+            ),
+            (
+                "issues create",
+                vec![
+                    "issues",
+                    "create",
+                    "-l",
+                    "localveco",
+                    "-r",
+                    "alice/demo",
+                    "-t",
+                    "From real tea",
+                    "-d",
+                    "Body from tea",
+                ],
+            ),
+            (
+                "issues detail",
+                vec!["issues", "1", "-l", "localveco", "-r", "alice/demo"],
+            ),
+            (
+                "comment",
+                vec![
+                    "comment",
+                    "1",
+                    "hello from tea",
+                    "-l",
+                    "localveco",
+                    "-r",
+                    "alice/demo",
+                ],
+            ),
+            (
+                "pulls create",
+                vec![
+                    "pulls",
+                    "create",
+                    "-l",
+                    "localveco",
+                    "-r",
+                    "alice/demo",
+                    "--head",
+                    "feat/tea",
+                    "--base",
+                    "main",
+                    "-t",
+                    "Tea PR",
+                ],
+            ),
+            (
+                "pulls ls",
+                vec!["pulls", "ls", "-l", "localveco", "-r", "alice/demo"],
+            ),
+            (
+                "pulls detail",
+                vec!["pulls", "1", "-l", "localveco", "-r", "alice/demo"],
+            ),
+            (
+                "releases ls",
+                vec!["releases", "ls", "-l", "localveco", "-r", "alice/demo"],
+            ),
+            (
+                "labels ls",
+                vec!["labels", "ls", "-l", "localveco", "-r", "alice/demo"],
+            ),
+            (
+                "milestones ls",
+                vec!["milestones", "ls", "-l", "localveco", "-r", "alice/demo"],
+            ),
+            (
+                "branches ls",
+                vec!["branches", "ls", "-l", "localveco", "-r", "alice/demo"],
+            ),
+            (
+                "hooks ls",
+                vec!["hooks", "ls", "-l", "localveco", "-r", "alice/demo"],
+            ),
+            (
+                "notifications (repo)",
+                vec!["notifications", "-l", "localveco", "-r", "alice/demo"],
+            ),
+            (
+                "notifications (mine)",
+                vec!["notifications", "--mine", "-l", "localveco"],
+            ),
+        ] {
+            let (ok, stdout, stderr) = run_tea(label, &args).await;
+            assert!(
+                ok,
+                "tea {label} failed!\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                !stdout.contains("error while loading"),
+                "tea {label} had partial API error:\n{stdout}"
+            );
+            eprintln!(
+                "   OK: {}",
+                stdout.lines().take(3).collect::<Vec<_>>().join(" | ")
+            );
+        }
+    }
+
+    server.abort();
+}
