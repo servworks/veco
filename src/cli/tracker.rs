@@ -393,7 +393,7 @@ fn issue_branch(issue: &Value) -> String {
 // Local checkout steps
 // -----------------------------------------------------------------------------
 
-/// Fetches `remote_ref` and checks it out as `local`, fast-forwarding an existing branch.
+/// Fetches `remote_ref` and checks it out as `local`, supporting both Git and `.jj/` workspaces.
 fn check_out(
     client: &RemoteClient,
     repo: &str,
@@ -401,9 +401,32 @@ fn check_out(
     local: &str,
     upstream: &str,
 ) -> Result<()> {
-    workdir::git(&["rev-parse", "--git-dir"])
-        .map_err(|_| VecoError::InvalidInput("not inside a Git checkout".into()))?;
     let remote = workdir::remote_for(client, repo);
+    if workdir::git(&["rev-parse", "--git-dir"]).is_err() {
+        if let Some(jj) = workdir::current_jj_workspace()
+            && let Some(git_dir) = jj.git_dir
+            && let Some(gd_str) = git_dir.to_str()
+        {
+            let fetch_spec = format!("{remote_ref}:refs/heads/{local}");
+            workdir::git_remote(
+                client,
+                None,
+                &["--git-dir", gd_str, "fetch", &remote, &fetch_spec],
+            )?;
+            let status = std::process::Command::new("jj")
+                .args(["git", "import"])
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                let _ = std::process::Command::new("jj")
+                    .args(["new", local])
+                    .status();
+            }
+            return Ok(());
+        }
+        return Err(VecoError::InvalidInput(
+            "not inside a Git or Jujutsu checkout".into(),
+        ));
+    }
     workdir::git_remote(client, None, &["fetch", &remote, remote_ref])?;
     if workdir::has_branch(local) {
         workdir::git(&["checkout", local])?;
@@ -419,11 +442,35 @@ fn check_out(
     Ok(())
 }
 
-/// Pushes the current branch and returns its name.
+/// Pushes the current branch (or JJ `@` commit) and returns its branch name.
 fn push_current(client: &RemoteClient, repo: &str, no_push: bool) -> Result<String> {
     let branch = workdir::current_branch()?;
     if !no_push {
         let remote = workdir::remote_for(client, repo);
+        let on_git_branch = workdir::git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .is_some_and(|b| !b.is_empty());
+        if !on_git_branch && let Some(jj) = workdir::current_jj_workspace() {
+            let refspec = format!("{}:refs/heads/{branch}", jj.commit_oid);
+            if let Some(git_dir) = jj.git_dir
+                && let Some(gd_str) = git_dir.to_str()
+            {
+                workdir::git_remote(
+                    client,
+                    None,
+                    &[
+                        "--git-dir",
+                        gd_str,
+                        "push",
+                        remote.as_str(),
+                        refspec.as_str(),
+                    ],
+                )?;
+                return Ok(branch);
+            }
+            workdir::git_remote(client, None, &["push", remote.as_str(), refspec.as_str()])?;
+            return Ok(branch);
+        }
         let refspec = format!("HEAD:refs/heads/{branch}");
         let mut args = vec!["push"];
         if !remote.contains("://") {
@@ -654,6 +701,42 @@ pub async fn patch(client: &RemoteClient, action: &PatchAction) -> Result<Value>
                     )
                     .await
             }
+            PatchStackAction::Sync { repo, base, draft } => {
+                client
+                    .post_json(
+                        &format!("/api/v1/veco/repo/{repo}/-/patches/stack/sync"),
+                        &json!({
+                            "base_branch": base,
+                            "draft": draft,
+                        }),
+                    )
+                    .await
+            }
+            PatchStackAction::Restack { repo, target } => {
+                client
+                    .post_json(
+                        &format!("/api/v1/veco/repo/{repo}/-/patches/stack/restack"),
+                        &json!({ "stack_id": target }),
+                    )
+                    .await
+            }
+            PatchStackAction::Merge {
+                repo,
+                target,
+                strategy,
+                delete_branches,
+            } => {
+                client
+                    .post_json(
+                        &format!("/api/v1/veco/repo/{repo}/-/patches/stack/merge"),
+                        &json!({
+                            "stack_id": target,
+                            "strategy": strategy,
+                            "delete_branches": delete_branches,
+                        }),
+                    )
+                    .await
+            }
         },
         PatchAction::Queue(cmd) => match &cmd.action {
             PatchQueueAction::Add { repo, id, strategy } => {
@@ -739,9 +822,16 @@ async fn patch_status(client: &RemoteClient, repo: &str) -> Result<Value> {
         let kept = items.iter().filter(|p| live(p) && keep(p));
         kept.cloned().collect()
     };
+    let jj_cid = workdir::current_jj_workspace().map(|w| w.change_id);
     let current = workdir::current_branch().ok().and_then(|branch| {
         let mut on_branch = items.iter().rev();
-        let matches = |p: &&Value| text(p, "head_branch") == Some(branch.as_str());
+        let matches = |p: &&Value| {
+            text(p, "head_branch") == Some(branch.as_str())
+                || jj_cid.as_deref().is_some_and(|cid| {
+                    text(p, "change_id")
+                        .is_some_and(|pcid| pcid == cid || pcid.starts_with(&branch))
+                })
+        };
         let live_first = on_branch.clone().find(|p| live(p) && matches(p));
         live_first.or_else(|| on_branch.find(matches)).cloned()
     });

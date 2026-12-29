@@ -73,6 +73,9 @@ pub struct CommitInfo {
     /// Whether this commit carries Jujutsu conflict metadata or `.jjconflict` entries.
     #[serde(default)]
     pub has_conflict: bool,
+    /// Whether multiple visible commits share this change ID.
+    #[serde(default)]
+    pub divergent: bool,
     /// Author name.
     pub author_name: String,
     /// Author email.
@@ -125,6 +128,9 @@ pub struct CommitDetail {
     /// Cryptographic commit signature verification status, when hydrated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<crate::git::verify::CommitSignature>,
+    /// Structured N-way Jujutsu conflict hunks when this commit is conflicted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jj_conflicts: Vec<crate::jj::JjFileConflict>,
 }
 
 /// Single entry inside a repository tree listing.
@@ -552,6 +558,7 @@ pub fn get_commit_detail(bare_dir: &Path, rev: &str) -> Result<CommitDetail> {
         total_additions,
         total_deletions,
         signature: None,
+        jj_conflicts: Vec::new(),
     })
 }
 
@@ -904,6 +911,7 @@ pub(crate) fn commit_to_base_info(commit: &gix::Commit<'_>) -> Result<CommitInfo
         change_id_prefix_len: None,
         is_empty: false,
         has_conflict: false,
+        divergent: false,
         author_name: author.name.to_str_lossy().into_owned(),
         author_email: author.email.to_str_lossy().into_owned(),
         authored_at,
@@ -970,6 +978,7 @@ pub(crate) fn commit_to_info_cached(
         change_id_prefix_len: None,
         is_empty,
         has_conflict: header_conflict || tree_conflict,
+        divergent: false,
         author_name: author.name.to_str_lossy().into_owned(),
         author_email: author.email.to_str_lossy().into_owned(),
         authored_at,
@@ -1104,7 +1113,7 @@ fn read_blob_bytes(repo: &gix::Repository, oid: gix::ObjectId) -> Vec<u8> {
 }
 
 /// Computes a unified diff using `gix::diff::blob` (Histogram algorithm).
-fn compute_unified_diff(path: &str, old: &[u8], new: &[u8]) -> (usize, usize, String) {
+pub(crate) fn compute_unified_diff(path: &str, old: &[u8], new: &[u8]) -> (usize, usize, String) {
     use gix::diff::blob::{Algorithm, Diff, InternedInput};
 
     let old_str = std::str::from_utf8(old).unwrap_or("");
@@ -1392,6 +1401,9 @@ pub struct GraphCommit {
     /// Whether this commit carries Jujutsu conflict metadata or `.jjconflict` entries.
     #[serde(default)]
     pub has_conflict: bool,
+    /// Whether multiple visible commits share this change ID.
+    #[serde(default)]
+    pub divergent: bool,
     /// Full commit message.
     pub message: String,
     /// First line of commit message.
@@ -1527,6 +1539,7 @@ pub fn build_commit_graph(
             change_id_prefix_len: None,
             is_empty: info.is_empty,
             has_conflict: info.has_conflict,
+            divergent: info.divergent,
             message: info.message,
             subject: info.subject,
             author: info.author_name,

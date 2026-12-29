@@ -194,12 +194,19 @@ pub(crate) fn evaluate_revset_in_loaded(
                 .unwrap_or_else(|_| 4.min(change_id.reverse_hex().len()));
             let is_empty = commit.is_empty(repo.index()).await.unwrap_or(false);
             let has_conflict = commit.has_conflict();
+            let divergent = repo
+                .resolve_change_id(change_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.is_divergent());
             commits.push(JjCommitMeta {
                 commit_oid: commit.id().hex(),
                 change_id: change_id.reverse_hex(),
                 change_id_prefix_len: prefix_len,
                 is_empty,
                 has_conflict,
+                divergent,
             });
         }
 
@@ -302,6 +309,7 @@ pub fn build_commit_graph_jj(
             change_id_prefix_len: Some(meta.change_id_prefix_len),
             is_empty: meta.is_empty,
             has_conflict: meta.has_conflict,
+            divergent: meta.divergent,
             message: info.message,
             subject: info.subject,
             author: info.author_name,
@@ -367,6 +375,7 @@ pub fn list_commits_revset_jj(
         info.change_id_prefix_len = Some(meta.change_id_prefix_len);
         info.is_empty = meta.is_empty;
         info.has_conflict = meta.has_conflict;
+        info.divergent = meta.divergent;
         out.push(info);
     }
     Ok(out)

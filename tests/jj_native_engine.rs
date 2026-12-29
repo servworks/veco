@@ -1,4 +1,4 @@
-//! End-to-end tests for Phase 1 native `jj-lib` engine (`veco::jj`).
+//! End-to-end tests for the native `jj-lib` engine (`veco::jj`).
 
 use std::collections::BTreeMap;
 
@@ -569,4 +569,364 @@ async fn phase1_jj_sidecar_revsets_change_id_resolution_and_preservation() {
     assert!(!JjSidecarStore::sidecar_dir(&cfg.state_dir, rec.uuid).exists());
     // Idempotent remove_sidecar on already-deleted dir.
     remove_sidecar(&cfg.state_dir, rec.uuid).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase2_interdiff_evolog_oplog_undo_conflicts_stacks_and_bookmark_rename() {
+    let tmp = tempdir().unwrap();
+    let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store.create_user("alice", None, None, true, false).unwrap();
+
+    let auth = AuthService::new(store.clone());
+    let (alice_tok, _) = auth
+        .create_token("alice", "alice-admin", vec![TokenScope::Admin], None)
+        .unwrap();
+
+    let bus = EventBus::default();
+    let mgr = RepoManager::new(cfg.clone(), store.clone(), bus.clone());
+    let rp = RepoPath::parse("alice/jjux").unwrap();
+    let rec = mgr
+        .create_repo(&rp, Some(false), Some("jj ux"), None)
+        .unwrap();
+    let bare = rp.bare_disk_path(&cfg.repos_dir);
+
+    let cid_base = "kqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+    let cid_p1 = "lqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+    let cid_p2 = "mqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+
+    let base1_oid =
+        commit_with_change_id(&bare, "main", "base.txt", b"v1\n", "initial base", cid_base);
+
+    // Create stacked branches: main -> stack-1 (2 commits!) -> stack-2
+    assert!(
+        std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["update-ref", "refs/heads/stack-1", &base1_oid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _s1_mid = write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "stack-1".into(),
+            file_path: "part1a.txt".into(),
+            content: b"mid\n".to_vec(),
+            message: "stack-1 intermediate".into(),
+            author: alice(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    let s1_oid = commit_with_change_id(
+        &bare,
+        "stack-1",
+        "part1.txt",
+        b"one\n",
+        "stack part 1",
+        cid_p1,
+    );
+
+    assert!(
+        std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["update-ref", "refs/heads/stack-2", &s1_oid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _s2_mid = write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "stack-2".into(),
+            file_path: "part2a.txt".into(),
+            content: b"mid2\n".to_vec(),
+            message: "stack-2 intermediate".into(),
+            author: alice(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    let _s2_oid = commit_with_change_id(
+        &bare,
+        "stack-2",
+        "part2.txt",
+        b"two\n",
+        "stack part 2",
+        cid_p2,
+    );
+
+    // Sync sidecar so op_log records initial state.
+    sync_from_git(
+        &cfg.state_dir,
+        &bare,
+        rec.uuid,
+        "alice",
+        "alice@example.com",
+    )
+    .unwrap();
+
+    // Advance `main` with unrelated upstream noise file so rebase-aware interdiff can prove it hides upstream noise!
+    let base2_oid = write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "main".into(),
+            file_path: "upstream_noise.txt".into(),
+            content: b"noise\n".to_vec(),
+            message: "upstream unrelated change".into(),
+            author: alice(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap()
+    .commit_oid;
+
+    let state = AppState::try_new(cfg.clone(), store.clone(), EventBus::default()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = serve_tcp(state, listener).await;
+    });
+    let base_url = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. One-command stack sync discovers multi-commit stack-1 & stack-2, creates patches, and links them across multi-hop ancestry!
+    let sync_resp: serde_json::Value = http
+        .post(format!(
+            "{base_url}/api/v1/veco/repo/alice/jjux/-/patches/stack/sync"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({ "base_branch": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync_resp["created"].as_array().unwrap().len(), 2);
+    assert_eq!(sync_resp["linked"], 2);
+    let stack_id = sync_resp["stack_ids"][0].as_str().unwrap().to_string();
+
+    // 2. Restack stack onto updated `main` via `jj-lib` preserving change-ids!
+    let restack_resp: serde_json::Value = http
+        .post(format!(
+            "{base_url}/api/v1/veco/repo/alice/jjux/-/patches/stack/restack"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({ "stack_id": stack_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restack_resp["restacked"].as_array().unwrap().len(), 2);
+    assert_eq!(restack_resp["restacked"][0]["change_id"], cid_p1);
+    assert_eq!(restack_resp["restacked"][1]["change_id"], cid_p2);
+    let p1_new_oid = restack_resp["restacked"][0]["new_head_oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Rebase-aware interdiff between (base1..s1_oid) and (base2..p1_new_oid) must have ZERO files (no upstream_noise.txt)!
+    let interdiff: serde_json::Value = http
+        .get(format!(
+            "{base_url}/api/v1/veco/repo/alice/jjux/-/interdiff?from_base={base1_oid}&from_head={s1_oid}&to_base={base2_oid}&to_head={p1_new_oid}"
+        ))
+        .bearer_auth(&alice_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        interdiff["files"].as_array().unwrap().is_empty(),
+        "pure rebase interdiff should hide upstream_noise.txt, got: {interdiff}"
+    );
+
+    // Patch interdiff endpoint also works cleanly on patch !1.
+    let p_interdiff: serde_json::Value = http
+        .get(format!(
+            "{base_url}/api/v1/veco/repo/alice/jjux/-/patches/interdiff?id=1&from_rev=1&to_rev=2"
+        ))
+        .bearer_auth(&alice_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(p_interdiff["files"].as_array().unwrap().is_empty());
+
+    // 4. Evolog shows chronological evolution of cid_p1 (pre-rebase and post-rebase)!
+    let evolog: serde_json::Value = http
+        .get(format!(
+            "{base_url}/api/v1/veco/repo/alice/jjux/-/jj/evolog?change_id={cid_p1}"
+        ))
+        .bearer_auth(&alice_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(evolog["change_id"], cid_p1);
+    assert_eq!(evolog["divergent"], false);
+    assert!(evolog["entries"].as_array().unwrap().len() >= 2);
+
+    // 5. Op log lists server operations, and dry-run + real atomic Undo reverts the latest rebase!
+    let ops: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/veco/repo/alice/jjux/-/jj/ops"))
+        .bearer_auth(&alice_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!ops.as_array().unwrap().is_empty());
+
+    let undo_preview: serde_json::Value = http
+        .post(format!("{base_url}/api/v1/veco/repo/alice/jjux/-/jj/undo"))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({ "dry_run": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undo_preview["dry_run"], true);
+    assert!(
+        !undo_preview["bookmark_changes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 6. Bookmark rename tracking via change-id push updates `patch.head_branch`.
+    assert!(
+        std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["update-ref", "refs/heads/stack-1-renamed", &p1_new_oid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _ = veco::hooks::post_receive::sync_jj_patches_on_push(
+        &bare,
+        &[veco::events::RefUpdate {
+            old_oid: "0000000000000000000000000000000000000000".into(),
+            new_oid: p1_new_oid.clone(),
+            ref_name: "refs/heads/stack-1-renamed".into(),
+        }],
+        &alice(),
+    );
+    let p1_after_rename = CobStore::get_patch(&bare, "1").unwrap();
+    assert_eq!(p1_after_rename.head_branch, "stack-1-renamed");
+
+    // 7. Merge entire stack cleanly in topological order!
+    let stack_merge: serde_json::Value = http
+        .post(format!(
+            "{base_url}/api/v1/veco/repo/alice/jjux/-/patches/stack/merge"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({
+            "stack_id": stack_id,
+            "strategy": "rebase",
+            "delete_branches": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stack_merge["merged"].as_array().unwrap().len(), 2);
+    assert!(stack_merge["stopped_at"].is_null());
+
+    // 8. Structured N-way JJ conflict inspection on a conflicting virtual merge.
+    assert!(
+        std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["update-ref", "refs/heads/conflict-a", &base1_oid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "conflict-a".into(),
+            file_path: "base.txt".into(),
+            content: b"side-a\n".to_vec(),
+            message: "side a edit".into(),
+            author: alice(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "main".into(),
+            file_path: "base.txt".into(),
+            content: b"side-main\n".to_vec(),
+            message: "main edit".into(),
+            author: alice(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    let jj_confs =
+        veco::jj::inspect_merge_conflicts_jj(&cfg.state_dir, &bare, rec.uuid, "main", "conflict-a")
+            .unwrap();
+    assert_eq!(jj_confs.len(), 1);
+    assert_eq!(jj_confs[0].path, "base.txt");
+    assert_eq!(jj_confs[0].bases.len(), 1);
+    assert_eq!(jj_confs[0].adds.len(), 2);
+    assert!(jj_confs[0].conflict_markers.contains("<<<<<<<"));
+
+    // 9. Real non-dry-run atomic undo reverts the latest ref update cleanly.
+    let main_before_undo = veco::git::read::resolve_commit_oid(
+        &veco::git::read::open_gix(&bare).unwrap(),
+        Some("main"),
+    )
+    .unwrap()
+    .unwrap()
+    .to_string();
+    let undo_exec: serde_json::Value = http
+        .post(format!("{base_url}/api/v1/veco/repo/alice/jjux/-/jj/undo"))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({ "dry_run": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undo_exec["dry_run"], false);
+    assert!(undo_exec["restored_op_id"].as_str().is_some());
+    assert!(undo_exec["new_op_id"].as_str().is_some());
+    let main_after_undo = veco::git::read::resolve_commit_oid(
+        &veco::git::read::open_gix(&bare).unwrap(),
+        Some("main"),
+    )
+    .unwrap()
+    .unwrap()
+    .to_string();
+    assert_ne!(main_before_undo, main_after_undo);
+
+    server.abort();
 }

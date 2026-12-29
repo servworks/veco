@@ -429,6 +429,8 @@ enum PatchOp {
         description: Option<String>,
         #[serde(default)]
         base_branch: Option<String>,
+        #[serde(default)]
+        head_branch: Option<String>,
     },
     Label {
         #[serde(default)]
@@ -1241,6 +1243,7 @@ impl CobStore {
             title: title.map(|t| t.trim().to_string()),
             description,
             base_branch: retarget.clone(),
+            head_branch: None,
         };
         append_cob_op(bare_dir, PATCH_TYPE_NAME, &patch.id, &op, author)?;
         match retarget {
@@ -1253,6 +1256,33 @@ impl CobStore {
             ),
             None => Self::get_patch(bare_dir, &patch.id),
         }
+    }
+
+    /// Updates a patch's tracked `head_branch` (e.g. when a Jujutsu bookmark is renamed).
+    pub fn edit_patch_head_branch(
+        bare_dir: &Path,
+        id_or_num: &str,
+        head_branch: &str,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let cleaned = head_branch.trim();
+        if cleaned.is_empty() {
+            return Err(VecoError::InvalidInput(
+                "head_branch must not be empty".into(),
+            ));
+        }
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        if patch.head_branch == cleaned {
+            return Ok(patch);
+        }
+        let op = PatchOp::Edit {
+            title: None,
+            description: None,
+            base_branch: None,
+            head_branch: Some(cleaned.to_string()),
+        };
+        append_cob_op(bare_dir, PATCH_TYPE_NAME, &patch.id, &op, author)?;
+        Self::get_patch(bare_dir, &patch.id)
     }
 
     /// Adds or removes labels on a patch COB.
@@ -2030,10 +2060,12 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 title: t,
                 description: d,
                 base_branch: b,
+                head_branch: hb,
             } => {
                 title = t.unwrap_or(title);
                 description = d.unwrap_or(description);
                 base_branch = b.unwrap_or(base_branch);
+                head_branch = hb.unwrap_or(head_branch);
             }
             PatchOp::Label { add, remove } => {
                 labels.extend(add);

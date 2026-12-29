@@ -69,10 +69,34 @@ pub fn git_remote(client: &RemoteClient, dir: Option<&Path>, args: &[&str]) -> R
     )))
 }
 
-/// Returns the checked-out branch, failing on a detached `HEAD`.
+/// Returns the checked-out Git branch, falling back to an enclosing `.jj/` workspace's active
+/// bookmark (or `@` change ID prefix) when Git HEAD is detached or non-colocated.
 pub fn current_branch() -> Result<String> {
-    git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .map_err(|_| VecoError::InvalidInput("not on a branch in a Git checkout".into()))
+    if let Ok(branch) = git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        && !branch.is_empty()
+    {
+        return Ok(branch);
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(jj) = crate::jj::detect_workspace(&cwd)
+    {
+        if let Some(bm) = jj.bookmark {
+            return Ok(bm);
+        }
+        let short_cid: String = jj.change_id.chars().take(12).collect();
+        if !short_cid.is_empty() {
+            return Ok(short_cid);
+        }
+    }
+    Err(VecoError::InvalidInput(
+        "not on a branch in a Git or Jujutsu checkout".into(),
+    ))
+}
+
+/// Returns Jujutsu workspace metadata when inside a `.jj/` checkout, if any.
+pub fn current_jj_workspace() -> Option<crate::jj::JjWorkspaceInfo> {
+    let cwd = std::env::current_dir().ok()?;
+    crate::jj::detect_workspace(&cwd)
 }
 
 /// Splits a Git remote URL into its host and repository path.
@@ -94,10 +118,22 @@ pub fn parse_remote_url(raw: &str) -> Option<(String, String)> {
     Some((host.to_ascii_lowercase(), repo))
 }
 
-/// Lists fetch remotes that point at a hosted repository.
+/// Lists fetch remotes that point at a hosted repository (supporting colocated and non-colocated `.jj/` workspaces).
 pub fn remotes() -> Vec<Remote> {
-    let Ok(text) = git(&["remote", "-v"]) else {
-        return Vec::new();
+    let text = match git(&["remote", "-v"]) {
+        Ok(t) if !t.is_empty() => t,
+        _ => {
+            let Some(git_dir) = current_jj_workspace().and_then(|w| w.git_dir) else {
+                return Vec::new();
+            };
+            let Some(gd_str) = git_dir.to_str() else {
+                return Vec::new();
+            };
+            match git(&["--git-dir", gd_str, "remote", "-v"]) {
+                Ok(t) => t,
+                Err(_) => return Vec::new(),
+            }
+        }
     };
     text.lines()
         .filter_map(|line| {
@@ -151,6 +187,12 @@ pub fn infer_repo(
     config: Option<&Path>,
 ) -> Result<String> {
     if let Ok(repo) = git(&["config", "--get", DEFAULT_REPO_KEY]) {
+        return Ok(RepoPath::parse(&repo)?.canonical());
+    }
+    if let Some(git_dir) = current_jj_workspace().and_then(|w| w.git_dir)
+        && let Some(gd_str) = git_dir.to_str()
+        && let Ok(repo) = git(&["--git-dir", gd_str, "config", "--get", DEFAULT_REPO_KEY])
+    {
         return Ok(RepoPath::parse(&repo)?.canonical());
     }
     let remotes = remotes();

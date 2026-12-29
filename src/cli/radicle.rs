@@ -831,6 +831,37 @@ pub enum PatchStackAction {
         #[arg(long)]
         parent_change_id: Option<String>,
     },
+    /// Auto-create, update, and link patches for all bookmarks ahead of the base branch.
+    Sync {
+        /// Repository path.
+        repo: String,
+        /// Optional base branch (defaults to repository default branch).
+        #[arg(long)]
+        base: Option<String>,
+        /// Create new stack patches as drafts.
+        #[arg(long)]
+        draft: bool,
+    },
+    /// Rebase all open patches in a stack via `jj-lib` while preserving change IDs.
+    Restack {
+        /// Repository path.
+        repo: String,
+        /// Stack ID or anchor patch ID / number.
+        target: String,
+    },
+    /// Merge an entire approved stack in topological order, auto-restacking children.
+    Merge {
+        /// Repository path.
+        repo: String,
+        /// Stack ID or anchor patch ID / number.
+        target: String,
+        /// Integration strategy (`rebase`, `merge`, or `squash`).
+        #[arg(long, default_value = "rebase")]
+        strategy: String,
+        /// Delete merged head branches after landing.
+        #[arg(long)]
+        delete_branches: bool,
+    },
 }
 
 /// Merge queue command (`veco patch queue`).
@@ -1704,6 +1735,135 @@ pub fn handle_patch(
                 }
                 Ok(())
             }
+            PatchStackAction::Sync { repo, base, draft } => {
+                let rp = RepoPath::parse(&repo)?;
+                let rec = check_not_archived(store, &rp)?;
+                let base_br = base.unwrap_or_else(|| rec.default_branch.clone());
+                let report = crate::review::sync_patch_stack(
+                    &cfg.state_dir,
+                    &rp.bare_disk_path(&cfg.repos_dir),
+                    rec.uuid,
+                    &base_br,
+                    draft,
+                    None,
+                    &author,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "stack sync: created={} updated={} linked={}",
+                        report.created.len(),
+                        report.updated.len(),
+                        report.linked
+                    );
+                }
+                Ok(())
+            }
+            PatchStackAction::Restack { repo, target } => {
+                let rp = RepoPath::parse(&repo)?;
+                let rec = check_not_archived(store, &rp)?;
+                let report = crate::review::restack_patch_stack(
+                    &cfg.state_dir,
+                    &rp.bare_disk_path(&cfg.repos_dir),
+                    rec.uuid,
+                    &target,
+                    &author,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "restacked {} patch(es) in stack {}",
+                        report.restacked.len(),
+                        report.stack_id
+                    );
+                }
+                Ok(())
+            }
+            PatchStackAction::Merge {
+                repo,
+                target,
+                strategy,
+                delete_branches,
+            } => {
+                let rp = RepoPath::parse(&repo)?;
+                let rec = check_not_archived(store, &rp)?;
+                let strat = MergeStrategy::parse(&strategy)?;
+                let bare = rp.bare_disk_path(&cfg.repos_dir);
+                let policy = Policy::load_or_default(&cfg.policy_path())?;
+                let engine = AclEngine::new(policy, store.clone());
+                let is_admin = store.get_user(actor)?.is_some_and(|u| u.is_admin);
+                let principal = Principal::User {
+                    username: actor.to_ascii_lowercase(),
+                    is_admin,
+                    token_scopes: None,
+                    repo_grants: None,
+                };
+                let all_patches = CobStore::list_patches(&bare, None)?;
+                let anchor = all_patches
+                    .iter()
+                    .find(|p| p.stack_id.as_deref() == Some(target.as_str()))
+                    .cloned()
+                    .or_else(|| CobStore::get_patch(&bare, &target).ok())
+                    .ok_or_else(|| {
+                        VecoError::NotFound(format!("stack or patch not found: {target}"))
+                    })?;
+                let preview = crate::review::build_patch_stack(&bare, Some(&anchor.id), None, &[])?;
+                let mut reqs_by_branch = std::collections::BTreeMap::new();
+                let mut restack_allowed = std::collections::BTreeSet::new();
+                for node in &preview.nodes {
+                    if !matches!(node.state, PatchState::Open | PatchState::Draft) {
+                        continue;
+                    }
+                    if !reqs_by_branch.contains_key(&node.base_branch) {
+                        let dec = engine.evaluate(&AuthzRequest {
+                            principal: principal.clone(),
+                            action: "patch:merge".into(),
+                            path: rp.clone(),
+                            ref_name: Some(format!("refs/heads/{}", node.base_branch)),
+                            repo: Some(rec.clone()),
+                        })?;
+                        reqs_by_branch.insert(node.base_branch.clone(), dec.requirements);
+                    }
+                    if node.head_branch != rec.default_branch
+                        && engine
+                            .evaluate(&AuthzRequest {
+                                principal: principal.clone(),
+                                action: "ref:force-push".into(),
+                                path: rp.clone(),
+                                ref_name: Some(format!("refs/heads/{}", node.head_branch)),
+                                repo: Some(rec.clone()),
+                            })
+                            .is_ok()
+                    {
+                        restack_allowed.insert(node.head_branch.clone());
+                    }
+                }
+                let report = crate::review::merge_patch_stack(
+                    &cfg.state_dir,
+                    &bare,
+                    rec.uuid,
+                    &target,
+                    strat,
+                    delete_branches,
+                    &rec.ci_statuses,
+                    &reqs_by_branch,
+                    &rec.default_branch,
+                    &restack_allowed,
+                    &author,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "merged {} patch(es) in stack {}",
+                        report.merged.len(),
+                        report.stack_id
+                    );
+                }
+                Ok(())
+            }
         },
         PatchAction::Queue(q_cmd) => {
             let action = match q_cmd.action {
@@ -1766,6 +1926,7 @@ pub fn handle_patch(
                 rec.ci_statuses.clone(),
                 delete_branch,
             )?;
+            let _ = crate::review::retarget_stack_children(&bare, &merged, &author);
             bus.publish(VecoEvent::CobChanged {
                 repo_uuid: rec.uuid,
                 kind: "patch".into(),

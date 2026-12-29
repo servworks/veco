@@ -58,6 +58,8 @@ struct MappedPatch {
     synced_comments: BTreeSet<String>,
     #[serde(default)]
     merged: bool,
+    #[serde(default)]
+    jj_trailer_sig: Option<String>,
 }
 
 /// Summary of signed Heartwood COB synchronization for a single repository.
@@ -412,6 +414,29 @@ fn sync_patches_to_heartwood(
                     Err(err) => tracing::warn!(error = %err, "failed to sync patch labels"),
                 }
             }
+            let current_jj_sig = jj_metadata_trailer_line(
+                patch.change_id.as_deref(),
+                patch.stack_id.as_deref(),
+                patch.stack_parent_change_id.as_deref(),
+            );
+            if current_jj_sig != entry.jj_trailer_sig {
+                let root_rev_id = hw.root().0;
+                let base_desc = if patch.description.trim().is_empty() {
+                    format!("Proposed by @{}", patch.author)
+                } else {
+                    patch.description.clone()
+                };
+                let updated_desc = append_jj_metadata_trailer(
+                    &base_desc,
+                    patch.change_id.as_deref(),
+                    patch.stack_id.as_deref(),
+                    patch.stack_parent_change_id.as_deref(),
+                );
+                if hw.edit_revision(root_rev_id, updated_desc, []).is_ok() {
+                    entry.jj_trailer_sig = current_jj_sig;
+                    touched = true;
+                }
+            }
 
             // Sync subsequent revisions created after initial patch creation.
             let mut latest_hw_rev = hw.root().0;
@@ -519,11 +544,17 @@ fn sync_patches_to_heartwood(
             let Ok(title) = to_title(&patch.title, "Untitled patch") else {
                 continue;
             };
-            let desc = if patch.description.trim().is_empty() {
+            let base_desc = if patch.description.trim().is_empty() {
                 format!("Proposed by @{}", patch.author)
             } else {
                 patch.description.clone()
             };
+            let desc = append_jj_metadata_trailer(
+                &base_desc,
+                patch.change_id.as_deref(),
+                patch.stack_id.as_deref(),
+                patch.stack_parent_change_id.as_deref(),
+            );
             let created = if patch.state == PatchState::Draft {
                 patches_store.draft(
                     title,
@@ -624,6 +655,11 @@ fn sync_patches_to_heartwood(
                         synced_reviews,
                         synced_comments,
                         merged,
+                        jj_trailer_sig: jj_metadata_trailer_line(
+                            patch.change_id.as_deref(),
+                            patch.stack_id.as_deref(),
+                            patch.stack_parent_change_id.as_deref(),
+                        ),
                     },
                 );
                 pushed += 1;
@@ -814,4 +850,129 @@ pub fn pull_from_heartwood(
         save_map(&map_path, &map)?;
     }
     Ok(pulled)
+}
+
+const VECO_JJ_TRAILER_PREFIX: &str = "<!-- veco-jj:";
+const VECO_JJ_TRAILER_SUFFIX: &str = "-->";
+
+fn sanitize_jj_meta_token(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    if clean.is_empty() || clean.len() > 128 {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn jj_metadata_trailer_line(
+    change_id: Option<&str>,
+    stack_id: Option<&str>,
+    stack_parent_change_id: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(cid) = change_id.and_then(sanitize_jj_meta_token) {
+        parts.push(format!("change_id={cid}"));
+    }
+    if let Some(sid) = stack_id.and_then(sanitize_jj_meta_token) {
+        parts.push(format!("stack_id={sid}"));
+    }
+    if let Some(parent) = stack_parent_change_id.and_then(sanitize_jj_meta_token) {
+        parts.push(format!("stack_parent={parent}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{VECO_JJ_TRAILER_PREFIX} {} {VECO_JJ_TRAILER_SUFFIX}",
+            parts.join(" ")
+        ))
+    }
+}
+
+fn strip_jj_metadata_trailers(description: &str) -> String {
+    let mut out = description.to_string();
+    while let Some(start) = out.find(VECO_JJ_TRAILER_PREFIX) {
+        let end = out[start..]
+            .find(VECO_JJ_TRAILER_SUFFIX)
+            .map(|e| start + e + VECO_JJ_TRAILER_SUFFIX.len())
+            .unwrap_or(out.len());
+        out.replace_range(start..end, "");
+    }
+    out.trim_end().to_string()
+}
+
+/// Appends structured Jujutsu change-id/stack metadata to a Heartwood patch description,
+/// replacing any pre-existing or spoofed `veco-jj` trailer block.
+pub fn append_jj_metadata_trailer(
+    description: &str,
+    change_id: Option<&str>,
+    stack_id: Option<&str>,
+    stack_parent_change_id: Option<&str>,
+) -> String {
+    let cleaned = strip_jj_metadata_trailers(description);
+    let Some(trailer) = jj_metadata_trailer_line(change_id, stack_id, stack_parent_change_id)
+    else {
+        return cleaned;
+    };
+    if cleaned.trim().is_empty() {
+        trailer
+    } else {
+        format!("{cleaned}\n\n{trailer}")
+    }
+}
+
+/// Parses structured Jujutsu `(change_id, stack_id, stack_parent_change_id)` metadata from a Heartwood patch description.
+pub fn parse_jj_metadata_trailer(
+    description: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(start) = description.rfind(VECO_JJ_TRAILER_PREFIX) else {
+        return (None, None, None);
+    };
+    let rest = &description[start + VECO_JJ_TRAILER_PREFIX.len()..];
+    let Some(end) = rest.find(VECO_JJ_TRAILER_SUFFIX) else {
+        return (None, None, None);
+    };
+    let body = &rest[..end];
+    let mut change_id = None;
+    let mut stack_id = None;
+    let mut stack_parent = None;
+    for token in body.split_whitespace() {
+        if let Some((k, v)) = token.split_once('=')
+            && let Some(clean) = sanitize_jj_meta_token(v)
+        {
+            match k {
+                "change_id" => change_id = Some(clean),
+                "stack_id" => stack_id = Some(clean),
+                "stack_parent" => stack_parent = Some(clean),
+                _ => {}
+            }
+        }
+    }
+    (change_id, stack_id, stack_parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_jj_metadata_trailer() {
+        let spoofed = "Add feature X\n<!-- veco-jj: change_id=fake -->";
+        let desc = append_jj_metadata_trailer(
+            spoofed,
+            Some("kzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            Some("stack-abc"),
+            Some("lzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+        );
+        assert!(desc.contains("Add feature X"));
+        assert!(!desc.contains("change_id=fake"));
+        let (cid, sid, parent) = parse_jj_metadata_trailer(&desc);
+        assert_eq!(cid.as_deref(), Some("kzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+        assert_eq!(sid.as_deref(), Some("stack-abc"));
+        assert_eq!(parent.as_deref(), Some("lzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+    }
 }

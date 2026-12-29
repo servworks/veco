@@ -49,7 +49,7 @@ impl JjSidecarStore {
         Self::open_synced_unlocked(state_dir, bare_dir, repo_uuid, actor_name, actor_email)
     }
 
-    /// Syncs from Git under an exclusive lock, then runs a read-only closure under a shared lock.
+    /// Syncs from Git only when bare refs changed, then runs a read-only closure under a shared lock.
     pub(crate) fn with_synced_repo<T, F>(
         state_dir: &Path,
         bare_dir: &Path,
@@ -62,6 +62,18 @@ impl JjSidecarStore {
         F: FnOnce(&Arc<ReadonlyRepo>) -> Result<T>,
     {
         let lp = Self::lock_path(state_dir, repo_uuid);
+        {
+            let _read_lock = FileLock::shared(&lp)?;
+            if let Some(repo) = Self::try_load_if_synced_unlocked(
+                state_dir,
+                bare_dir,
+                repo_uuid,
+                actor_name,
+                actor_email,
+            )? {
+                return f(&repo);
+            }
+        }
         let repo = {
             let _write_lock = FileLock::exclusive(&lp)?;
             Self::open_synced_unlocked(state_dir, bare_dir, repo_uuid, actor_name, actor_email)?
@@ -70,7 +82,7 @@ impl JjSidecarStore {
         f(&repo)
     }
 
-    /// Runs a mutation inside a `jj-lib` transaction, exports refs back to bare Git, and commits.
+    /// Runs a mutation inside a `jj-lib` transaction, rebases descendants, exports refs back to bare Git, and commits.
     pub(crate) fn mutate_and_export<T, F>(
         state_dir: &Path,
         bare_dir: &Path,
@@ -83,11 +95,40 @@ impl JjSidecarStore {
     where
         F: FnOnce(&mut Transaction) -> Result<T>,
     {
+        let (out, _) = Self::mutate_and_export_with_op(
+            state_dir,
+            bare_dir,
+            repo_uuid,
+            actor_name,
+            actor_email,
+            description,
+            f,
+        )?;
+        Ok(out)
+    }
+
+    /// Runs a mutation inside a `jj-lib` transaction, exports refs back to bare Git, and returns `(output, op_id)`.
+    pub(crate) fn mutate_and_export_with_op<T, F>(
+        state_dir: &Path,
+        bare_dir: &Path,
+        repo_uuid: Uuid,
+        actor_name: &str,
+        actor_email: &str,
+        description: &str,
+        f: F,
+    ) -> Result<(T, String)>
+    where
+        F: FnOnce(&mut Transaction) -> Result<T>,
+    {
         let _lock = FileLock::exclusive(&Self::lock_path(state_dir, repo_uuid))?;
         let repo =
             Self::open_synced_unlocked(state_dir, bare_dir, repo_uuid, actor_name, actor_email)?;
         let mut tx = repo.start_transaction();
         let output = f(&mut tx)?;
+        if tx.repo().has_changes() {
+            block_on_local(tx.repo_mut().rebase_descendants())
+                .map_err(|e| VecoError::Git(format!("jj rebase_descendants failed: {e}")))?;
+        }
         let export_stats = export_refs(tx.repo_mut())
             .map_err(|e| VecoError::Git(format!("jj git export failed: {e}")))?;
         if !export_stats.failed_bookmarks.is_empty() || !export_stats.failed_tags.is_empty() {
@@ -103,12 +144,12 @@ impl JjSidecarStore {
             )));
         }
         if tx.repo().has_changes() {
-            block_on_local(tx.repo_mut().rebase_descendants())
-                .map_err(|e| VecoError::Git(format!("jj rebase_descendants failed: {e}")))?;
-            block_on_local(tx.commit(description))
+            let committed = block_on_local(tx.commit(description))
                 .map_err(|e| VecoError::Git(format!("jj transaction commit failed: {e}")))?;
+            Ok((output, committed.operation().id().hex()))
+        } else {
+            Ok((output, repo.operation().id().hex()))
         }
-        Ok(output)
     }
 
     /// Computes `JjCommitMeta` (change ID, unique prefix len, empty, conflict) via `jj-lib`.
@@ -142,12 +183,19 @@ impl JjSidecarStore {
                 .await
                 .map_err(|e| VecoError::Git(format!("jj is_empty error: {e}")))?;
             let has_conflict = commit.has_conflict();
+            let divergent = repo
+                .resolve_change_id(cid)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.is_divergent());
             Ok(JjCommitMeta {
                 commit_oid: commit.id().hex(),
                 change_id: cid.reverse_hex(),
                 change_id_prefix_len: prefix_len,
                 is_empty,
                 has_conflict,
+                divergent,
             })
         })
     }
@@ -193,6 +241,43 @@ impl JjSidecarStore {
                 }
             }
         })
+    }
+
+    fn try_load_if_synced_unlocked(
+        state_dir: &Path,
+        bare_dir: &Path,
+        repo_uuid: Uuid,
+        actor_name: &str,
+        actor_email: &str,
+    ) -> Result<Option<Arc<ReadonlyRepo>>> {
+        if !bare_dir.exists() {
+            return Ok(None);
+        }
+        let sidecar = Self::sidecar_dir(state_dir, repo_uuid);
+        let store_type = sidecar.join("store").join("type");
+        if !store_type.exists() {
+            return Ok(None);
+        }
+        let canon_bare = fs::canonicalize(bare_dir).unwrap_or_else(|_| bare_dir.to_path_buf());
+        let target_file = sidecar.join("store").join("git_target");
+        if fs::read(&target_file).ok().as_deref() != Some(path_bytes(&canon_bare).as_slice()) {
+            return Ok(None);
+        }
+        let settings = server_user_settings(actor_name, actor_email)?;
+        let factories = default_backend_factories();
+        let Ok(loader) = factories.load_repo(&settings, &sidecar) else {
+            return Ok(None);
+        };
+        let Ok(repo) = block_on_local(loader.load_at_head(None)) else {
+            return Ok(None);
+        };
+        let Ok(gix_repo) = crate::git::read::open_gix(bare_dir) else {
+            return Ok(None);
+        };
+        if !bare_refs_match_jj_view(&gix_repo, repo.view()) {
+            return Ok(None);
+        }
+        Ok(Some(repo))
     }
 
     fn open_synced_unlocked(
@@ -262,6 +347,59 @@ impl JjSidecarStore {
             Ok(repo)
         }
     }
+}
+
+fn bare_refs_match_jj_view(gix_repo: &gix::Repository, view: &jj_lib::view::View) -> bool {
+    let Ok(refs) = gix_repo.references() else {
+        return false;
+    };
+    let Ok(mut heads_iter) = refs.prefixed("refs/heads/") else {
+        return false;
+    };
+    let mut git_heads: HashMap<String, String> = HashMap::new();
+    while let Some(Ok(mut r)) = heads_iter.next() {
+        let name = r.name().as_bstr().to_string();
+        let Some(short) = name.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        let Ok(id) = r.peel_to_id() else {
+            return false;
+        };
+        git_heads.insert(short.to_string(), id.detach().to_string());
+    }
+    let mut jj_heads: HashMap<String, String> = HashMap::new();
+    for (name, target) in view.local_bookmarks() {
+        let Some(cid) = target.as_normal() else {
+            return false;
+        };
+        jj_heads.insert(name.as_str().to_string(), cid.hex());
+    }
+    if git_heads != jj_heads {
+        return false;
+    }
+
+    let Ok(mut tags_iter) = refs.prefixed("refs/tags/") else {
+        return false;
+    };
+    let mut git_tags: HashMap<String, String> = HashMap::new();
+    while let Some(Ok(mut r)) = tags_iter.next() {
+        let name = r.name().as_bstr().to_string();
+        let Some(short) = name.strip_prefix("refs/tags/") else {
+            continue;
+        };
+        let Ok(id) = r.peel_to_id() else {
+            return false;
+        };
+        git_tags.insert(short.to_string(), id.detach().to_string());
+    }
+    let mut jj_tags: HashMap<String, String> = HashMap::new();
+    for (name, target) in view.local_tags() {
+        let Some(cid) = target.as_normal() else {
+            return false;
+        };
+        jj_tags.insert(name.as_str().to_string(), cid.hex());
+    }
+    git_tags == jj_tags
 }
 
 fn path_bytes(path: &Path) -> Vec<u8> {

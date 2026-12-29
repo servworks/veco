@@ -1,8 +1,13 @@
 //! Native Jujutsu (`jj-lib`) engine backed directly by `veco`'s bare Git repositories.
 
+pub mod conflicts;
+pub mod evolog;
+pub mod interdiff;
+pub mod op_log;
 pub mod revset;
 pub mod rewrite;
 pub mod store;
+pub mod workspace;
 
 use std::future::Future;
 use std::pin::pin;
@@ -16,18 +21,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VecoError};
 
+pub use conflicts::{
+    JjConflictTerm, JjFileConflict, inspect_commit_conflicts, inspect_merge_conflicts_jj,
+};
+pub use evolog::{EvologEntry, EvologReport, get_evolog};
+pub use interdiff::{InterdiffResult, compute_interdiff, patch_interdiff};
+pub use op_log::{JjBookmarkDelta, JjOpEntry, JjUndoReport, list_ops, undo_op};
 pub use revset::{
     DEFAULT_REVSET_TIMEOUT, JjRevsetResult, build_commit_graph_jj, evaluate_revset_for_repo,
     list_commits_revset_jj,
 };
 pub use rewrite::{
-    RebasedBranchResult, generate_fresh_change_id, rebase_branch_preserving_change_id,
-    rewrite_commit_tree_preserving_change_id,
+    RebaseBranchSpec, RebasedBranchResult, generate_fresh_change_id,
+    rebase_branch_onto_preserving_change_id, rebase_branch_preserving_change_id,
+    rebase_branches_atomic, rewrite_commit_tree_preserving_change_id,
 };
 pub use store::{
     JjSidecarStore, inspect_commit, remove_sidecar, resolve_and_inspect_commit, resolve_change_id,
     sync_from_git, update_git_target,
 };
+pub use workspace::{JjWorkspaceInfo, detect_workspace};
 
 /// Jujutsu commit metadata computed via `jj-lib` against the repository index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +55,9 @@ pub struct JjCommitMeta {
     pub is_empty: bool,
     /// Whether the commit's root tree contains unresolved JJ conflicts.
     pub has_conflict: bool,
+    /// Whether multiple visible commits share this change ID.
+    #[serde(default)]
+    pub divergent: bool,
 }
 
 /// Constructs `jj-lib` `UserSettings` for server-side operations without reading host user configs.

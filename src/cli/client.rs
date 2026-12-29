@@ -1224,6 +1224,48 @@ impl RemoteClient {
                 }
                 self.get_json(&qs).await
             }
+            RepoGitAction::Evolog {
+                repo,
+                change_id,
+                limit,
+            } => {
+                let qs = format!(
+                    "/api/v1/veco/repo/{repo}/-/jj/evolog?change_id={}&limit={limit}",
+                    url_encode(change_id)
+                );
+                self.get_json(&qs).await
+            }
+            RepoGitAction::Ops { repo, limit } => {
+                let qs = format!("/api/v1/veco/repo/{repo}/-/jj/ops?limit={limit}");
+                self.get_json(&qs).await
+            }
+            RepoGitAction::Undo {
+                repo,
+                op_id,
+                dry_run,
+            } => {
+                self.post_json(
+                    &format!("/api/v1/veco/repo/{repo}/-/jj/undo"),
+                    &json!({ "op_id": op_id, "dry_run": dry_run }),
+                )
+                .await
+            }
+            RepoGitAction::Interdiff {
+                repo,
+                from_base,
+                from_head,
+                to_base,
+                to_head,
+            } => {
+                let qs = format!(
+                    "/api/v1/veco/repo/{repo}/-/interdiff?from_base={}&from_head={}&to_base={}&to_head={}",
+                    url_encode(from_base),
+                    url_encode(from_head),
+                    url_encode(to_base),
+                    url_encode(to_head),
+                );
+                self.get_json(&qs).await
+            }
         }
     }
 

@@ -2814,6 +2814,20 @@ struct RepoOpQuery {
     max_commits: Option<usize>,
     #[serde(default)]
     top_hotspots: Option<usize>,
+    #[serde(default)]
+    from_rev: Option<String>,
+    #[serde(default)]
+    to_rev: Option<String>,
+    #[serde(default)]
+    from_base: Option<String>,
+    #[serde(default)]
+    from_head: Option<String>,
+    #[serde(default)]
+    to_base: Option<String>,
+    #[serde(default)]
+    to_head: Option<String>,
+    #[serde(default)]
+    change_id: Option<String>,
 }
 
 fn split_repo_op(rest: &str) -> Result<(RepoPath, &str)> {
@@ -3130,13 +3144,14 @@ async fn repo_ops_get(
                 Err(e) => return Err(e.into()),
             };
             if hydrated_meta.is_none()
-                && let Some(rec) = rec_opt
+                && let Some(ref rec) = rec_opt
             {
                 let sd = state.config.state_dir.clone();
                 let bare_c = bare.clone();
                 let oid_c = detail.commit.oid.clone();
+                let rec_uuid = rec.uuid;
                 if let Ok(Ok(meta)) = tokio::task::spawn_blocking(move || {
-                    crate::jj::inspect_commit(&sd, &bare_c, rec.uuid, &oid_c)
+                    crate::jj::inspect_commit(&sd, &bare_c, rec_uuid, &oid_c)
                 })
                 .await
                 {
@@ -3148,6 +3163,22 @@ async fn repo_ops_get(
                 detail.commit.change_id_prefix_len = Some(meta.change_id_prefix_len);
                 detail.commit.is_empty = meta.is_empty;
                 detail.commit.has_conflict = meta.has_conflict;
+                detail.commit.divergent = meta.divergent;
+                if meta.has_conflict
+                    && let Some(ref rec) = rec_opt
+                {
+                    let sd = state.config.state_dir.clone();
+                    let bare_c = bare.clone();
+                    let oid_c = detail.commit.oid.clone();
+                    let rec_uuid = rec.uuid;
+                    if let Ok(Ok(conflicts)) = tokio::task::spawn_blocking(move || {
+                        crate::jj::inspect_commit_conflicts(&sd, &bare_c, rec_uuid, &oid_c)
+                    })
+                    .await
+                    {
+                        detail.jj_conflicts = conflicts;
+                    }
+                }
             }
             detail.signature =
                 crate::git::verify::verify_commit_at_rev(&bare, &detail.commit.oid, &state.store)
@@ -3586,8 +3617,231 @@ async fn repo_ops_get(
         "patches/conflicts" => {
             let id =
                 q.id.as_deref()
-                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
-            Ok(Json(crate::review::inspect_conflicts(&bare, id)?).into_response())
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?
+                    .to_string();
+            let bare_c = bare.clone();
+            let id_c = id.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::review::inspect_conflicts(&bare_c, &id_c)
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("conflicts join error: {e}")))??;
+            let mut val = serde_json::to_value(&report)?;
+            if let Some(rec) = state.store.get_repo_by_path(&rp)?
+                && let Ok(patch) = CobStore::get_patch(&bare, &id)
+            {
+                let sd = state.config.state_dir.clone();
+                let bare_c = bare.clone();
+                let base_b = patch.base_branch.clone();
+                let head_o = patch.head_oid.clone();
+                let _permit =
+                    state.revset_semaphore.acquire().await.map_err(|_| {
+                        VecoError::Internal("jj concurrency semaphore closed".into())
+                    })?;
+                if let Ok(Ok(Ok(mut jj_confs))) = tokio::time::timeout(
+                    crate::jj::DEFAULT_REVSET_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        let mut confs = crate::jj::inspect_merge_conflicts_jj(
+                            &sd, &bare_c, rec.uuid, &base_b, &head_o,
+                        )?;
+                        if confs.is_empty() {
+                            confs = crate::jj::inspect_commit_conflicts(
+                                &sd, &bare_c, rec.uuid, &head_o,
+                            )?;
+                        }
+                        Ok::<_, VecoError>(confs)
+                    }),
+                )
+                .await
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    if !jj_confs.is_empty() {
+                        obj.insert("has_conflicts".into(), serde_json::Value::Bool(true));
+                    }
+                    obj.insert(
+                        "jj_conflicts".into(),
+                        serde_json::to_value(std::mem::take(&mut jj_confs))?,
+                    );
+                }
+            }
+            Ok(Json(val).into_response())
+        }
+        "patches/interdiff" => {
+            let id =
+                q.id.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?
+                    .to_string();
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let from_rev = q.from_rev.clone().or_else(|| q.from.clone());
+            let to_rev = q.to_rev.clone().or_else(|| q.to.clone());
+            let _permit = state
+                .revset_semaphore
+                .acquire()
+                .await
+                .map_err(|_| VecoError::Internal("jj concurrency semaphore closed".into()))?;
+            let res = tokio::time::timeout(
+                crate::jj::DEFAULT_REVSET_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    crate::jj::patch_interdiff(
+                        &sd,
+                        &bare_c,
+                        rec.uuid,
+                        &id,
+                        from_rev.as_deref(),
+                        to_rev.as_deref(),
+                    )
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::Internal("jj interdiff timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("jj interdiff join error: {e}")))??;
+            Ok(Json(res).into_response())
+        }
+        "interdiff" => {
+            let from_base = q
+                .from_base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?from_base=".into()))?
+                .to_string();
+            let from_head = q
+                .from_head
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?from_head=".into()))?
+                .to_string();
+            let to_base = q
+                .to_base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?to_base=".into()))?
+                .to_string();
+            let to_head = q
+                .to_head
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?to_head=".into()))?
+                .to_string();
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let _permit = state
+                .revset_semaphore
+                .acquire()
+                .await
+                .map_err(|_| VecoError::Internal("jj concurrency semaphore closed".into()))?;
+            let res = tokio::time::timeout(
+                crate::jj::DEFAULT_REVSET_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    crate::jj::compute_interdiff(
+                        &sd, &bare_c, rec.uuid, &from_base, &from_head, &to_base, &to_head,
+                    )
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::Internal("jj interdiff timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("jj interdiff join error: {e}")))??;
+            Ok(Json(res).into_response())
+        }
+        "jj/evolog" => {
+            let spec = q
+                .change_id
+                .as_deref()
+                .or(q.rev.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?change_id=<id>".into()))?
+                .to_string();
+            let limit = q.limit.unwrap_or(50).clamp(1, 200);
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let _permit = state
+                .revset_semaphore
+                .acquire()
+                .await
+                .map_err(|_| VecoError::Internal("jj concurrency semaphore closed".into()))?;
+            let report = tokio::time::timeout(
+                crate::jj::DEFAULT_REVSET_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    crate::jj::get_evolog(&sd, &bare_c, rec.uuid, &spec, limit)
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::Internal("jj evolog timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("jj evolog join error: {e}")))??;
+            Ok(Json(report).into_response())
+        }
+        "jj/ops" => {
+            let limit = q.limit.unwrap_or(50).clamp(1, 200);
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let _permit = state
+                .revset_semaphore
+                .acquire()
+                .await
+                .map_err(|_| VecoError::Internal("jj concurrency semaphore closed".into()))?;
+            let ops = tokio::time::timeout(
+                crate::jj::DEFAULT_REVSET_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    crate::jj::list_ops(&sd, &bare_c, rec.uuid, limit)
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::Internal("jj ops timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("jj ops join error: {e}")))??;
+            Ok(Json(ops).into_response())
+        }
+        "jj/conflicts" => {
+            let rev = q
+                .rev
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("HEAD")
+                .to_string();
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let _permit = state
+                .revset_semaphore
+                .acquire()
+                .await
+                .map_err(|_| VecoError::Internal("jj concurrency semaphore closed".into()))?;
+            let confs = tokio::time::timeout(
+                crate::jj::DEFAULT_REVSET_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    crate::jj::inspect_commit_conflicts(&sd, &bare_c, rec.uuid, &rev)
+                }),
+            )
+            .await
+            .map_err(|_| VecoError::Internal("jj conflicts timed out".into()))?
+            .map_err(|e| VecoError::Internal(format!("jj conflicts join error: {e}")))??;
+            Ok(Json(confs).into_response())
         }
         "evolution" => {
             let file = q
@@ -4309,6 +4563,7 @@ async fn repo_ops_post(
                 rec.ci_statuses.clone(),
                 delete_branch,
             )?;
+            let _ = crate::review::retarget_stack_children(&bare, &merged, &author);
             let _ =
                 crate::git::summary::refresh_repo_language_cache(&state.config, &state.store, &rec);
             publish_api_push(&state, &rp, &actor, &res.full_ref, &res.commit_oid);
@@ -5010,6 +5265,331 @@ async fn repo_ops_post(
             )?;
             publish_api_cob(&state, &rp, "patch", &patch.id, "stack", &actor);
             Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/stack/sync" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let base_branch = body
+                .get("base_branch")
+                .or_else(|| body.get("base"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.default_branch)
+                .to_string();
+            let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
+            let branches_filter: Option<Vec<String>> = body
+                .get("branches")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let author_c = author.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::review::sync_patch_stack(
+                    &sd,
+                    &bare_c,
+                    rec.uuid,
+                    &base_branch,
+                    draft,
+                    branches_filter.as_deref(),
+                    &author_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("stack sync join error: {e}")))??;
+            for p in &report.created {
+                publish_api_cob(&state, &rp, "patch", &p.id, "create", &actor);
+            }
+            Ok(Json(serde_json::to_value(report)?))
+        }
+        "patches/stack/restack" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let target = body
+                .get("stack_id")
+                .or_else(|| body.get("patch_id"))
+                .or_else(|| body.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("stack_id or patch_id is required".into()))?
+                .to_string();
+            let preview_all = CobStore::list_patches(&bare, None)?;
+            let anchor = preview_all
+                .iter()
+                .find(|p| p.stack_id.as_deref() == Some(target.as_str()))
+                .cloned()
+                .or_else(|| CobStore::get_patch(&bare, &target).ok())
+                .ok_or_else(|| {
+                    VecoError::NotFound(format!("stack or patch not found: {target}"))
+                })?;
+            let preview_stack =
+                crate::review::build_patch_stack(&bare, Some(&anchor.id), None, &[])?;
+            if preview_stack.has_cycle {
+                return Err(VecoError::Conflict(
+                    "cannot restack patch stack containing a dependency cycle".into(),
+                )
+                .into());
+            }
+            for node in &preview_stack.nodes {
+                if matches!(node.state, PatchState::Open | PatchState::Draft) {
+                    if node.head_branch == rec.default_branch
+                        || node.head_branch == node.base_branch
+                    {
+                        return Err(VecoError::Forbidden(format!(
+                            "cannot force-rebase protected or default branch '{}'",
+                            node.head_branch
+                        ))
+                        .into());
+                    }
+                    authorize(
+                        &state,
+                        &principal,
+                        "ref:force-push",
+                        &rp,
+                        Some(&format!("refs/heads/{}", node.head_branch)),
+                    )?;
+                }
+            }
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let author_c = author.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::review::restack_patch_stack(&sd, &bare_c, rec.uuid, &target, &author_c)
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("stack restack join error: {e}")))??;
+            for item in &report.restacked {
+                publish_api_cob(&state, &rp, "patch", &item.patch_id, "synchronize", &actor);
+                if item.new_head_oid != item.old_head_oid {
+                    publish_api_push(
+                        &state,
+                        &rp,
+                        &actor,
+                        &format!("refs/heads/{}", item.head_branch),
+                        &item.new_head_oid,
+                    );
+                }
+            }
+            Ok(Json(serde_json::to_value(report)?))
+        }
+        "patches/stack/merge" => {
+            authorize(&state, &principal, "repo:read", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let target = body
+                .get("stack_id")
+                .or_else(|| body.get("patch_id"))
+                .or_else(|| body.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("stack_id or patch_id is required".into()))?
+                .to_string();
+            let strat = MergeStrategy::parse(
+                body.get("strategy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rebase"),
+            )?;
+            let delete_branches = body
+                .get("delete_branches")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let preview_all = CobStore::list_patches(&bare, None)?;
+            let anchor = preview_all
+                .iter()
+                .find(|p| p.stack_id.as_deref() == Some(target.as_str()))
+                .cloned()
+                .or_else(|| CobStore::get_patch(&bare, &target).ok())
+                .ok_or_else(|| {
+                    VecoError::NotFound(format!("stack or patch not found: {target}"))
+                })?;
+            let preview_stack =
+                crate::review::build_patch_stack(&bare, Some(&anchor.id), None, &[])?;
+            if preview_stack.has_cycle {
+                return Err(VecoError::Conflict(
+                    "cannot merge patch stack containing a dependency cycle".into(),
+                )
+                .into());
+            }
+            let mut target_branches: std::collections::BTreeSet<String> = preview_stack
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.state, PatchState::Open | PatchState::Draft))
+                .map(|n| n.base_branch.clone())
+                .collect();
+            if target_branches.is_empty() {
+                target_branches.insert(rec.default_branch.clone());
+            }
+            let mut reqs_by_branch = std::collections::BTreeMap::new();
+            for br in &target_branches {
+                let dec = authorize(
+                    &state,
+                    &principal,
+                    "patch:merge",
+                    &rp,
+                    Some(&format!("refs/heads/{br}")),
+                )?;
+                reqs_by_branch.insert(br.clone(), dec.requirements);
+            }
+            let mut restack_allowed = std::collections::BTreeSet::new();
+            for node in &preview_stack.nodes {
+                if matches!(node.state, PatchState::Open | PatchState::Draft)
+                    && node.head_branch != rec.default_branch
+                    && authorize(
+                        &state,
+                        &principal,
+                        "ref:force-push",
+                        &rp,
+                        Some(&format!("refs/heads/{}", node.head_branch)),
+                    )
+                    .is_ok()
+                {
+                    restack_allowed.insert(node.head_branch.clone());
+                }
+            }
+            if delete_branches {
+                for node in &preview_stack.nodes {
+                    if node.head_branch == rec.default_branch {
+                        return Err(VecoError::Forbidden(
+                            "cannot delete repository default branch during stack merge".into(),
+                        )
+                        .into());
+                    }
+                    authorize(
+                        &state,
+                        &principal,
+                        "ref:delete",
+                        &rp,
+                        Some(&format!("refs/heads/{}", node.head_branch)),
+                    )?;
+                }
+            }
+            let gix_repo = crate::git::read::open_gix(&bare)?;
+            for node in &preview_stack.nodes {
+                if matches!(node.state, PatchState::Open | PatchState::Draft)
+                    && reqs_by_branch
+                        .get(&node.base_branch)
+                        .is_some_and(|r| r.require_signed_commits)
+                    && let Some(base_oid) = crate::git::write::resolve_exact_ref(
+                        &gix_repo,
+                        &format!("refs/heads/{}", node.base_branch),
+                    )?
+                {
+                    crate::git::merge::verify_range_signatures(
+                        &bare,
+                        &base_oid,
+                        &node.head_oid,
+                        &state.store,
+                    )?;
+                }
+            }
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let author_c = author.clone();
+            let ci_statuses = rec.ci_statuses.clone();
+            let default_br = rec.default_branch.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::review::merge_patch_stack(
+                    &sd,
+                    &bare_c,
+                    rec.uuid,
+                    &target,
+                    strat,
+                    delete_branches,
+                    &ci_statuses,
+                    &reqs_by_branch,
+                    &default_br,
+                    &restack_allowed,
+                    &author_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("stack merge join error: {e}")))??;
+            for item in &report.merged {
+                publish_api_cob(&state, &rp, "patch", &item.patch_id, "merge", &actor);
+                if let Ok(p) = CobStore::get_patch(&bare, &item.patch_id) {
+                    publish_api_push(
+                        &state,
+                        &rp,
+                        &actor,
+                        &format!("refs/heads/{}", p.base_branch),
+                        &item.commit_oid,
+                    );
+                }
+            }
+            Ok(Json(serde_json::to_value(report)?))
+        }
+        "jj/undo" => {
+            authorize(&state, &principal, "repo:admin", &rp, None)?;
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let dry_run = body
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if rec.archived && !dry_run {
+                return Err(
+                    VecoError::Forbidden("repository is archived and read-only".into()).into(),
+                );
+            }
+            let op_id = body
+                .get("op_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let sd = state.config.state_dir.clone();
+            let bare_c = bare.clone();
+            let actor_c = actor.clone();
+            let email_c = author.email.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::jj::undo_op(
+                    &sd,
+                    &bare_c,
+                    rec.uuid,
+                    op_id.as_deref(),
+                    dry_run,
+                    &actor_c,
+                    &email_c,
+                )
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("jj undo join error: {e}")))??;
+            if !dry_run {
+                for delta in &report.bookmark_changes {
+                    let oid = delta
+                        .to_oid
+                        .as_deref()
+                        .unwrap_or("0000000000000000000000000000000000000000");
+                    publish_api_push(
+                        &state,
+                        &rp,
+                        &actor,
+                        &format!("refs/heads/{}", delta.name),
+                        oid,
+                    );
+                }
+            }
+            Ok(Json(serde_json::to_value(report)?))
         }
         "patches/reviewers" => {
             authorize(&state, &principal, "patch:write", &rp, None)?;
