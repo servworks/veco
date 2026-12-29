@@ -88,6 +88,9 @@ pub struct PolicyRule {
     /// Whether GPG/SSH signed commits are required for matching ref/action.
     #[serde(default)]
     pub require_signed_commits: Option<bool>,
+    /// Whether approval from matched CODEOWNERS is required for matching ref/action.
+    #[serde(default)]
+    pub require_codeowners: Option<bool>,
 }
 
 fn default_allow() -> Effect {
@@ -130,6 +133,7 @@ impl Policy {
                     require_approvals: None,
                     require_ci: None,
                     require_signed_commits: None,
+                    require_codeowners: None,
                 },
                 PolicyRule {
                     id: "owner-own-namespace".to_string(),
@@ -154,6 +158,7 @@ impl Policy {
                     require_approvals: None,
                     require_ci: None,
                     require_signed_commits: None,
+                    require_codeowners: None,
                 },
                 PolicyRule {
                     id: "protect-main".to_string(),
@@ -166,6 +171,7 @@ impl Policy {
                     require_approvals: None,
                     require_ci: None,
                     require_signed_commits: None,
+                    require_codeowners: None,
                 },
             ],
         }

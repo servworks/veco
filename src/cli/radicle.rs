@@ -317,6 +317,9 @@ pub enum PatchAction {
         /// Source head branch or commit SHA (defaults to the current branch, which is pushed).
         #[arg(short = 'H', long)]
         head: Option<String>,
+        /// Optional source fork repository path (`OWNER/REPO`) for cross-fork patches.
+        #[arg(long)]
+        head_repo: Option<String>,
         /// Comma-separated labels.
         #[arg(short, long, alias = "label")]
         labels: Option<String>,
@@ -1518,6 +1521,7 @@ pub fn handle_patch(
             body,
             base,
             head,
+            head_repo,
             labels,
             draft,
             extra,
@@ -1529,18 +1533,51 @@ pub fn handle_patch(
             let rp = RepoPath::parse(&repo)?;
             let rec = check_not_archived(store, &rp)?;
             let base_branch = base.unwrap_or_else(|| rec.default_branch.clone());
-            let patch = CobStore::create_patch(
-                &rp.bare_disk_path(&cfg.repos_dir),
-                &NewPatchRequest {
-                    title,
-                    description: body,
-                    base_branch,
-                    head_branch: head,
-                    labels: split_csv(labels),
-                    draft,
-                    author,
-                },
-            )?;
+            let bare = rp.bare_disk_path(&cfg.repos_dir);
+            let req = NewPatchRequest {
+                title,
+                description: body,
+                base_branch,
+                head_branch: head.clone(),
+                labels: split_csv(labels),
+                draft,
+                author: author.clone(),
+            };
+            let mut patch = if let Some(fork_spec) = head_repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let fork_rp = RepoPath::parse(fork_spec)?;
+                if fork_rp.canonical() == rp.canonical() {
+                    CobStore::create_patch(&bare, &req)?
+                } else {
+                    let fork_rec = store.get_repo_by_path(&fork_rp)?.ok_or_else(|| {
+                        VecoError::NotFound(format!("source fork not found: {fork_rp}"))
+                    })?;
+                    let fork_bare = fork_rp.bare_disk_path(&cfg.repos_dir);
+                    let fetched_oid = crate::review::fetch_fork_branch_into_repo(
+                        &bare,
+                        &fork_bare,
+                        &head,
+                        &uuid::Uuid::new_v4().simple().to_string(),
+                    )?;
+                    CobStore::create_cross_fork_patch(
+                        &bare,
+                        &req,
+                        fork_rec.uuid,
+                        fork_rec.path,
+                        fetched_oid,
+                    )?
+                }
+            } else {
+                CobStore::create_patch(&bare, &req)?
+            };
+            if let Ok(with_owners) =
+                crate::review::auto_request_codeowners(store, &bare, &patch, &author)
+            {
+                patch = with_owners;
+            }
             bus.publish(VecoEvent::CobChanged {
                 repo_uuid: rec.uuid,
                 kind: "patch".into(),
@@ -1840,6 +1877,29 @@ pub fn handle_patch(
                         restack_allowed.insert(node.head_branch.clone());
                     }
                 }
+                for node in &preview.nodes {
+                    if !matches!(node.state, PatchState::Open | PatchState::Draft) {
+                        continue;
+                    }
+                    if reqs_by_branch
+                        .get(&node.base_branch)
+                        .is_some_and(|r| r.require_codeowners)
+                        && let Ok(patch_full) = CobStore::get_patch(&bare, &node.patch_id)
+                    {
+                        let co_eval = crate::review::evaluate_codeowners_for_patch(
+                            store,
+                            &bare,
+                            &patch_full,
+                        )?;
+                        if !co_eval.satisfied {
+                            return Err(VecoError::Forbidden(format!(
+                                "patch !{} requires CODEOWNERS approval from: {}",
+                                node.number,
+                                co_eval.missing_owners.join(", ")
+                            )));
+                        }
+                    }
+                }
                 let report = crate::review::merge_patch_stack(
                     &cfg.state_dir,
                     &bare,
@@ -1917,6 +1977,16 @@ pub fn handle_patch(
                 repo: Some(rec.clone()),
             })?;
 
+            if dec.requirements.require_codeowners {
+                let co_eval =
+                    crate::review::evaluate_codeowners_for_patch(store, &bare, &patch_preview)?;
+                if !co_eval.satisfied {
+                    return Err(VecoError::Forbidden(format!(
+                        "CODEOWNERS approval required from: {}",
+                        co_eval.missing_owners.join(", ")
+                    )));
+                }
+            }
             let (merged, res) = CobStore::merge_patch_with_options(
                 &bare,
                 &id,

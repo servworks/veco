@@ -666,6 +666,7 @@ impl RepoManager {
             }
         }
         let _ = crate::jj::store::remove_sidecar(&self.config.state_dir, entry.repo.uuid);
+        let _ = self.store.clear_repo_lfs_locks(entry.repo.uuid);
         self.store.delete_trash_meta(&entry.id)?;
         Ok(entry)
     }

@@ -1736,6 +1736,7 @@ async fn acl_grant(
         require_approvals: None,
         require_ci: None,
         require_signed_commits: None,
+        require_codeowners: None,
     };
     Policy::mutate_locked(&state.config.state_dir, &state.config.policy_path(), |p| {
         p.upsert_rule(rule.clone())
@@ -2983,6 +2984,68 @@ async fn repo_ops_get(
                 .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
             let policy = Policy::load_or_default(&state.config.policy_path())?;
             Ok(Json(list_repo_branch_protections(&policy, &rec.path)).into_response())
+        }
+        "templates" => {
+            let rev = q.rev.clone();
+            let bare_c = bare.clone();
+            let templates = tokio::task::spawn_blocking(move || {
+                crate::git::read::discover_templates(&bare_c, rev.as_deref())
+            })
+            .await
+            .map_err(|e| VecoError::Internal(format!("templates join error: {e}")))??;
+            Ok(Json(templates).into_response())
+        }
+        "forks" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let policy = Policy::load_or_default(&state.config.policy_path())?;
+            let engine = AclEngine::new(policy, state.store.clone());
+            let mut forks = Vec::new();
+            for candidate in state.store.list_repos()? {
+                if candidate.forked_from != Some(rec.uuid) {
+                    continue;
+                }
+                let Ok(cand_rp) = RepoPath::parse(&candidate.path) else {
+                    continue;
+                };
+                if engine
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: "repo:read".to_string(),
+                        path: cand_rp.clone(),
+                        ref_name: None,
+                        repo: Some(candidate.clone()),
+                    })
+                    .is_ok_and(|d| d.allowed)
+                    && let Ok(sanitized) =
+                        sanitize_repo_record(&state, &principal, &cand_rp, candidate)
+                {
+                    forks.push(sanitized);
+                }
+            }
+            Ok(Json(forks).into_response())
+        }
+        "lfs/locks" => {
+            let rec = state
+                .store
+                .get_repo_by_path(&rp)?
+                .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+            let locks: Vec<Value> = state
+                .store
+                .list_lfs_locks(rec.uuid)?
+                .into_iter()
+                .map(|l| {
+                    json!({
+                        "id": l.id,
+                        "path": l.path,
+                        "locked_at": l.locked_at.to_rfc3339(),
+                        "owner": { "name": l.owner },
+                    })
+                })
+                .collect();
+            Ok(Json(locks).into_response())
         }
         "deploy-keys" => {
             authorize(&state, &principal, "repo:admin", &rp, None)?;
@@ -4370,6 +4433,22 @@ async fn repo_ops_post(
             publish_api_cob(&state, &rp, "issue", &issue.id, &raw_state, &actor);
             Ok(Json(serde_json::to_value(issue)?))
         }
+        "issues/react" => {
+            authorize(&state, &principal, "issue:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let target = CobStore::get_issue(&bare, &id)?;
+            scope.check_unlocked(target.locked)?;
+            let emoji = str_field(&body, "emoji")?;
+            let add = body.get("add").and_then(Value::as_bool).unwrap_or(true);
+            let comment_id = body
+                .get("comment_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let issue = CobStore::react_issue(&bare, &target.id, comment_id, &emoji, add, &author)?;
+            publish_api_cob(&state, &rp, "issue", &issue.id, "react", &actor);
+            Ok(Json(serde_json::to_value(issue)?))
+        }
         "patches" => {
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let rec = state
@@ -4378,26 +4457,69 @@ async fn repo_ops_post(
                 .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
             let milestone = scope.new_item_milestone(&body)?;
             let reviewers = str_vec_field(&body, "reviewers");
-            let mut patch = CobStore::create_patch(
-                &bare,
-                &NewPatchRequest {
-                    title: str_field(&body, "title")?,
-                    description: body
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    base_branch: body
-                        .get("base")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&rec.default_branch)
-                        .to_string(),
-                    head_branch: str_field(&body, "head")?,
-                    labels: str_vec_field(&body, "labels"),
-                    draft: body.get("draft").and_then(Value::as_bool).unwrap_or(false),
-                    author: author.clone(),
-                },
-            )?;
+            let base_branch = body
+                .get("base")
+                .or_else(|| body.get("base_branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.default_branch)
+                .to_string();
+            let head_branch = body
+                .get("head")
+                .or_else(|| body.get("head_branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VecoError::InvalidInput("missing 'head' branch".into()))?
+                .to_string();
+            let description = body
+                .get("body")
+                .or_else(|| body.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let req = NewPatchRequest {
+                title: str_field(&body, "title")?,
+                description,
+                base_branch,
+                head_branch: head_branch.clone(),
+                labels: str_vec_field(&body, "labels"),
+                draft: body.get("draft").and_then(Value::as_bool).unwrap_or(false),
+                author: author.clone(),
+            };
+            let head_repo_spec = body
+                .get("head_repo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut patch = if let Some(fork_spec) = head_repo_spec {
+                let fork_rp = RepoPath::parse(fork_spec)?;
+                if fork_rp.canonical() == rp.canonical() {
+                    CobStore::create_patch(&bare, &req)?
+                } else {
+                    authorize(&state, &principal, "repo:read", &fork_rp, None)?;
+                    let fork_rec = state.store.get_repo_by_path(&fork_rp)?.ok_or_else(|| {
+                        VecoError::NotFound(format!("source fork not found: {fork_rp}"))
+                    })?;
+                    let fork_bare = fork_rp.bare_disk_path(&state.config.repos_dir);
+                    let fetched_oid = crate::review::fetch_fork_branch_into_repo(
+                        &bare,
+                        &fork_bare,
+                        &head_branch,
+                        &Uuid::new_v4().simple().to_string(),
+                    )?;
+                    CobStore::create_cross_fork_patch(
+                        &bare,
+                        &req,
+                        fork_rec.uuid,
+                        fork_rec.path,
+                        fetched_oid,
+                    )?
+                }
+            } else {
+                CobStore::create_patch(&bare, &req)?
+            };
             if milestone.is_some() {
                 patch = CobStore::set_patch_milestone(&bare, &patch.id, milestone, &author)?;
             }
@@ -4410,7 +4532,28 @@ async fn repo_ops_post(
                     &author,
                 )?;
             }
+            if let Ok(with_owners) =
+                crate::review::auto_request_codeowners(&state.store, &bare, &patch, &author)
+            {
+                patch = with_owners;
+            }
             publish_api_cob(&state, &rp, "patch", &patch.id, "create", &actor);
+            Ok(Json(serde_json::to_value(patch)?))
+        }
+        "patches/react" => {
+            authorize(&state, &principal, "patch:write", &rp, None)?;
+            let id = str_field(&body, "id")?;
+            let target = CobStore::get_patch(&bare, &id)?;
+            scope.check_unlocked(target.locked)?;
+            let emoji = str_field(&body, "emoji")?;
+            let add = body.get("add").and_then(Value::as_bool).unwrap_or(true);
+            let comment_id = body
+                .get("comment_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let patch = CobStore::react_patch(&bare, &target.id, comment_id, &emoji, add, &author)?;
+            publish_api_cob(&state, &rp, "patch", &patch.id, "react", &actor);
             Ok(Json(serde_json::to_value(patch)?))
         }
         "patches/review" => {
@@ -4473,6 +4616,12 @@ async fn repo_ops_post(
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let id = str_field(&body, "id")?;
             let preview = CobStore::get_patch(&bare, &id)?;
+            if preview.head_repo_uuid.is_some() {
+                return Err(VecoError::Conflict(
+                    "cross-fork patches must be updated by pushing to their source fork".into(),
+                )
+                .into());
+            }
             let head = body
                 .get("head")
                 .and_then(Value::as_str)
@@ -4535,11 +4684,22 @@ async fn repo_ops_post(
                     )?;
                 }
             }
+            if dec.requirements.require_codeowners {
+                let co_eval =
+                    crate::review::evaluate_codeowners_for_patch(&state.store, &bare, &preview)?;
+                if !co_eval.satisfied {
+                    return Err(VecoError::Forbidden(format!(
+                        "CODEOWNERS approval required from: {}",
+                        co_eval.missing_owners.join(", ")
+                    ))
+                    .into());
+                }
+            }
             let delete_branch = body
                 .get("delete_branch")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if delete_branch {
+            if delete_branch && preview.head_repo_uuid.is_none() {
                 if preview.head_branch == rec.default_branch {
                     return Err(VecoError::Forbidden(
                         "cannot delete repository default branch during patch merge".into(),
@@ -5013,6 +5173,7 @@ async fn repo_ops_post(
                         require_approvals: None,
                         require_ci: None,
                         require_signed_commits: None,
+                        require_codeowners: None,
                     });
                     Ok(())
                 },
@@ -5063,7 +5224,15 @@ async fn repo_ops_post(
                 .get("require_signed_commits")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if !block_force_push && require_approvals == 0 && !require_ci && !require_signed_commits
+            let require_codeowners = body
+                .get("require_codeowners")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !block_force_push
+                && require_approvals == 0
+                && !require_ci
+                && !require_signed_commits
+                && !require_codeowners
             {
                 return Err(VecoError::InvalidInput(
                     "branch protection must enable at least one enforcement option".into(),
@@ -5097,9 +5266,14 @@ async fn repo_ops_post(
                             require_approvals: None,
                             require_ci: None,
                             require_signed_commits: None,
+                            require_codeowners: None,
                         });
                     }
-                    if require_approvals > 0 || require_ci || require_signed_commits {
+                    if require_approvals > 0
+                        || require_ci
+                        || require_signed_commits
+                        || require_codeowners
+                    {
                         policy.rules.push(PolicyRule {
                             id: req_id,
                             principals: vec!["*".to_string()],
@@ -5115,6 +5289,7 @@ async fn repo_ops_post(
                             require_approvals: (require_approvals > 0).then_some(require_approvals),
                             require_ci: require_ci.then_some(true),
                             require_signed_commits: require_signed_commits.then_some(true),
+                            require_codeowners: require_codeowners.then_some(true),
                         });
                     }
                     Ok(())
@@ -5127,6 +5302,7 @@ async fn repo_ops_post(
                 "require_approvals": require_approvals,
                 "require_ci": require_ci,
                 "require_signed_commits": require_signed_commits,
+                "require_codeowners": require_codeowners,
             })))
         }
         "ci/trigger" => {
@@ -5483,21 +5659,41 @@ async fn repo_ops_post(
             }
             let gix_repo = crate::git::read::open_gix(&bare)?;
             for node in &preview_stack.nodes {
-                if matches!(node.state, PatchState::Open | PatchState::Draft)
-                    && reqs_by_branch
+                if matches!(node.state, PatchState::Open | PatchState::Draft) {
+                    if reqs_by_branch
                         .get(&node.base_branch)
                         .is_some_and(|r| r.require_signed_commits)
-                    && let Some(base_oid) = crate::git::write::resolve_exact_ref(
-                        &gix_repo,
-                        &format!("refs/heads/{}", node.base_branch),
-                    )?
-                {
-                    crate::git::merge::verify_range_signatures(
-                        &bare,
-                        &base_oid,
-                        &node.head_oid,
-                        &state.store,
-                    )?;
+                        && let Some(base_oid) = crate::git::write::resolve_exact_ref(
+                            &gix_repo,
+                            &format!("refs/heads/{}", node.base_branch),
+                        )?
+                    {
+                        crate::git::merge::verify_range_signatures(
+                            &bare,
+                            &base_oid,
+                            &node.head_oid,
+                            &state.store,
+                        )?;
+                    }
+                    if reqs_by_branch
+                        .get(&node.base_branch)
+                        .is_some_and(|r| r.require_codeowners)
+                        && let Ok(patch_full) = CobStore::get_patch(&bare, &node.patch_id)
+                    {
+                        let co_eval = crate::review::evaluate_codeowners_for_patch(
+                            &state.store,
+                            &bare,
+                            &patch_full,
+                        )?;
+                        if !co_eval.satisfied {
+                            return Err(VecoError::Forbidden(format!(
+                                "patch !{} requires CODEOWNERS approval from: {}",
+                                node.number,
+                                co_eval.missing_owners.join(", ")
+                            ))
+                            .into());
+                        }
+                    }
                 }
             }
             let sd = state.config.state_dir.clone();
@@ -5757,11 +5953,18 @@ async fn repo_ops_post(
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let id = str_field(&body, "id")?;
             let patch = CobStore::get_patch(&bare, &id)?;
+            if patch.head_repo_uuid.is_some() {
+                return Err(VecoError::Conflict(
+                    "cannot apply suggestion directly to a cross-fork patch".into(),
+                )
+                .into());
+            }
             let head = format!("refs/heads/{}", patch.head_branch);
             let decision = authorize(&state, &principal, "ref:push", &rp, Some(&head))?;
             if decision.requirements.require_approvals > 0
                 || decision.requirements.require_ci
                 || decision.requirements.require_signed_commits
+                || decision.requirements.require_codeowners
             {
                 return Err(
                     VecoError::Forbidden("cannot edit protected branch directly".into()).into(),
@@ -5789,11 +5992,18 @@ async fn repo_ops_post(
             authorize(&state, &principal, "patch:write", &rp, None)?;
             let id = str_field(&body, "id")?;
             let patch = CobStore::get_patch(&bare, &id)?;
+            if patch.head_repo_uuid.is_some() {
+                return Err(VecoError::Conflict(
+                    "cross-fork patch conflicts must be resolved in the source fork".into(),
+                )
+                .into());
+            }
             let head = format!("refs/heads/{}", patch.head_branch);
             let decision = authorize(&state, &principal, "ref:push", &rp, Some(&head))?;
             if decision.requirements.require_approvals > 0
                 || decision.requirements.require_ci
                 || decision.requirements.require_signed_commits
+                || decision.requirements.require_codeowners
             {
                 return Err(
                     VecoError::Forbidden("cannot edit protected branch directly".into()).into(),
@@ -6462,7 +6672,7 @@ fn sanitize_protection_slug(pattern: &str) -> Result<String> {
 fn list_repo_branch_protections(policy: &Policy, canonical: &str) -> Vec<Value> {
     let deny_prefix = format!("protect-deny:{canonical}:");
     let req_prefix = format!("protect-req:{canonical}:");
-    let mut grouped: std::collections::BTreeMap<String, (String, bool, u32, bool, bool)> =
+    let mut grouped: std::collections::BTreeMap<String, (String, bool, u32, bool, bool, bool)> =
         std::collections::BTreeMap::new();
     for rule in &policy.rules {
         if let Some(slug) = rule.id.strip_prefix(&deny_prefix) {
@@ -6473,7 +6683,7 @@ fn list_repo_branch_protections(policy: &Policy, canonical: &str) -> Vec<Value> 
                 .unwrap_or_else(|| slug.to_string());
             let entry = grouped
                 .entry(slug.to_string())
-                .or_insert((pat, false, 0, false, false));
+                .or_insert((pat, false, 0, false, false, false));
             entry.1 = true;
         } else if let Some(slug) = rule.id.strip_prefix(&req_prefix) {
             let pat = rule
@@ -6483,16 +6693,27 @@ fn list_repo_branch_protections(policy: &Policy, canonical: &str) -> Vec<Value> 
                 .unwrap_or_else(|| slug.to_string());
             let entry = grouped
                 .entry(slug.to_string())
-                .or_insert((pat, false, 0, false, false));
+                .or_insert((pat, false, 0, false, false, false));
             entry.2 = entry.2.max(rule.require_approvals.unwrap_or(0));
             entry.3 |= rule.require_ci == Some(true);
             entry.4 |= rule.require_signed_commits == Some(true);
+            entry.5 |= rule.require_codeowners == Some(true);
         }
     }
     grouped
         .into_iter()
         .map(
-            |(slug, (pat, block_force_push, require_approvals, require_ci, require_signed))| {
+            |(
+                slug,
+                (
+                    pat,
+                    block_force_push,
+                    require_approvals,
+                    require_ci,
+                    require_signed,
+                    require_codeowners,
+                ),
+            )| {
                 json!({
                     "id": format!("protect:{canonical}:{slug}"),
                     "branch_pattern": pat,
@@ -6500,6 +6721,7 @@ fn list_repo_branch_protections(policy: &Policy, canonical: &str) -> Vec<Value> 
                     "require_approvals": require_approvals,
                     "require_ci": require_ci,
                     "require_signed_commits": require_signed,
+                    "require_codeowners": require_codeowners,
                 })
             },
         )

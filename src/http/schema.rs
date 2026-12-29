@@ -660,6 +660,42 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({ "post": { "summary": "Preview or apply a bulk action across multiple repositories with per-repo ACL checks" } }),
         ),
         (
+            "/api/v1/user/keys",
+            json!({
+                "get": { "summary": "List authenticated user SSH keys (Gitea-compat)" },
+                "post": { "summary": "Add SSH key to authenticated user (Gitea-compat)" }
+            }),
+        ),
+        (
+            "/api/v1/user/keys/{id}",
+            json!({ "delete": { "summary": "Delete authenticated user SSH key (Gitea-compat)" } }),
+        ),
+        (
+            "/api/v1/user/orgs",
+            json!({ "get": { "summary": "List organizations for authenticated user (Gitea-compat)" } }),
+        ),
+        (
+            "/api/v1/orgs/{org}",
+            json!({ "get": { "summary": "Get organization metadata (Gitea-compat)" } }),
+        ),
+        (
+            "/api/v1/orgs/{org}/repos",
+            json!({
+                "get": { "summary": "List readable organization repositories (Gitea-compat)" },
+                "post": { "summary": "Create organization repository (Gitea-compat)" }
+            }),
+        ),
+        (
+            "/api/v1/repos/{*path}",
+            json!({
+                "get": { "summary": "Gitea-compat repository GET (repo, branches, tags, contents, pulls, reviews, issues, hooks, keys, labels, milestones, releases, statuses)" },
+                "post": { "summary": "Gitea-compat repository POST (pulls, merge, reviews, issues, comments, hooks, keys, labels, milestones, releases, assets, statuses, contents)" },
+                "patch": { "summary": "Gitea-compat repository PATCH (issues, pulls)" },
+                "put": { "summary": "Gitea-compat repository PUT (contents)" },
+                "delete": { "summary": "Gitea-compat repository DELETE (contents, hooks, keys, labels, milestones)" }
+            }),
+        ),
+        (
             "/api/v1/veco/mirrors/namespace/{owner}",
             json!({ "post": { "summary": "Set default mirror namespace for a user or organization" } }),
         ),
@@ -668,11 +704,11 @@ pub fn build_openapi_schema(domain: &str) -> Value {
             json!({
                 "get": {
                     "summary": "Repository GET operations",
-                    "description": "info, summary, deploy-keys, collaborators, branch-protections, branches, tags, commits, graph (?rev=...&limit=...&revset=...), commit, verify, tree, blob (?highlight=tokens|html), symbols (?rev=...&path=...), treemap (?rev=...), pulse (?rev=...&days=...), raw, blame, diff, compare, interdiff, archive, releases, releases/links, releases/compare, wiki, issues, patches, patches/diff, patches/interdiff, patches/mergeable, patches/stack, patches/changes, patches/pending, patches/reviewers/suggest, patches/timeline, patches/readiness, patches/conflicts, jj/evolog, jj/ops, jj/conflicts, related, reputation, evolution, ownership, deps, references, health, trace, deployments, artifacts, rad, rad/availability, rad/seeds, rad/proposals, watch/preset, mirrors, webhooks, webhooks/deliveries, ci, ci/runs, labels, milestones, commands, permalink, badge/ci.svg, badge/release.svg, badge/issues.svg, feed/commits.atom, feed/releases.atom, feed/issues.atom"
+                    "description": "info, summary, deploy-keys, collaborators, branch-protections, templates, forks, lfs/locks, branches, tags, commits, graph (?rev=...&limit=...&revset=...), commit, verify, tree, blob (?highlight=tokens|html), symbols (?rev=...&path=...), treemap (?rev=...), pulse (?rev=...&days=...), raw, blame, diff, compare, interdiff, archive, releases, releases/links, releases/compare, wiki, issues, patches, patches/diff, patches/interdiff, patches/mergeable, patches/stack, patches/changes, patches/pending, patches/reviewers/suggest, patches/timeline, patches/readiness, patches/conflicts, jj/evolog, jj/ops, jj/conflicts, related, reputation, evolution, ownership, deps, references, health, trace, deployments, artifacts, rad, rad/availability, rad/seeds, rad/proposals, watch/preset, mirrors, webhooks, webhooks/deliveries, ci, ci/runs, labels, milestones, commands, permalink, badge/ci.svg, badge/release.svg, badge/issues.svg, feed/commits.atom, feed/releases.atom, feed/issues.atom"
                 },
                 "post": {
                     "summary": "Repository POST operations",
-                    "description": "file, branch, tag, release, release/edit, releases/links, wiki, deploy-keys, collaborators, branch-protections, settings, template, mv, fork, sync-fork, star, watch, watch/preset, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, patches/stack, patches/stack/sync, patches/stack/restack, patches/stack/merge, patches/reviewers, patches/resolve-thread, patches/review-file, patches/pending, patches/pending/submit, patches/pending/discard, patches/apply-suggestion, patches/resolve-conflicts, patches/auto-merge, patches/queue, patches/queue/process, patches/queue/dequeue, jj/undo, rad/publish, rad/unpublish, rad/sync, rad/delegates, rad/threshold, rad/proposals, rad/allow, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status, ci/runs/cancel, deployments, labels, milestones, issues/milestone, issues/pin, issues/lock, issues/comment/edit, issues/delete, issues/transfer, patches/edit, patches/label, patches/milestone, patches/lock, patches/comment/edit, patches/update-branch"
+                    "description": "file, branch, tag, release, release/edit, releases/links, wiki, deploy-keys, collaborators, branch-protections, settings, template, mv, fork, sync-fork, star, watch, watch/preset, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, issues/react, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, patches/react, patches/stack, patches/stack/sync, patches/stack/restack, patches/stack/merge, patches/reviewers, patches/resolve-thread, patches/review-file, patches/pending, patches/pending/submit, patches/pending/discard, patches/apply-suggestion, patches/resolve-conflicts, patches/auto-merge, patches/queue, patches/queue/process, patches/queue/dequeue, jj/undo, rad/publish, rad/unpublish, rad/sync, rad/delegates, rad/threshold, rad/proposals, rad/allow, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status, ci/runs/cancel, deployments, labels, milestones, issues/milestone, issues/pin, issues/lock, issues/comment/edit, issues/delete, issues/transfer, patches/edit, patches/label, patches/milestone, patches/lock, patches/comment/edit, patches/update-branch"
                 },
                 "delete": {
                     "summary": "Repository DELETE operations",

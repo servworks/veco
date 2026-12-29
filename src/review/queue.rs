@@ -102,16 +102,20 @@ impl MergeQueueEngine {
                 && !(automatic
                     && matches!(
                         i.key.as_str(),
-                        "approvals" | "ci_checks" | "stack_parent_merged"
+                        "approvals" | "ci_checks" | "codeowners" | "stack_parent_merged"
                     ))
         }) {
             return Err(VecoError::Conflict(item.detail.clone()));
         }
         crate::git::write::validate_ref_short_name(&patch.head_branch)?;
         let git = open_gix(&bare)?;
-        if patch.head_branch == patch.base_branch
-            || resolve_exact_ref(&git, &format!("refs/heads/{}", patch.head_branch))?.as_ref()
-                != Some(&patch.head_oid)
+        let head_ref = if patch.head_repo_uuid.is_some() {
+            format!("refs/pull/{}/head", patch.number)
+        } else {
+            format!("refs/heads/{}", patch.head_branch)
+        };
+        if (patch.head_repo_uuid.is_none() && patch.head_branch == patch.base_branch)
+            || resolve_exact_ref(&git, &head_ref)?.as_ref() != Some(&patch.head_oid)
         {
             return Err(VecoError::Conflict(
                 "patch must track a current, distinct head branch".into(),

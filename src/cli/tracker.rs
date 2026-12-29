@@ -507,6 +507,7 @@ pub async fn patch(client: &RemoteClient, action: &PatchAction) -> Result<Value>
             body,
             base,
             head,
+            head_repo,
             labels,
             draft,
             extra,
@@ -515,18 +516,26 @@ pub async fn patch(client: &RemoteClient, action: &PatchAction) -> Result<Value>
                 Some(base) => base.clone(),
                 None => default_branch(client, repo).await?,
             };
+            let push_repo = head_repo.as_deref().unwrap_or(repo);
             let head = match head {
                 Some(head) => head.clone(),
-                None if workdir::current_branch()? == base => {
+                None if head_repo.is_none() && workdir::current_branch()? == base => {
                     return Err(VecoError::InvalidInput(format!(
                         "the current branch is the base branch '{base}'; pass --head or switch"
                     )));
                 }
-                None => push_current(client, repo, extra.no_push)?,
+                None => push_current(client, push_repo, extra.no_push)?,
             };
-            let (name, desc) =
-                describe_patch(client, repo, (&base, &head), title, body, extra).await?;
-            let payload = json!({
+            let (name, desc) = if head_repo.is_some() {
+                let t = title.clone().ok_or_else(|| {
+                    VecoError::InvalidInput("--title is required for cross-fork patches".into())
+                })?;
+                let d = body.resolve("")?.unwrap_or_default();
+                (t, d)
+            } else {
+                describe_patch(client, repo, (&base, &head), title, body, extra).await?
+            };
+            let mut payload = json!({
                 "title": name,
                 "body": desc,
                 "base": base,
@@ -536,6 +545,13 @@ pub async fn patch(client: &RemoteClient, action: &PatchAction) -> Result<Value>
                 "milestone": extra.milestone,
                 "reviewers": users(client, &extra.reviewers).await?,
             });
+            if let Some(hr) = head_repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                payload["head_repo"] = json!(hr);
+            }
             client.post_json(&op(repo, "patches"), &payload).await
         }
         PatchAction::Checkout { repo, id, branch } => {

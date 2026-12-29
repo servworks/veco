@@ -1357,6 +1357,11 @@ pub fn apply_suggestion(
     author: &CommitAuthor,
 ) -> Result<ApplySuggestionResult> {
     let patch = CobStore::get_patch(bare_dir, patch_id)?;
+    if patch.head_repo_uuid.is_some() {
+        return Err(VecoError::Conflict(
+            "cross-fork patch conflicts must be resolved in the source fork repository".into(),
+        ));
+    }
     if matches!(patch.state, PatchState::Merged | PatchState::Archived) {
         return Err(VecoError::Conflict(
             "cannot apply suggestion to a merged or archived patch".into(),
@@ -1505,22 +1510,228 @@ pub fn apply_suggestion(
 // Reviewer suggestions
 // -----------------------------------------------------------------------------
 
-/// Suggested reviewer ranked by commit history on files modified by a patch.
+/// Suggested reviewer ranked by CODEOWNERS match and commit history on files modified by a patch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewerSuggestion {
     /// Canonical lowercase username.
     pub username: String,
     /// User display name.
     pub display_name: String,
-    /// Files modified by this patch that the candidate previously authored commits on.
+    /// Files modified by this patch that the candidate previously authored commits on or owns.
     pub touched_files: Vec<String>,
     /// Number of historical commits authored on the patch's touched files.
     pub commit_count: usize,
     /// Composite relevance score.
     pub score: usize,
+    /// Whether this candidate is an explicit CODEOWNER for one or more modified files.
+    #[serde(default)]
+    pub is_codeowner: bool,
 }
 
-/// Suggests reviewers based on commit history of files modified by a patch, filtered by `repo:read` ACL.
+/// Evaluated CODEOWNERS ownership groups and approval status for a patch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeownersEvaluation {
+    /// All resolved owner usernames across matched path groups (excluding patch author).
+    pub matched_owners: Vec<String>,
+    /// Distinct owner groups missing at least one `Accept` review on the latest patch revision.
+    pub missing_owners: Vec<String>,
+    /// True if every matched CODEOWNERS path group has at least one `Accept` review (or no rules matched).
+    pub satisfied: bool,
+    /// Map of resolved owner username -> files they own in this patch.
+    pub owner_files: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Fetches `fork_branch` from `fork_bare` into `upstream_bare` without creating any `refs/heads/*` ref.
+pub fn fetch_fork_branch_into_repo(
+    upstream_bare: &Path,
+    fork_bare: &Path,
+    fork_branch: &str,
+    temp_ref_suffix: &str,
+) -> Result<String> {
+    crate::git::write::validate_ref_short_name(fork_branch)?;
+    let safe_suffix: String = temp_ref_suffix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let dst_ref = format!(
+        "refs/pull/staging/{}",
+        if safe_suffix.is_empty() {
+            "fork".to_string()
+        } else {
+            safe_suffix
+        }
+    );
+    let refspec = format!("+refs/heads/{fork_branch}:{dst_ref}");
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(upstream_bare)
+        .args(["fetch", "--no-tags", "--"])
+        .arg(fork_bare)
+        .arg(&refspec)
+        .output()?;
+    if !out.status.success() {
+        return Err(VecoError::NotFound(format!(
+            "failed to fetch fork branch '{fork_branch}': {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let res = open_gix(upstream_bare).and_then(|repo| {
+        resolve_exact_ref(&repo, &dst_ref)?.ok_or_else(|| {
+            VecoError::NotFound(format!("fork branch '{fork_branch}' missing after fetch"))
+        })
+    });
+    let _ = Command::new("git")
+        .arg("--git-dir")
+        .arg(upstream_bare)
+        .args(["update-ref", "-d", &dst_ref])
+        .output();
+    res
+}
+
+/// Resolves `@user` and `@org/team` CODEOWNERS tokens against `StateStore` into lowercase usernames.
+pub fn resolve_codeowner_token(store: &StateStore, token: &str) -> Vec<String> {
+    let raw = token.trim().trim_start_matches('@');
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    if let Some((org_name, team_name)) = raw.split_once('/') {
+        if let Ok(Some(org)) = store.get_org(org_name)
+            && let Some(team) = org
+                .teams
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(team_name))
+        {
+            return team
+                .members
+                .iter()
+                .map(|m| m.to_ascii_lowercase())
+                .collect();
+        }
+        return Vec::new();
+    }
+    if let Ok(Some(u)) = store.get_user(raw) {
+        return vec![u.username.to_ascii_lowercase()];
+    }
+    if let Ok(users) = store.list_users()
+        && let Some(u) = users
+            .into_iter()
+            .find(|u| !u.email.is_empty() && u.email.eq_ignore_ascii_case(raw))
+    {
+        return vec![u.username.to_ascii_lowercase()];
+    }
+    Vec::new()
+}
+
+/// Evaluates `CODEOWNERS` rules at `patch.base_branch` (or `patch.base_oid`) against files changed by `patch`.
+pub fn evaluate_codeowners_for_patch(
+    store: &StateStore,
+    bare_dir: &Path,
+    patch: &Patch,
+) -> Result<CodeownersEvaluation> {
+    let base_rev = if resolve_commit_oid(&open_gix(bare_dir)?, Some(&patch.base_branch))
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        patch.base_branch.as_str()
+    } else {
+        patch.base_oid.as_str()
+    };
+    let (_, rules) = crate::intel::load_codeowners(bare_dir, base_rev);
+    if rules.is_empty() {
+        return Ok(CodeownersEvaluation {
+            satisfied: true,
+            ..Default::default()
+        });
+    }
+    let diff = compare_revs(bare_dir, &patch.base_oid, &patch.head_oid)?;
+    let author_lc = patch.author.trim().to_ascii_lowercase();
+
+    let latest_rev_id = patch.revisions.last().map(|r| r.id.as_str());
+    let mut latest_verdicts: BTreeMap<String, ReviewVerdict> = BTreeMap::new();
+    if let Some(rev_id) = latest_rev_id {
+        for r in &patch.reviews {
+            if r.revision_id == rev_id && r.verdict != ReviewVerdict::Comment {
+                latest_verdicts.insert(r.reviewer.to_ascii_lowercase(), r.verdict);
+            }
+        }
+    }
+    let accepted_reviewers: BTreeSet<String> = latest_verdicts
+        .into_iter()
+        .filter(|(_, v)| *v == ReviewVerdict::Accept)
+        .map(|(u, _)| u)
+        .collect();
+
+    let mut owner_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut all_matched_owners: BTreeSet<String> = BTreeSet::new();
+    let mut missing_group_owners: BTreeSet<String> = BTreeSet::new();
+    let mut satisfied = true;
+
+    for f in &diff.files {
+        let raw_owners = crate::intel::match_codeowners_for_file(&rules, &f.path);
+        if raw_owners.is_empty() {
+            continue;
+        }
+        let mut group_users: BTreeSet<String> = BTreeSet::new();
+        for tok in &raw_owners {
+            for uname in resolve_codeowner_token(store, tok) {
+                if uname != author_lc {
+                    group_users.insert(uname);
+                }
+            }
+        }
+        if group_users.is_empty() {
+            continue;
+        }
+        for u in &group_users {
+            all_matched_owners.insert(u.clone());
+            owner_files
+                .entry(u.clone())
+                .or_default()
+                .insert(f.path.clone());
+        }
+        let group_approved = group_users.iter().any(|u| accepted_reviewers.contains(u));
+        if !group_approved {
+            satisfied = false;
+            for u in &group_users {
+                missing_group_owners.insert(u.clone());
+            }
+        }
+    }
+
+    Ok(CodeownersEvaluation {
+        matched_owners: all_matched_owners.into_iter().collect(),
+        missing_owners: missing_group_owners.into_iter().collect(),
+        satisfied,
+        owner_files,
+    })
+}
+
+/// Automatically populates `requested_reviewers` on a newly created patch from matched `CODEOWNERS`.
+pub fn auto_request_codeowners(
+    store: &StateStore,
+    bare_dir: &Path,
+    patch: &Patch,
+    author: &CommitAuthor,
+) -> Result<Patch> {
+    let eval = evaluate_codeowners_for_patch(store, bare_dir, patch)?;
+    let add: Vec<String> = eval
+        .matched_owners
+        .into_iter()
+        .filter(|u| {
+            !patch
+                .requested_reviewers
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(u))
+        })
+        .collect();
+    if add.is_empty() {
+        return Ok(patch.clone());
+    }
+    CobStore::request_patch_reviewers(bare_dir, &patch.id, add, Vec::new(), author)
+}
+
+/// Suggests reviewers based on `CODEOWNERS` and commit history of files modified by a patch, filtered by `repo:read` ACL.
 pub fn suggest_reviewers(
     cfg: &VecoConfig,
     store: &StateStore,
@@ -1531,6 +1742,8 @@ pub fn suggest_reviewers(
 ) -> Result<Vec<ReviewerSuggestion>> {
     let patch = CobStore::get_patch(bare_dir, patch_id)?;
     let diff = compare_revs(bare_dir, &patch.base_oid, &patch.head_oid)?;
+    let codeowners_eval =
+        evaluate_codeowners_for_patch(store, bare_dir, &patch).unwrap_or_default();
 
     let users = store.list_users()?;
     let mut by_username = BTreeMap::new();
@@ -1548,6 +1761,13 @@ pub fn suggest_reviewers(
 
     let author_lc = patch.author.trim().to_ascii_lowercase();
     let mut stats: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
+
+    for (owner, files) in &codeowners_eval.owner_files {
+        let entry = stats
+            .entry(owner.clone())
+            .or_insert_with(|| (BTreeSet::new(), 0));
+        entry.0.extend(files.iter().cloned());
+    }
 
     for f in diff.files.iter().take(50) {
         let commits =
@@ -1599,20 +1819,23 @@ pub fn suggest_reviewers(
         if !can_read {
             continue;
         }
+        let is_codeowner = codeowners_eval.owner_files.contains_key(&uname);
         let touched_files: Vec<String> = touched_set.into_iter().collect();
-        let score = touched_files.len() * 3 + commit_count;
+        let score = if is_codeowner { 10_000 } else { 0 } + touched_files.len() * 3 + commit_count;
         suggestions.push(ReviewerSuggestion {
             username: user.username.clone(),
             display_name: user.display_name.clone(),
             touched_files,
             commit_count,
             score,
+            is_codeowner,
         });
     }
 
     suggestions.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
+        b.is_codeowner
+            .cmp(&a.is_codeowner)
+            .then(b.score.cmp(&a.score))
             .then(b.touched_files.len().cmp(&a.touched_files.len()))
             .then(b.commit_count.cmp(&a.commit_count))
             .then(a.username.cmp(&b.username))
@@ -1826,6 +2049,18 @@ pub struct MergeReadinessReport {
     pub requirements: BranchRequirements,
     /// Individual checklist items.
     pub items: Vec<ChecklistItem>,
+    /// Whether `CODEOWNERS` approval is required by branch policy.
+    #[serde(default)]
+    pub require_codeowners: bool,
+    /// Whether all matched `CODEOWNERS` path groups have at least one approval.
+    #[serde(default)]
+    pub codeowners_satisfied: bool,
+    /// All resolved `CODEOWNERS` usernames matched by this patch's changed files.
+    #[serde(default)]
+    pub matched_codeowners: Vec<String>,
+    /// `CODEOWNERS` usernames still needed for approval on unapproved path groups.
+    #[serde(default)]
+    pub missing_codeowners: Vec<String>,
 }
 
 /// Evaluates live branch policy, mergeability, approvals, CI, signatures, threads, and stack parent status.
@@ -2013,6 +2248,37 @@ pub fn merge_readiness(
         detail: parent_detail,
     });
 
+    let codeowners_eval =
+        evaluate_codeowners_for_patch(store, bare_dir, &patch).unwrap_or_default();
+    let (co_passed, co_detail) = if codeowners_eval.matched_owners.is_empty() {
+        (
+            true,
+            "no CODEOWNERS rules matched modified files".to_string(),
+        )
+    } else if codeowners_eval.satisfied {
+        (
+            true,
+            format!(
+                "CODEOWNERS approved ({})",
+                codeowners_eval.matched_owners.join(", ")
+            ),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "awaiting CODEOWNERS approval from: {}",
+                codeowners_eval.missing_owners.join(", ")
+            ),
+        )
+    };
+    items.push(ChecklistItem {
+        key: "codeowners".to_string(),
+        passed: co_passed,
+        required: requirements.require_codeowners,
+        detail: co_detail,
+    });
+
     let ready = items.iter().filter(|i| i.required).all(|i| i.passed);
 
     Ok(MergeReadinessReport {
@@ -2021,6 +2287,10 @@ pub fn merge_readiness(
         base_oid: merge_rep.base_oid,
         head_oid: patch.head_oid,
         ready,
+        require_codeowners: requirements.require_codeowners,
+        codeowners_satisfied: codeowners_eval.satisfied,
+        matched_codeowners: codeowners_eval.matched_owners,
+        missing_codeowners: codeowners_eval.missing_owners,
         requirements,
         items,
     })
@@ -2061,6 +2331,8 @@ fn eval_live_merge_policy(
         require_ci: merge_dec.requirements.require_ci || push_dec.requirements.require_ci,
         require_signed_commits: merge_dec.requirements.require_signed_commits
             || push_dec.requirements.require_signed_commits,
+        require_codeowners: merge_dec.requirements.require_codeowners
+            || push_dec.requirements.require_codeowners,
     };
 
     Ok((merge_dec.allowed, requirements))
@@ -2253,6 +2525,11 @@ pub(crate) fn resolve_conflicts_at(
     head: Option<&str>,
 ) -> Result<Patch> {
     let patch = CobStore::get_patch(bare_dir, patch_id)?;
+    if patch.head_repo_uuid.is_some() {
+        return Err(VecoError::Conflict(
+            "cross-fork patch conflicts must be resolved in the source fork repository".into(),
+        ));
+    }
     if matches!(patch.state, PatchState::Merged | PatchState::Archived) {
         return Err(VecoError::Conflict(
             "cannot resolve conflicts on a merged or archived patch".into(),
@@ -2867,7 +3144,11 @@ impl MergeQueueEngine {
             );
             return reject_queue_item(&bare_dir, &patch.id, entry, "stale_head", &detail, author);
         }
-        let head_ref = format!("refs/heads/{}", patch.head_branch);
+        let head_ref = if patch.head_repo_uuid.is_some() {
+            format!("refs/pull/{}/head", patch.number)
+        } else {
+            format!("refs/heads/{}", patch.head_branch)
+        };
         let live_head_oid = resolve_exact_ref(&gix_repo, &head_ref)?.unwrap_or_default();
         if live_head_oid != entry.expected_head_oid {
             let detail = format!(
@@ -2935,6 +3216,26 @@ impl MergeQueueEngine {
                 &e.to_string(),
                 author,
             );
+        }
+
+        if requirements.require_codeowners {
+            let co_eval = evaluate_codeowners_for_patch(store, &bare_dir, &patch)?;
+            if !co_eval.satisfied {
+                if ticket.automatic {
+                    return wait("codeowners_missing", "waiting for CODEOWNERS approval");
+                }
+                return reject_queue_item(
+                    &bare_dir,
+                    &patch.id,
+                    entry,
+                    "codeowners_missing",
+                    &format!(
+                        "CODEOWNERS approval required from: {}",
+                        co_eval.missing_owners.join(", ")
+                    ),
+                    author,
+                );
+            }
         }
 
         if let Some(ref parent_cid) = patch.stack_parent_change_id {
@@ -3401,6 +3702,7 @@ mod tests {
                 require_approvals: Some(1),
                 require_ci: Some(true),
                 require_signed_commits: None,
+                require_codeowners: None,
             })
             .unwrap();
         policy.save(&cfg.policy_path()).unwrap();

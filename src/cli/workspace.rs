@@ -4044,6 +4044,8 @@ fn eval_branch_requirements(
         require_ci: merge_dec.requirements.require_ci || push_dec.requirements.require_ci,
         require_signed_commits: merge_dec.requirements.require_signed_commits
             || push_dec.requirements.require_signed_commits,
+        require_codeowners: merge_dec.requirements.require_codeowners
+            || push_dec.requirements.require_codeowners,
     })
 }
 

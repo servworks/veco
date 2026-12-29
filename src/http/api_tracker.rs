@@ -351,6 +351,11 @@ fn update_patch_branch(scope: &Scope<'_>, id: &str, rebase: bool) -> Result<Patc
             "cannot update a merged or archived patch".into(),
         ));
     }
+    if patch.head_repo_uuid.is_some() {
+        return Err(VecoError::Conflict(
+            "cross-fork patches must be updated in their source fork repository".into(),
+        ));
+    }
     let head_ref = format!("refs/heads/{}", patch.head_branch);
     let dec = authorize(
         scope.state,
@@ -360,7 +365,11 @@ fn update_patch_branch(scope: &Scope<'_>, id: &str, rebase: bool) -> Result<Patc
         Some(&head_ref),
     )?;
     let req = &dec.requirements;
-    if req.require_approvals > 0 || req.require_ci || req.require_signed_commits {
+    if req.require_approvals > 0
+        || req.require_ci
+        || req.require_signed_commits
+        || req.require_codeowners
+    {
         return Err(VecoError::Forbidden(
             "cannot edit protected branch directly".into(),
         ));

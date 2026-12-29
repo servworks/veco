@@ -63,6 +63,9 @@ pub struct BranchRequirements {
     pub require_ci: bool,
     /// Whether signed commits are required.
     pub require_signed_commits: bool,
+    /// Whether approval from matched CODEOWNERS is required.
+    #[serde(default)]
+    pub require_codeowners: bool,
 }
 
 /// Primary reason classifying the final authorization decision.
@@ -373,6 +376,14 @@ impl AclEngine {
                         detail: "requires signed commits".to_string(),
                     });
                 }
+                if rule.require_codeowners == Some(true) {
+                    requirements.require_codeowners = true;
+                    trace.push(TraceStep {
+                        source: format!("rule:{}", rule.id),
+                        outcome: "require".to_string(),
+                        detail: "requires CODEOWNERS approval".to_string(),
+                    });
+                }
             }
 
             match rule.effect {
@@ -396,7 +407,8 @@ impl AclEngine {
                     // Apply Allow only for rules without requirement-only fields.
                     let req_only = rule.require_approvals.is_some()
                         || rule.require_ci.is_some()
-                        || rule.require_signed_commits.is_some();
+                        || rule.require_signed_commits.is_some()
+                        || rule.require_codeowners.is_some();
                     if !req_only {
                         explicit_allow = true;
                         trace.push(TraceStep {

@@ -528,3 +528,589 @@ async fn phase0_collaborators_branch_protections_releases_wiki_website_and_mirro
 
     server.abort();
 }
+
+#[tokio::test]
+async fn phase3_cross_fork_codeowners_gitea_compat_templates_reactions_and_lfs_locks() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let tmp = tempdir().unwrap();
+    let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store.create_user("alice", None, None, true, false).unwrap();
+    store.create_user("bob", None, None, false, false).unwrap();
+    store
+        .create_user("carol", None, None, false, false)
+        .unwrap();
+    store
+        .create_org(
+            "acme",
+            None,
+            None,
+            veco::store::OrgVisibility::Public,
+            Some("alice"),
+        )
+        .unwrap();
+    store
+        .create_org_team("acme", "core", None, veco::store::TeamPermission::Write)
+        .unwrap();
+    store
+        .add_org_member("acme", "carol", veco::store::OrgRole::Member)
+        .unwrap();
+    store.add_team_member("acme", "core", "carol").unwrap();
+
+    let auth = AuthService::new(store.clone());
+    let (alice_tok, _) = auth
+        .create_token("alice", "t", vec![TokenScope::Admin], None)
+        .unwrap();
+    let (bob_tok, _) = auth
+        .create_token("bob", "t", vec![TokenScope::Admin], None)
+        .unwrap();
+    let (carol_tok, _) = auth
+        .create_token("carol", "t", vec![TokenScope::Admin], None)
+        .unwrap();
+
+    let mgr = RepoManager::new(cfg.clone(), store.clone(), EventBus::default());
+    let rp_up = RepoPath::parse("alice/upstream").unwrap();
+    mgr.create_repo(&rp_up, Some(false), Some("upstream"), Some("main"))
+        .unwrap();
+    let up_bare = rp_up.bare_disk_path(&cfg.repos_dir);
+    let alice = CommitAuthor {
+        name: "alice".into(),
+        email: "alice@example.com".into(),
+    };
+    let bob = CommitAuthor {
+        name: "bob".into(),
+        email: "bob@example.com".into(),
+    };
+    write_file_in_bare_repo(
+        &up_bare,
+        &FileWriteRequest {
+            branch: "main".into(),
+            file_path: "README.md".into(),
+            content: b"# Upstream\n".to_vec(),
+            message: "init".into(),
+            author: alice.clone(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    write_file_in_bare_repo(
+        &up_bare,
+        &FileWriteRequest {
+            branch: "main".into(),
+            file_path: ".github/CODEOWNERS".into(),
+            content: b"src/* @acme/core\n*.md @bob\n".to_vec(),
+            message: "add codeowners".into(),
+            author: alice.clone(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    write_file_in_bare_repo(
+        &up_bare,
+        &FileWriteRequest {
+            branch: "main".into(),
+            file_path: ".veco/ISSUE_TEMPLATE/bug.md".into(),
+            content: b"---\nname: Bug Report\nabout: Report a defect\ntitle: \"bug: \"\nlabels: [bug, triage]\n---\nSteps to reproduce:\n".to_vec(),
+            message: "add issue template".into(),
+            author: alice.clone(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    write_file_in_bare_repo(
+        &up_bare,
+        &FileWriteRequest {
+            branch: "main".into(),
+            file_path: ".veco/PATCH_TEMPLATE.md".into(),
+            content: b"---\nname: Patch Summary\n---\nDescribe your change.\n".to_vec(),
+            message: "add patch template".into(),
+            author: alice.clone(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+
+    // Fork into bob/upstream and create a feature branch only in Bob's fork.
+    let rp_fork = RepoPath::parse("bob/upstream").unwrap();
+    mgr.fork_repo(&rp_up, &rp_fork, Some(false)).unwrap();
+    let fork_bare = rp_fork.bare_disk_path(&cfg.repos_dir);
+    veco::git::write::create_branch(&fork_bare, "fork-feat", "main").unwrap();
+    write_file_in_bare_repo(
+        &fork_bare,
+        &FileWriteRequest {
+            branch: "fork-feat".into(),
+            file_path: "src/lib.rs".into(),
+            content: b"pub fn hi() -> i32 { 42 }\n".to_vec(),
+            message: "feat from fork".into(),
+            author: bob.clone(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+
+    // Also create a private fork under bob/secret-fork to verify ACL enforcement on cross-fork PRs.
+    let rp_priv_fork = RepoPath::parse("bob/secret-fork").unwrap();
+    mgr.fork_repo(&rp_up, &rp_priv_fork, Some(true)).unwrap();
+    let priv_fork_bare = rp_priv_fork.bare_disk_path(&cfg.repos_dir);
+    veco::git::write::create_branch(&priv_fork_bare, "secret-branch", "main").unwrap();
+
+    let state = AppState::try_new(cfg.clone(), store.clone(), EventBus::default()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = serve_tcp(state, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Grant bob write collaborator on alice/upstream so bob can open patches, and grant carol write to review.
+    for u in ["bob", "carol"] {
+        assert_eq!(
+            http.post(format!(
+                "{base}/api/v1/veco/repo/alice/upstream/-/collaborators"
+            ))
+            .bearer_auth(&alice_tok)
+            .json(&serde_json::json!({ "username": u, "permission": "write" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            200
+        );
+    }
+
+    // 1. Templates discovery (`GET /-/templates`) parses YAML frontmatter.
+    let tmpl: serde_json::Value = http
+        .get(format!(
+            "{base}/api/v1/veco/repo/alice/upstream/-/templates"
+        ))
+        .bearer_auth(&alice_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tmpl["issue_templates"].as_array().unwrap().len(), 1);
+    assert_eq!(tmpl["issue_templates"][0]["name"], "Bug Report");
+    assert_eq!(tmpl["issue_templates"][0]["labels"][0], "bug");
+    assert_eq!(tmpl["patch_templates"].as_array().unwrap().len(), 1);
+
+    // 2. Forks listing (`GET /-/forks`) respects private fork ACL (carol sees bob/upstream, not bob/secret-fork).
+    let carol_forks: serde_json::Value = http
+        .get(format!("{base}/api/v1/veco/repo/alice/upstream/-/forks"))
+        .bearer_auth(&carol_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fork_paths: Vec<&str> = carol_forks
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["path"].as_str())
+        .collect();
+    assert!(fork_paths.contains(&"bob/upstream"));
+    assert!(!fork_paths.contains(&"bob/secret-fork"));
+
+    // 3. Cross-fork patch ACL: carol cannot open PR from bob's private fork!
+    let forbidden_pr = http
+        .post(format!("{base}/api/v1/veco/repo/alice/upstream/-/patches"))
+        .bearer_auth(&carol_tok)
+        .json(&serde_json::json!({
+            "title": "Leak secret",
+            "base": "main",
+            "head": "secret-branch",
+            "head_repo": "bob/secret-fork"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_pr.status(), 403);
+
+    // 4. Enable `require_codeowners` branch protection on `main`.
+    let bp_resp: serde_json::Value = http
+        .post(format!(
+            "{base}/api/v1/veco/repo/alice/upstream/-/branch-protections"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({
+            "branch_pattern": "main",
+            "block_force_push": true,
+            "require_codeowners": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bp_resp["require_codeowners"], true);
+
+    // 5. Bob opens cross-fork PR from `bob/upstream:fork-feat` -> `alice/upstream:main`.
+    // CODEOWNERS (`src/* @acme/core` -> carol) must auto-populate `requested_reviewers`!
+    let pr: serde_json::Value = http
+        .post(format!("{base}/api/v1/veco/repo/alice/upstream/-/patches"))
+        .bearer_auth(&bob_tok)
+        .json(&serde_json::json!({
+            "title": "Add src/lib.rs from fork",
+            "base": "main",
+            "head": "fork-feat",
+            "head_repo": "bob/upstream"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pr["head_repo_path"], "bob/upstream");
+    assert!(
+        pr["requested_reviewers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "carol"),
+        "expected carol auto-requested via @acme/core CODEOWNERS, got: {pr}"
+    );
+    let pr_id = pr["id"].as_str().unwrap().to_string();
+
+    // Suggested reviewers prioritizes CODEOWNER `carol` with `is_codeowner: true`.
+    let suggested: serde_json::Value = http
+        .get(format!(
+            "{base}/api/v1/veco/repo/alice/upstream/-/patches/reviewers/suggest?id={pr_id}"
+        ))
+        .bearer_auth(&bob_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(suggested[0]["username"], "carol");
+    assert_eq!(suggested[0]["is_codeowner"], true);
+
+    // Merge readiness reports `require_codeowners: true`, `codeowners_satisfied: false`, `ready: false`.
+    let readiness: serde_json::Value = http
+        .get(format!(
+            "{base}/api/v1/veco/repo/alice/upstream/-/patches/readiness?id={pr_id}"
+        ))
+        .bearer_auth(&alice_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readiness["require_codeowners"], true);
+    assert_eq!(readiness["codeowners_satisfied"], false);
+    assert_eq!(readiness["ready"], false);
+
+    // Merging before CODEOWNER approval fails with 403!
+    let blocked_merge = http
+        .post(format!(
+            "{base}/api/v1/veco/repo/alice/upstream/-/patches/merge"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({ "id": pr_id, "strategy": "merge" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_merge.status(), 403);
+
+    // 6. Emoji reactions on patch body & comments (plus rejecting unsupported emojis).
+    let bad_react = http
+        .post(format!(
+            "{base}/api/v1/veco/repo/alice/upstream/-/patches/react"
+        ))
+        .bearer_auth(&bob_tok)
+        .json(&serde_json::json!({ "id": pr_id, "emoji": "invalid_emoji", "add": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_react.status(), 400);
+
+    let reacted: serde_json::Value = http
+        .post(format!(
+            "{base}/api/v1/veco/repo/alice/upstream/-/patches/react"
+        ))
+        .bearer_auth(&bob_tok)
+        .json(&serde_json::json!({ "id": pr_id, "emoji": "rocket", "add": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reacted["reactions"]["rocket"][0], "bob");
+
+    // 7. Carol approves via Gitea-compat `/pulls/1/reviews` -> readiness passes -> merge via Gitea-compat `/pulls/1/merge`!
+    let rev_resp = http
+        .post(format!(
+            "{base}/api/v1/repos/alice/upstream/pulls/1/reviews"
+        ))
+        .bearer_auth(&carol_tok)
+        .json(&serde_json::json!({ "event": "APPROVED", "body": "LGTM from core" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), 200);
+
+    let merge_compat: serde_json::Value = http
+        .post(format!("{base}/api/v1/repos/alice/upstream/pulls/1/merge"))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({ "Do": "merge", "delete_branch_after_merge": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(merge_compat["merged"], true);
+
+    // 8. Gitea-compat branches, contents (protected main blocks direct push -> 403; dev branch POST/GET/PUT/DELETE base64 + sha CAS), labels, milestones, hooks, keys, orgs.
+    let branches_compat: serde_json::Value = http
+        .get(format!("{base}/api/v1/repos/alice/upstream/branches"))
+        .bearer_auth(&alice_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        branches_compat
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "main")
+    );
+
+    // Protected `main` (require_codeowners=true) blocks direct `/contents` commit with 403!
+    assert_eq!(
+        http.post(format!(
+            "{base}/api/v1/repos/alice/upstream/contents/docs/blocked.txt"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({
+            "content": B64.encode(b"blocked\n"),
+            "message": "blocked",
+            "branch": "main"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+
+    veco::git::write::create_branch(&up_bare, "dev", "main").unwrap();
+    let create_file = http
+        .post(format!(
+            "{base}/api/v1/repos/alice/upstream/contents/docs/hello.txt"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({
+            "content": B64.encode(b"hello compat\n"),
+            "message": "add hello",
+            "branch": "dev"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_file.status(), 201);
+    let get_file: serde_json::Value = http
+        .get(format!(
+            "{base}/api/v1/repos/alice/upstream/contents/docs/hello.txt?ref=dev"
+        ))
+        .bearer_auth(&alice_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        B64.decode(get_file["content"].as_str().unwrap()).unwrap(),
+        b"hello compat\n"
+    );
+    let file_sha = get_file["sha"].as_str().unwrap().to_string();
+    assert_eq!(
+        http.put(format!(
+            "{base}/api/v1/repos/alice/upstream/contents/docs/hello.txt"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({
+            "content": B64.encode(b"stale\n"),
+            "message": "stale sha",
+            "branch": "dev",
+            "sha": "0000000000000000000000000000000000000000"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        409
+    );
+    assert_eq!(
+        http.put(format!(
+            "{base}/api/v1/repos/alice/upstream/contents/docs/hello.txt"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({
+            "content": B64.encode(b"updated compat\n"),
+            "message": "update hello",
+            "branch": "dev",
+            "sha": file_sha
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(
+        http.delete(format!(
+            "{base}/api/v1/repos/alice/upstream/contents/docs/hello.txt"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({ "message": "rm hello", "branch": "dev" }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+
+    let lbl_resp = http
+        .post(format!("{base}/api/v1/repos/alice/upstream/labels"))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({ "name": "enhancement", "color": "#00ff00" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lbl_resp.status(), 201);
+    assert_eq!(
+        http.delete(format!("{base}/api/v1/repos/alice/upstream/labels/1"))
+            .bearer_auth(&alice_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+
+    let org_compat: serde_json::Value = http
+        .get(format!("{base}/api/v1/orgs/acme"))
+        .bearer_auth(&carol_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(org_compat["username"], "acme");
+    let user_orgs: serde_json::Value = http
+        .get(format!("{base}/api/v1/user/orgs"))
+        .bearer_auth(&carol_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        user_orgs
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["username"] == "acme")
+    );
+
+    // 9. Git LFS Locks API (create, duplicate 409, list, verify, non-owner unlock 403, admin force unlock 200).
+    let lock_create = http
+        .post(format!("{base}/alice/upstream.git/info/lfs/locks"))
+        .bearer_auth(&bob_tok)
+        .json(&serde_json::json!({ "path": "assets/model.bin" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lock_create.status(), 201);
+    let lock_json: serde_json::Value = lock_create.json().await.unwrap();
+    let lock_id = lock_json["lock"]["id"].as_str().unwrap().to_string();
+    assert_eq!(lock_json["lock"]["owner"]["name"], "bob");
+
+    let lock_dup = http
+        .post(format!("{base}/alice/upstream.git/info/lfs/locks"))
+        .bearer_auth(&carol_tok)
+        .json(&serde_json::json!({ "path": "assets/model.bin" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lock_dup.status(), 409);
+
+    let verify_carol: serde_json::Value = http
+        .post(format!("{base}/alice/upstream.git/info/lfs/locks/verify"))
+        .bearer_auth(&carol_tok)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(verify_carol["ours"].as_array().unwrap().len(), 0);
+    assert_eq!(verify_carol["theirs"].as_array().unwrap().len(), 1);
+
+    let veco_locks: serde_json::Value = http
+        .get(format!(
+            "{base}/api/v1/veco/repo/alice/upstream/-/lfs/locks"
+        ))
+        .bearer_auth(&carol_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(veco_locks[0]["path"], "assets/model.bin");
+
+    // Carol cannot unlock Bob's lock (even with force: true, since Carol is not repo:admin).
+    assert_eq!(
+        http.post(format!(
+            "{base}/alice/upstream.git/info/lfs/locks/{lock_id}/unlock"
+        ))
+        .bearer_auth(&carol_tok)
+        .json(&serde_json::json!({ "force": true }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+
+    // Alice (owner/admin) can force-unlock Bob's lock cleanly.
+    assert_eq!(
+        http.post(format!(
+            "{base}/alice/upstream.git/info/lfs/locks/{lock_id}/unlock"
+        ))
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({ "force": true }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+
+    server.abort();
+}

@@ -678,6 +678,19 @@ impl RepoRecord {
     }
 }
 
+/// Persistent Git LFS file lock entry for a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LfsLockRecord {
+    /// Unique opaque lock ID.
+    pub id: String,
+    /// Repository-relative locked file path.
+    pub path: String,
+    /// Username who owns the lock.
+    pub owner: String,
+    /// Creation timestamp.
+    pub locked_at: DateTime<Utc>,
+}
+
 /// Soft-deleted repository record stored in `state_dir/trash/<id>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashEntry {
@@ -1753,6 +1766,100 @@ impl StateStore {
         let path = self.trash_meta_path(id);
         if path.exists() {
             fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn lfs_locks_path(&self) -> PathBuf {
+        self.state_dir.join("lfs_locks.json")
+    }
+
+    /// Lists active Git LFS locks for a repository.
+    pub fn list_lfs_locks(&self, repo_uuid: Uuid) -> Result<Vec<LfsLockRecord>> {
+        let _lock = FileLock::shared(&lock_file(&self.state_dir, "lfs_locks"))?;
+        let map: BTreeMap<Uuid, Vec<LfsLockRecord>> = read_json_or_default(&self.lfs_locks_path())?;
+        Ok(map.get(&repo_uuid).cloned().unwrap_or_default())
+    }
+
+    /// Creates a Git LFS lock on `path` for `owner`; returns `Ok((lock, false))` if already locked.
+    pub fn create_lfs_lock(
+        &self,
+        repo_uuid: Uuid,
+        path: &str,
+        owner: &str,
+    ) -> Result<(LfsLockRecord, bool)> {
+        let trimmed = path.trim();
+        let clean = trimmed.trim_start_matches('/').to_string();
+        if clean.is_empty()
+            || clean.ends_with('/')
+            || clean.contains('\0')
+            || clean.contains('\\')
+            || clean
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(VecoError::InvalidInput("invalid LFS lock path".into()));
+        }
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "lfs_locks"))?;
+        let mut map: BTreeMap<Uuid, Vec<LfsLockRecord>> =
+            read_json_or_default(&self.lfs_locks_path())?;
+        let entry = map.entry(repo_uuid).or_default();
+        if let Some(existing) = entry.iter().find(|l| l.path == clean) {
+            return Ok((existing.clone(), false));
+        }
+        let rec = LfsLockRecord {
+            id: Uuid::new_v4().simple().to_string(),
+            path: clean,
+            owner: owner.to_ascii_lowercase(),
+            locked_at: Utc::now(),
+        };
+        entry.push(rec.clone());
+        write_json_atomic(&self.lfs_locks_path(), &map, false)?;
+        Ok((rec, true))
+    }
+
+    /// Removes a Git LFS lock by `id`, requiring lock ownership unless `force` is true.
+    pub fn delete_lfs_lock(
+        &self,
+        repo_uuid: Uuid,
+        lock_id: &str,
+        actor: &str,
+        force: bool,
+    ) -> Result<LfsLockRecord> {
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "lfs_locks"))?;
+        let mut map: BTreeMap<Uuid, Vec<LfsLockRecord>> =
+            read_json_or_default(&self.lfs_locks_path())?;
+        let Some(locks) = map.get_mut(&repo_uuid) else {
+            return Err(VecoError::NotFound(format!(
+                "LFS lock not found: {lock_id}"
+            )));
+        };
+        let Some(pos) = locks.iter().position(|l| l.id == lock_id) else {
+            return Err(VecoError::NotFound(format!(
+                "LFS lock not found: {lock_id}"
+            )));
+        };
+        if !force && !locks[pos].owner.eq_ignore_ascii_case(actor) {
+            return Err(VecoError::Forbidden(format!(
+                "lock '{}' is owned by '{}' (use force unlock)",
+                lock_id, locks[pos].owner
+            )));
+        }
+        let removed = locks.remove(pos);
+        if locks.is_empty() {
+            map.remove(&repo_uuid);
+        }
+        write_json_atomic(&self.lfs_locks_path(), &map, false)?;
+        Ok(removed)
+    }
+
+    /// Removes all Git LFS locks for a permanently purged repository.
+    pub fn clear_repo_lfs_locks(&self, repo_uuid: Uuid) -> Result<()> {
+        let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "lfs_locks"))?;
+        let mut map: BTreeMap<Uuid, Vec<LfsLockRecord>> =
+            read_json_or_default(&self.lfs_locks_path())?;
+        if map.remove(&repo_uuid).is_some() {
+            write_json_atomic(&self.lfs_locks_path(), &map, false)?;
         }
         Ok(())
     }

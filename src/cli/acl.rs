@@ -219,10 +219,11 @@ pub fn handle_acl(cmd: AclCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
                 println!("ref:      {r}");
             }
             println!(
-                "reqs:     approvals={} ci={} signed={}",
+                "reqs:     approvals={} ci={} signed={} codeowners={}",
                 dec.requirements.require_approvals,
                 dec.requirements.require_ci,
-                dec.requirements.require_signed_commits
+                dec.requirements.require_signed_commits,
+                dec.requirements.require_codeowners
             );
             println!("trace:");
             for step in &dec.trace {
@@ -272,6 +273,7 @@ pub fn handle_acl(cmd: AclCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
                 require_approvals: None,
                 require_ci: None,
                 require_signed_commits: None,
+                require_codeowners: None,
             };
             Policy::mutate_locked(&cfg.state_dir, &policy_path, |policy| {
                 policy.upsert_rule(rule.clone())

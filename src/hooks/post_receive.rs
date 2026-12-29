@@ -353,6 +353,72 @@ pub async fn record_post_receive_with_options(
             }
         }
 
+        // Auto-sync open cross-fork patches targeting this fork's upstream repository (when unarchived and caller has write access).
+        if let Some(upstream_uuid) = rec.forked_from
+            && let Ok(Some(upstream_rec)) = store.get_repo_by_uuid(upstream_uuid)
+            && !upstream_rec.archived
+            && let Ok(upstream_rp) = RepoPath::parse(&upstream_rec.path)
+        {
+            let can_sync_upstream = crate::acl::Policy::load_or_default(&cfg.policy_path())
+                .ok()
+                .and_then(|policy| {
+                    let is_admin = store
+                        .get_user(&actor_name)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|u| u.is_admin);
+                    let acl = crate::acl::AclEngine::new(policy, store.clone());
+                    acl.evaluate(&crate::acl::AuthzRequest {
+                        principal: crate::auth::Principal::User {
+                            username: actor_name.to_ascii_lowercase(),
+                            is_admin,
+                            token_scopes: None,
+                            repo_grants: None,
+                        },
+                        action: "patch:write".into(),
+                        path: upstream_rp.clone(),
+                        ref_name: None,
+                        repo: Some(upstream_rec.clone()),
+                    })
+                    .ok()
+                })
+                .is_some_and(|d| d.allowed);
+            if can_sync_upstream {
+                let upstream_bare = upstream_rp.bare_disk_path(&cfg.repos_dir);
+                let fork_bare = bare.clone();
+                let fork_uuid = rec.uuid;
+                let updates_fork = updates.to_vec();
+                let author_fork = author.clone();
+                let synced_fork_patches = tokio::task::spawn_blocking(move || {
+                    sync_cross_fork_patches_on_push(
+                        &upstream_bare,
+                        &fork_bare,
+                        fork_uuid,
+                        &updates_fork,
+                        &author_fork,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                for updated in synced_fork_patches {
+                    println!(
+                        "veco: updated upstream cross-fork patch !{} ({}) -> {}",
+                        updated.number,
+                        upstream_rec.path,
+                        &updated.head_oid[..updated.head_oid.len().min(7)]
+                    );
+                    let cob_event = VecoEvent::CobChanged {
+                        repo_uuid: upstream_rec.uuid,
+                        kind: "patch".to_string(),
+                        object_id: updated.id,
+                        action: "synchronize".to_string(),
+                        actor: actor_name.clone(),
+                    };
+                    dispatch_event(cfg, bus, &cob_event).await;
+                }
+            }
+        }
+
         // Auto-close issues referenced via `Fixes #N` / `Closes #N` / `Resolves #N` on default branch.
         for upd in &updates {
             if upd.ref_name != default_ref || upd.new_oid == ZERO_OID {
@@ -493,6 +559,55 @@ pub async fn run_from_stdin(cfg: &VecoConfig, store: &StateStore) -> Result<()> 
 }
 
 const MAX_JJ_PUSH_COMMITS: usize = 1024;
+
+fn sync_cross_fork_patches_on_push(
+    upstream_bare: &Path,
+    fork_bare: &Path,
+    fork_uuid: uuid::Uuid,
+    updates: &[RefUpdate],
+    author: &CommitAuthor,
+) -> Vec<Patch> {
+    let Ok(patches) = CobStore::list_patches(upstream_bare, None) else {
+        return Vec::new();
+    };
+    let mut updated_out = Vec::new();
+    for upd in updates {
+        let Some(branch) = upd.ref_name.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        if upd.new_oid == ZERO_OID {
+            continue;
+        }
+        for p in &patches {
+            if !matches!(p.state, PatchState::Open | PatchState::Draft) {
+                continue;
+            }
+            if p.head_repo_uuid != Some(fork_uuid) || p.head_branch != branch {
+                continue;
+            }
+            if p.head_oid == upd.new_oid {
+                continue;
+            }
+            if let Ok(fetched_oid) = crate::review::fetch_fork_branch_into_repo(
+                upstream_bare,
+                fork_bare,
+                branch,
+                &format!("sync-{}-{}", p.number, uuid::Uuid::new_v4().simple()),
+            ) && fetched_oid != p.head_oid
+                && let Ok(updated) = CobStore::add_patch_revision(
+                    upstream_bare,
+                    &p.id,
+                    &fetched_oid,
+                    "updated by fork push",
+                    author,
+                )
+            {
+                updated_out.push(updated);
+            }
+        }
+    }
+    updated_out
+}
 
 /// Inspects pushed branch commits for Jujutsu `change-id` headers, updates matching open patches,
 /// tracks bookmark renames for pushed branch tips, and links stacked open patches across ancestry.

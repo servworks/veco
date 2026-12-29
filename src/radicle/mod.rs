@@ -6,9 +6,9 @@ pub mod node;
 pub mod sync;
 
 pub use cob::{
-    CobComment, CobStore, CommentLocation, ISSUE_TYPE_NAME, Issue, IssueState, MergeabilityReport,
-    NewPatchRequest, PATCH_TYPE_NAME, Patch, PatchMergeRecord, PatchReview, PatchRevision,
-    PatchState, ReviewVerdict,
+    ALLOWED_REACTION_EMOJIS, CobComment, CobStore, CommentLocation, ISSUE_TYPE_NAME, Issue,
+    IssueState, MergeabilityReport, NewPatchRequest, PATCH_TYPE_NAME, Patch, PatchMergeRecord,
+    PatchReview, PatchRevision, PatchState, ReviewVerdict,
 };
 pub use node::EmbeddedRadicleNode;
 pub use sync::{
@@ -171,6 +171,7 @@ mod tests {
             require_approvals: 1,
             require_ci: false,
             require_signed_commits: false,
+            require_codeowners: false,
         };
         assert!(
             CobStore::merge_patch(

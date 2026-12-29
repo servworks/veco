@@ -2587,6 +2587,202 @@ fn finalize_daily_series(
     (daily, weekly, active_days, current_streak, longest_streak)
 }
 
+/// Parsed repository issue or patch template discovered from `.veco/` or `.github/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoTemplate {
+    /// Human-readable template name.
+    pub name: String,
+    /// Short description from YAML frontmatter.
+    #[serde(default)]
+    pub about: String,
+    /// Default title prefix/suggestion from YAML frontmatter.
+    #[serde(default)]
+    pub title: String,
+    /// Default labels from YAML frontmatter.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Markdown body with YAML frontmatter stripped.
+    pub body: String,
+    /// Repository-relative source path.
+    pub path: String,
+}
+
+/// Discovered issue and patch templates for a repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoTemplates {
+    /// Issue templates from `.veco/ISSUE_TEMPLATE/*.md` and `.github/ISSUE_TEMPLATE/*.md`.
+    pub issue_templates: Vec<RepoTemplate>,
+    /// Patch templates from `.veco/PATCH_TEMPLATE*.md` and `.github/PULL_REQUEST_TEMPLATE*.md`.
+    pub patch_templates: Vec<RepoTemplate>,
+}
+
+const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
+
+/// Discovers issue and patch Markdown templates (with optional YAML frontmatter) at `rev`.
+pub fn discover_templates(bare_dir: &Path, rev: Option<&str>) -> Result<RepoTemplates> {
+    let mut issue_templates = Vec::new();
+    let mut patch_templates = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    for dir in [".veco/ISSUE_TEMPLATE", ".github/ISSUE_TEMPLATE"] {
+        if let Ok(entries) = list_tree(bare_dir, rev, Some(dir)) {
+            for entry in entries.into_iter().take(50) {
+                if entry.kind != "blob"
+                    || !entry.name.to_ascii_lowercase().ends_with(".md")
+                    || !seen_paths.insert(entry.path.clone())
+                {
+                    continue;
+                }
+                if let Ok(blob) =
+                    read_blob_with_limit(bare_dir, rev, &entry.path, MAX_TEMPLATE_BYTES)
+                    && !blob.is_binary
+                    && let Some(text) = blob.text.as_deref()
+                {
+                    issue_templates.push(parse_markdown_template(&entry.path, &entry.name, text));
+                }
+            }
+        }
+    }
+
+    for single in [
+        ".veco/PATCH_TEMPLATE.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "PULL_REQUEST_TEMPLATE.md",
+    ] {
+        if seen_paths.contains(single) {
+            continue;
+        }
+        if let Ok(blob) = read_blob_with_limit(bare_dir, rev, single, MAX_TEMPLATE_BYTES)
+            && !blob.is_binary
+            && let Some(text) = blob.text.as_deref()
+        {
+            seen_paths.insert(single.to_string());
+            let name = single.rsplit('/').next().unwrap_or(single);
+            patch_templates.push(parse_markdown_template(single, name, text));
+        }
+    }
+
+    for dir in [".veco/PATCH_TEMPLATE", ".github/PULL_REQUEST_TEMPLATE"] {
+        if let Ok(entries) = list_tree(bare_dir, rev, Some(dir)) {
+            for entry in entries.into_iter().take(50) {
+                if entry.kind != "blob"
+                    || !entry.name.to_ascii_lowercase().ends_with(".md")
+                    || !seen_paths.insert(entry.path.clone())
+                {
+                    continue;
+                }
+                if let Ok(blob) =
+                    read_blob_with_limit(bare_dir, rev, &entry.path, MAX_TEMPLATE_BYTES)
+                    && !blob.is_binary
+                    && let Some(text) = blob.text.as_deref()
+                {
+                    patch_templates.push(parse_markdown_template(&entry.path, &entry.name, text));
+                }
+            }
+        }
+    }
+
+    Ok(RepoTemplates {
+        issue_templates,
+        patch_templates,
+    })
+}
+
+fn parse_markdown_template(path: &str, filename: &str, raw: &str) -> RepoTemplate {
+    let default_name = filename
+        .strip_suffix(".md")
+        .or_else(|| filename.strip_suffix(".MD"))
+        .unwrap_or(filename)
+        .replace(['-', '_'], " ");
+    let mut name = default_name;
+    let mut about = String::new();
+    let mut title = String::new();
+    let mut labels = Vec::new();
+    let mut body = raw.to_string();
+
+    let normalized = raw.replace("\r\n", "\n");
+    if let Some(after_open) = normalized.strip_prefix("---\n") {
+        let mut fm_lines = Vec::new();
+        let mut body_start_line = None;
+        let all_lines: Vec<&str> = after_open.split('\n').collect();
+        for (idx, line) in all_lines.iter().enumerate() {
+            if line.trim() == "---" {
+                body_start_line = Some(idx + 1);
+                break;
+            }
+            fm_lines.push(*line);
+        }
+        if let Some(start_idx) = body_start_line {
+            let rest = all_lines[start_idx..].join("\n");
+            body = rest.trim_start_matches('\n').to_string();
+            let mut in_labels_list = false;
+            for line in fm_lines {
+                let trimmed = line.trim();
+                if in_labels_list {
+                    if let Some(item) = trimmed.strip_prefix('-') {
+                        let val = unquote_yaml_scalar(item);
+                        if !val.is_empty() {
+                            labels.push(val);
+                        }
+                        continue;
+                    }
+                    in_labels_list = false;
+                }
+                let Some((k, v)) = trimmed.split_once(':') else {
+                    continue;
+                };
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                match key.as_str() {
+                    "name" => {
+                        let s = unquote_yaml_scalar(val);
+                        if !s.is_empty() {
+                            name = s;
+                        }
+                    }
+                    "about" | "description" => about = unquote_yaml_scalar(val),
+                    "title" => title = unquote_yaml_scalar(val),
+                    "labels" => {
+                        if val.is_empty() {
+                            in_labels_list = true;
+                        } else {
+                            let inner = val.trim_start_matches('[').trim_end_matches(']');
+                            for item in inner.split(',') {
+                                let s = unquote_yaml_scalar(item);
+                                if !s.is_empty() {
+                                    labels.push(s);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    RepoTemplate {
+        name,
+        about,
+        title,
+        labels,
+        body,
+        path: path.to_string(),
+    }
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,6 @@
 //! Native Git-backed Radicle Collaborative Objects (`xyz.radicle.issue` and `xyz.radicle.patch`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use chrono::{DateTime, Utc};
 use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::acl::BranchRequirements;
 use crate::error::{Result, VecoError};
@@ -22,6 +23,10 @@ use crate::store::CiStatusRecord;
 pub const ISSUE_TYPE_NAME: &str = "xyz.radicle.issue";
 /// Radicle COB type name for patches.
 pub const PATCH_TYPE_NAME: &str = "xyz.radicle.patch";
+/// Allowed reaction emoji shortcodes on issues, patches, and comments.
+pub const ALLOWED_REACTION_EMOJIS: &[&str] = &[
+    "+1", "-1", "laugh", "hooray", "confused", "heart", "rocket", "eyes",
+];
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
 /// Radicle COB manifest stored in each COB commit tree.
@@ -113,6 +118,9 @@ pub struct CobComment {
     /// Last edit timestamp, absent when the comment was never edited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_at: Option<DateTime<Utc>>,
+    /// Emoji reactions keyed by shortcode (`+1`, `heart`, ...) to sorted usernames.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reactions: BTreeMap<String, Vec<String>>,
 }
 
 /// Issue lifecycle state.
@@ -181,6 +189,12 @@ enum IssueOp {
         #[serde(default)]
         body: Option<String>,
     },
+    React {
+        #[serde(default)]
+        comment_id: Option<String>,
+        emoji: String,
+        add: bool,
+    },
     Delete,
 }
 
@@ -222,6 +236,9 @@ pub struct Issue {
     pub deleted: bool,
     /// Ordered thread comments.
     pub comments: Vec<CobComment>,
+    /// Emoji reactions on the issue body (`emoji -> sorted usernames`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reactions: BTreeMap<String, Vec<String>>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Last activity timestamp.
@@ -372,6 +389,10 @@ enum PatchOp {
         #[serde(default)]
         change_id: Option<String>,
         #[serde(default)]
+        head_repo_uuid: Option<Uuid>,
+        #[serde(default)]
+        head_repo_path: Option<String>,
+        #[serde(default)]
         created_at: Option<DateTime<Utc>>,
     },
     Revision {
@@ -450,6 +471,12 @@ enum PatchOp {
         #[serde(default)]
         body: Option<String>,
     },
+    React {
+        #[serde(default)]
+        comment_id: Option<String>,
+        emoji: String,
+        add: bool,
+    },
 }
 
 /// Materialized Radicle patch (`xyz.radicle.patch`).
@@ -517,6 +544,15 @@ pub struct Patch {
     /// Merge queue entry when queued or recently checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue: Option<MergeQueueEntry>,
+    /// Source fork repository UUID for cross-fork patches (`None` for same-repo patches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_repo_uuid: Option<Uuid>,
+    /// Source fork canonical repository path for cross-fork patches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_repo_path: Option<String>,
+    /// Emoji reactions on the patch body (`emoji -> sorted usernames`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reactions: BTreeMap<String, Vec<String>>,
 }
 
 impl Patch {
@@ -813,6 +849,35 @@ impl CobStore {
         Ok(issue)
     }
 
+    /// Toggles an allowlisted emoji reaction on an issue or one of its comments.
+    pub fn react_issue(
+        bare_dir: &Path,
+        id_or_num: &str,
+        comment_id: Option<&str>,
+        emoji: &str,
+        add: bool,
+        author: &CommitAuthor,
+    ) -> Result<Issue> {
+        let emoji = validate_reaction_emoji(emoji)?;
+        let issue = Self::get_issue(bare_dir, id_or_num)?;
+        let resolved_comment = match comment_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => Some(find_comment(&issue.comments, cid)?.id.clone()),
+            None => None,
+        };
+        append_cob_op(
+            bare_dir,
+            ISSUE_TYPE_NAME,
+            &issue.id,
+            &IssueOp::React {
+                comment_id: resolved_comment,
+                emoji,
+                add,
+            },
+            author,
+        )?;
+        Self::get_issue(bare_dir, &issue.id)
+    }
+
     fn append_issue(
         bare_dir: &Path,
         id_or_num: &str,
@@ -830,6 +895,33 @@ impl CobStore {
 
     /// Creates a new `xyz.radicle.patch` COB referencing `base_branch` and `head_branch`.
     pub fn create_patch(bare_dir: &Path, req: &NewPatchRequest) -> Result<Patch> {
+        Self::create_patch_internal(bare_dir, req, None, None, None)
+    }
+
+    /// Creates a cross-fork `xyz.radicle.patch` COB after fetching the fork commit into `bare_dir`.
+    pub fn create_cross_fork_patch(
+        bare_dir: &Path,
+        req: &NewPatchRequest,
+        head_repo_uuid: Uuid,
+        head_repo_path: String,
+        head_oid: String,
+    ) -> Result<Patch> {
+        Self::create_patch_internal(
+            bare_dir,
+            req,
+            Some(head_repo_uuid),
+            Some(head_repo_path),
+            Some(head_oid),
+        )
+    }
+
+    fn create_patch_internal(
+        bare_dir: &Path,
+        req: &NewPatchRequest,
+        head_repo_uuid: Option<Uuid>,
+        head_repo_path: Option<String>,
+        head_oid_override: Option<String>,
+    ) -> Result<Patch> {
         if req.title.trim().is_empty() {
             return Err(VecoError::InvalidInput(
                 "patch title must not be empty".into(),
@@ -841,10 +933,10 @@ impl CobStore {
                 VecoError::NotFound(format!("base branch not found: {}", req.base_branch))
             })?
             .to_string();
-        let head_commit_id =
-            resolve_commit_oid(&repo, Some(&req.head_branch))?.ok_or_else(|| {
-                VecoError::NotFound(format!("head revision not found: {}", req.head_branch))
-            })?;
+        let head_spec = head_oid_override.as_deref().unwrap_or(&req.head_branch);
+        let head_commit_id = resolve_commit_oid(&repo, Some(head_spec))?.ok_or_else(|| {
+            VecoError::NotFound(format!("head revision not found: {}", req.head_branch))
+        })?;
         let head_oid = head_commit_id.to_string();
         let change_id = read_commit_change_id(&repo, head_commit_id);
 
@@ -858,6 +950,8 @@ impl CobStore {
             labels: normalize_tags(req.labels.clone()),
             draft: req.draft,
             change_id,
+            head_repo_uuid,
+            head_repo_path,
             created_at: Some(Utc::now()),
         };
         let root_oid = write_cob_commit(bare_dir, PATCH_TYPE_NAME, None, &op, &req.author)?;
@@ -866,6 +960,35 @@ impl CobStore {
         let patch = Self::get_patch(bare_dir, &root_oid)?;
         let _ = sync_patch_pull_ref(bare_dir, patch.number, &patch.head_oid);
         Ok(patch)
+    }
+
+    /// Toggles an allowlisted emoji reaction on a patch or one of its comments.
+    pub fn react_patch(
+        bare_dir: &Path,
+        id_or_num: &str,
+        comment_id: Option<&str>,
+        emoji: &str,
+        add: bool,
+        author: &CommitAuthor,
+    ) -> Result<Patch> {
+        let emoji = validate_reaction_emoji(emoji)?;
+        let patch = Self::get_patch(bare_dir, id_or_num)?;
+        let resolved_comment = match comment_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => Some(find_comment(&patch.comments, cid)?.id.clone()),
+            None => None,
+        };
+        append_cob_op(
+            bare_dir,
+            PATCH_TYPE_NAME,
+            &patch.id,
+            &PatchOp::React {
+                comment_id: resolved_comment,
+                emoji,
+                add,
+            },
+            author,
+        )?;
+        Self::get_patch(bare_dir, &patch.id)
     }
 
     /// Lists all `xyz.radicle.patch` COBs sorted by deterministic ordinal number.
@@ -1205,7 +1328,10 @@ impl CobStore {
             },
             author,
         )?;
-        if delete_branch && !patch.head_branch.is_empty() && patch.head_branch != patch.base_branch
+        if delete_branch
+            && patch.head_repo_uuid.is_none()
+            && !patch.head_branch.is_empty()
+            && patch.head_branch != patch.base_branch
         {
             let _ = crate::git::write::delete_branch(bare_dir, &patch.head_branch);
         }
@@ -1488,11 +1614,15 @@ impl CobStore {
             }),
         };
         let next = write_cob_commit(bare, PATCH_TYPE_NAME, Some(&merged), &completed, author)?;
+        let head_verify_ref = if patch.head_repo_uuid.is_some() {
+            format!("refs/pull/{}/head", patch.number)
+        } else {
+            format!("refs/heads/{}", patch.head_branch)
+        };
         Self::publish_refs(
             bare,
             format!(
-                "verify refs/heads/{}\0{}\0update refs/heads/{}\0{}\0{}\0update {cob}\0{next}\0{tip}\0delete refs/pull/{}/merge\0{}\0",
-                patch.head_branch,
+                "verify {head_verify_ref}\0{}\0update refs/heads/{}\0{}\0{}\0update {cob}\0{next}\0{tip}\0delete refs/pull/{}/merge\0{}\0",
                 entry.expected_head_oid,
                 patch.base_branch,
                 entry.candidate_oid,
@@ -1788,6 +1918,9 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
     let mut close_reason = None;
     let (mut pinned, mut locked, mut deleted) = (false, false, false);
     let mut comments = Vec::new();
+    let mut reactions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut comment_reactions: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> =
+        BTreeMap::new();
     let created_at = match first.op {
         IssueOp::Create { created_at, .. } => created_at.unwrap_or(first.timestamp),
         _ => first.timestamp,
@@ -1832,6 +1965,7 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     resolved_by: None,
                     created_at: ev.timestamp,
                     edited_at: None,
+                    reactions: BTreeMap::new(),
                 });
             }
             IssueOp::Label { add, remove } => {
@@ -1860,7 +1994,24 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
             IssueOp::EditComment { comment_id, body } => {
                 apply_comment_edit(&mut comments, &comment_id, body, ev.timestamp);
             }
+            IssueOp::React {
+                comment_id,
+                emoji,
+                add,
+            } => {
+                let target = match comment_id {
+                    Some(cid) => comment_reactions.entry(cid).or_default(),
+                    None => &mut reactions,
+                };
+                apply_reaction_op(target, &emoji, &ev.author, add);
+            }
             IssueOp::Delete => deleted = true,
+        }
+    }
+
+    for c in &mut comments {
+        if let Some(rmap) = comment_reactions.remove(&c.id) {
+            c.reactions = finalize_reactions(rmap);
         }
     }
 
@@ -1880,6 +2031,7 @@ fn materialize_issue(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
         locked,
         deleted,
         comments,
+        reactions: finalize_reactions(reactions),
         created_at,
         updated_at,
         cob_head_oid: tip_oid.to_string(),
@@ -1912,6 +2064,11 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
     let mut requested_reviewers = BTreeSet::new();
     let mut auto_merge: Option<AutoMergeConfig> = None;
     let mut merge_queue: Option<MergeQueueEntry> = None;
+    let mut head_repo_uuid: Option<Uuid> = None;
+    let mut head_repo_path: Option<String> = None;
+    let mut reactions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut comment_reactions: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> =
+        BTreeMap::new();
     let created_at = match first.op {
         PatchOp::Create { created_at, .. } => created_at.unwrap_or(first.timestamp),
         _ => first.timestamp,
@@ -1932,6 +2089,8 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 labels: ls,
                 draft,
                 change_id: cid,
+                head_repo_uuid: hru,
+                head_repo_path: hrp,
                 ..
             } => {
                 title = t;
@@ -1943,6 +2102,8 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                 if cid.is_some() {
                     change_id = cid;
                 }
+                head_repo_uuid = hru;
+                head_repo_path = hrp;
                 labels.extend(ls);
                 if draft {
                     state = PatchState::Draft;
@@ -1998,6 +2159,7 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
                     resolved_by: None,
                     created_at: ev.timestamp,
                     edited_at: None,
+                    reactions: BTreeMap::new(),
                 });
             }
             PatchOp::Review {
@@ -2078,6 +2240,23 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
             PatchOp::EditComment { comment_id, body } => {
                 apply_comment_edit(&mut comments, &comment_id, body, ev.timestamp);
             }
+            PatchOp::React {
+                comment_id,
+                emoji,
+                add,
+            } => {
+                let target = match comment_id {
+                    Some(cid) => comment_reactions.entry(cid).or_default(),
+                    None => &mut reactions,
+                };
+                apply_reaction_op(target, &emoji, &ev.author, add);
+            }
+        }
+    }
+
+    for c in &mut comments {
+        if let Some(rmap) = comment_reactions.remove(&c.id) {
+            c.reactions = finalize_reactions(rmap);
         }
     }
 
@@ -2116,7 +2295,52 @@ fn materialize_patch(bare_dir: &Path, root_id: &str, tip_oid: gix::ObjectId) -> 
         requested_reviewers: requested_reviewers.into_iter().collect(),
         auto_merge,
         merge_queue,
+        head_repo_uuid,
+        head_repo_path,
+        reactions: finalize_reactions(reactions),
     })
+}
+
+fn validate_reaction_emoji(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if ALLOWED_REACTION_EMOJIS.contains(&trimmed) {
+        Ok(trimmed.to_string())
+    } else {
+        Err(VecoError::InvalidInput(format!(
+            "unsupported reaction emoji '{trimmed}' (allowed: {})",
+            ALLOWED_REACTION_EMOJIS.join(", ")
+        )))
+    }
+}
+
+fn apply_reaction_op(
+    target: &mut BTreeMap<String, BTreeSet<String>>,
+    emoji: &str,
+    actor: &str,
+    add: bool,
+) {
+    if !ALLOWED_REACTION_EMOJIS.contains(&emoji) {
+        return;
+    }
+    let user = actor.trim().to_ascii_lowercase();
+    if user.is_empty() {
+        return;
+    }
+    if add {
+        target.entry(emoji.to_string()).or_default().insert(user);
+    } else if let Some(set) = target.get_mut(emoji) {
+        set.remove(&user);
+        if set.is_empty() {
+            target.remove(emoji);
+        }
+    }
+}
+
+fn finalize_reactions(raw: BTreeMap<String, BTreeSet<String>>) -> BTreeMap<String, Vec<String>> {
+    raw.into_iter()
+        .filter(|(_, users)| !users.is_empty())
+        .map(|(k, users)| (k, users.into_iter().collect()))
+        .collect()
 }
 
 fn append_cob_op<T: Serialize>(

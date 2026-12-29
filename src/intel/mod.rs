@@ -8,7 +8,6 @@ use std::sync::OnceLock;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use gix::bstr::ByteSlice;
 use gix::object::tree::EntryKind;
-use globset::Glob;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -688,7 +687,8 @@ fn directory_buckets_for_file(file_path: &str) -> Vec<String> {
     out
 }
 
-fn load_codeowners(bare_dir: &Path, rev: &str) -> (Option<String>, Vec<CodeOwnerRule>) {
+/// Loads and parses `CODEOWNERS` (checking `CODEOWNERS`, `.github/CODEOWNERS`, `docs/CODEOWNERS`) at `rev`.
+pub fn load_codeowners(bare_dir: &Path, rev: &str) -> (Option<String>, Vec<CodeOwnerRule>) {
     for candidate in ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"] {
         if let Ok(blob) = read_blob(bare_dir, Some(rev), candidate)
             && !blob.is_binary
@@ -698,6 +698,19 @@ fn load_codeowners(bare_dir: &Path, rev: &str) -> (Option<String>, Vec<CodeOwner
         }
     }
     (None, Vec::new())
+}
+
+/// Evaluates `CODEOWNERS` rules against a specific repository-relative file path (last matching rule wins).
+pub fn match_codeowners_for_file(rules: &[CodeOwnerRule], file_path: &str) -> Vec<String> {
+    let clean = file_path.trim().trim_start_matches('/');
+    let dir = clean.rsplit_once('/').map(|(d, _)| d).unwrap_or(".");
+    let mut matched = Vec::new();
+    for rule in rules {
+        if codeowners_pattern_matches(&rule.pattern, dir, clean) {
+            matched = rule.owners.clone();
+        }
+    }
+    matched
 }
 
 /// Parses `CODEOWNERS` text into ordered pattern-to-owner rules.
@@ -761,12 +774,22 @@ fn codeowners_pattern_matches(pattern: &str, dir: &str, probe_file: &str) -> boo
         }
     } else if anchored || trimmed.contains('/') {
         vec![trimmed.to_string(), format!("{trimmed}/**")]
+    } else if !trimmed.contains(['*', '?', '[']) {
+        vec![
+            trimmed.to_string(),
+            format!("**/{trimmed}"),
+            format!("{trimmed}/**"),
+            format!("**/{trimmed}/**"),
+        ]
     } else {
         vec![trimmed.to_string(), format!("**/{trimmed}")]
     };
 
     for glob_pat in candidates {
-        if let Ok(glob) = Glob::new(&glob_pat) {
+        if let Ok(glob) = globset::GlobBuilder::new(&glob_pat)
+            .literal_separator(true)
+            .build()
+        {
             let matcher = glob.compile_matcher();
             if matcher.is_match(probe_file) || (dir != "." && matcher.is_match(dir)) {
                 return true;
