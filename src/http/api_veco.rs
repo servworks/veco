@@ -2988,21 +2988,99 @@ async fn repo_ops_get(
         }
         "branches" => Ok(Json(list_branches(&bare)?).into_response()),
         "tags" => Ok(Json(list_tags(&bare)?).into_response()),
-        "commits" => Ok(Json(list_commits(
-            &bare,
-            q.rev.as_deref(),
-            q.limit.unwrap_or(30).clamp(1, 500),
-            q.skip.unwrap_or(0),
-            q.path.as_deref(),
-        )?)
-        .into_response()),
-        "graph" => Ok(Json(build_commit_graph(
-            &bare,
-            q.rev.as_deref(),
-            q.limit.unwrap_or(100).clamp(1, 300),
-            q.revset.as_deref(),
-        )?)
-        .into_response()),
+        "commits" => {
+            let limit = q.limit.unwrap_or(30).clamp(1, 500);
+            let skip = q.skip.unwrap_or(0);
+            if let Some(rs) = q.revset.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(rec) = state.store.get_repo_by_path(&rp)?
+            {
+                let permit = state
+                    .revset_semaphore
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| {
+                        VecoError::ServiceUnavailable("too many concurrent revset queries".into())
+                    })?;
+                let sd = state.config.state_dir.clone();
+                let bare_c = bare.clone();
+                let def_br = rec.default_branch.clone();
+                let rev_owned = q.rev.clone();
+                let path_owned = q.path.clone();
+                let rs_owned = rs.to_string();
+                let list = tokio::time::timeout(
+                    crate::jj::DEFAULT_REVSET_TIMEOUT + Duration::from_secs(1),
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        crate::jj::revset::list_commits_revset_jj(
+                            &sd,
+                            &bare_c,
+                            rec.uuid,
+                            Some(&def_br),
+                            rev_owned.as_deref(),
+                            path_owned.as_deref(),
+                            &rs_owned,
+                            limit,
+                            skip,
+                        )
+                    }),
+                )
+                .await
+                .map_err(|_| VecoError::ServiceUnavailable("revset evaluation timed out".into()))?
+                .map_err(|e| VecoError::Internal(format!("jj commits revset join error: {e}")))??;
+                return Ok(Json(list).into_response());
+            }
+            Ok(Json(list_commits(
+                &bare,
+                q.rev.as_deref(),
+                limit,
+                skip,
+                q.path.as_deref(),
+            )?)
+            .into_response())
+        }
+        "graph" => {
+            let limit = q.limit.unwrap_or(100).clamp(1, 300);
+            if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                let permit = state
+                    .revset_semaphore
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| {
+                        VecoError::ServiceUnavailable("too many concurrent revset queries".into())
+                    })?;
+                let sd = state.config.state_dir.clone();
+                let bare_c = bare.clone();
+                let def_br = rec.default_branch.clone();
+                let rev_owned = q.rev.clone();
+                let rs_owned = q.revset.clone();
+                let graph = tokio::time::timeout(
+                    crate::jj::DEFAULT_REVSET_TIMEOUT + Duration::from_secs(1),
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        crate::jj::revset::build_commit_graph_jj(
+                            &sd,
+                            &bare_c,
+                            rec.uuid,
+                            Some(&def_br),
+                            rev_owned.as_deref(),
+                            limit,
+                            rs_owned.as_deref(),
+                        )
+                    }),
+                )
+                .await
+                .map_err(|_| VecoError::ServiceUnavailable("revset evaluation timed out".into()))?
+                .map_err(|e| VecoError::Internal(format!("jj graph join error: {e}")))??;
+                return Ok(Json(graph).into_response());
+            }
+            Ok(Json(build_commit_graph(
+                &bare,
+                q.rev.as_deref(),
+                limit,
+                q.revset.as_deref(),
+            )?)
+            .into_response())
+        }
         "symbols" => {
             let file = q
                 .path
@@ -3028,8 +3106,49 @@ async fn repo_ops_get(
         )?)
         .into_response()),
         "commit" => {
-            let rev = q.rev.as_deref().unwrap_or("HEAD");
-            let mut detail = get_commit_detail(&bare, rev)?;
+            let rev = q.rev.as_deref().unwrap_or("HEAD").to_string();
+            let rec_opt = state.store.get_repo_by_path(&rp)?;
+            let mut hydrated_meta: Option<crate::jj::JjCommitMeta> = None;
+            let mut detail = match get_commit_detail(&bare, &rev) {
+                Ok(d) => d,
+                Err(VecoError::NotFound(_)) if rec_opt.is_some() => {
+                    let rec_uuid = rec_opt.as_ref().expect("checked").uuid;
+                    let sd = state.config.state_dir.clone();
+                    let bare_c = bare.clone();
+                    let rev_c = rev.clone();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        crate::jj::resolve_and_inspect_commit(&sd, &bare_c, rec_uuid, &rev_c)
+                    })
+                    .await
+                    .map_err(|e| VecoError::Internal(format!("jj lookup join error: {e}")))??;
+                    let meta = resolved
+                        .ok_or_else(|| VecoError::NotFound(format!("commit not found: {rev}")))?;
+                    let oid = meta.commit_oid.clone();
+                    hydrated_meta = Some(meta);
+                    get_commit_detail(&bare, &oid)?
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if hydrated_meta.is_none()
+                && let Some(rec) = rec_opt
+            {
+                let sd = state.config.state_dir.clone();
+                let bare_c = bare.clone();
+                let oid_c = detail.commit.oid.clone();
+                if let Ok(Ok(meta)) = tokio::task::spawn_blocking(move || {
+                    crate::jj::inspect_commit(&sd, &bare_c, rec.uuid, &oid_c)
+                })
+                .await
+                {
+                    hydrated_meta = Some(meta);
+                }
+            }
+            if let Some(meta) = hydrated_meta {
+                detail.commit.change_id = Some(meta.change_id);
+                detail.commit.change_id_prefix_len = Some(meta.change_id_prefix_len);
+                detail.commit.is_empty = meta.is_empty;
+                detail.commit.has_conflict = meta.has_conflict;
+            }
             detail.signature =
                 crate::git::verify::verify_commit_at_rev(&bare, &detail.commit.oid, &state.store)
                     .ok();
@@ -3090,12 +3209,46 @@ async fn repo_ops_get(
             let base = q
                 .base
                 .as_deref()
-                .ok_or_else(|| VecoError::InvalidInput("missing ?base=".into()))?;
+                .ok_or_else(|| VecoError::InvalidInput("missing ?base=".into()))?
+                .to_string();
             let head = q
                 .head
                 .as_deref()
-                .ok_or_else(|| VecoError::InvalidInput("missing ?head=".into()))?;
-            Ok(Json(compare_revs(&bare, base, head)?).into_response())
+                .ok_or_else(|| VecoError::InvalidInput("missing ?head=".into()))?
+                .to_string();
+            let res = match compare_revs(&bare, &base, &head) {
+                Ok(r) => r,
+                Err(VecoError::NotFound(_)) => {
+                    if let Some(rec) = state.store.get_repo_by_path(&rp)? {
+                        let sd = state.config.state_dir.clone();
+                        let bare_c = bare.clone();
+                        let base_c = base.clone();
+                        let head_c = head.clone();
+                        let (resolved_base, resolved_head) =
+                            tokio::task::spawn_blocking(move || {
+                                let b =
+                                    crate::jj::resolve_change_id(&sd, &bare_c, rec.uuid, &base_c)?
+                                        .unwrap_or(base_c);
+                                let h =
+                                    crate::jj::resolve_change_id(&sd, &bare_c, rec.uuid, &head_c)?
+                                        .unwrap_or(head_c);
+                                Ok::<_, VecoError>((b, h))
+                            })
+                            .await
+                            .map_err(|e| {
+                                VecoError::Internal(format!("jj compare join error: {e}"))
+                            })??;
+                        compare_revs(&bare, &resolved_base, &resolved_head)?
+                    } else {
+                        return Err(VecoError::NotFound(format!(
+                            "revisions not found: {base}..{head}"
+                        ))
+                        .into());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            Ok(Json(res).into_response())
         }
         "archive" => {
             let permit = state
@@ -3771,6 +3924,7 @@ async fn repo_ops_post(
                     }
                     Ok(())
                 })?;
+                spawn_jj_sync(&state, &rp, rec.uuid, &actor);
             }
             Ok(Json(serde_json::to_value(rel)?))
         }
@@ -3806,6 +3960,7 @@ async fn repo_ops_post(
                 let one = std::slice::from_mut(&mut rel);
                 crate::git::write::hydrate_release_links(one, &updated.release_links);
                 crate::git::write::hydrate_release_meta(one, &updated.release_meta);
+                spawn_jj_sync(&state, &rp, rec.uuid, &actor);
             }
             Ok(Json(serde_json::to_value(rel)?))
         }
@@ -5305,6 +5460,9 @@ async fn repo_ops_delete(
                 Some(&format!("refs/heads/{name}")),
             )?;
             delete_branch(&bare, name)?;
+            if let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) {
+                spawn_jj_sync(&state, &rp, rec.uuid, &actor);
+            }
             Ok(Json(json!({ "deleted": name })))
         }
         "tag" => {
@@ -5326,6 +5484,7 @@ async fn repo_ops_delete(
                     r.release_meta.remove(name);
                     Ok(())
                 })?;
+                spawn_jj_sync(&state, &rp, rec.uuid, &actor);
             }
             Ok(Json(json!({ "deleted": name })))
         }
@@ -5342,6 +5501,7 @@ async fn repo_ops_delete(
                     r.release_meta.remove(tag);
                     Ok(())
                 })?;
+                spawn_jj_sync(&state, &rp, rec.uuid, &actor);
             }
             Ok(Json(json!({ "deleted": tag })))
         }
@@ -5766,6 +5926,16 @@ fn list_repo_branch_protections(policy: &Policy, canonical: &str) -> Vec<Value> 
         .collect()
 }
 
+pub(super) fn spawn_jj_sync(state: &AppState, rp: &RepoPath, repo_uuid: Uuid, actor: &str) {
+    let sd = state.config.state_dir.clone();
+    let bare = rp.parent_repo().bare_disk_path(&state.config.repos_dir);
+    let actor_owned = actor.to_string();
+    let email = format!("{actor}@{}", state.config.domain);
+    tokio::task::spawn_blocking(move || {
+        let _ = crate::jj::store::sync_from_git(&sd, &bare, repo_uuid, &actor_owned, &email);
+    });
+}
+
 pub(super) fn publish_api_push(
     state: &AppState,
     rp: &RepoPath,
@@ -5775,6 +5945,7 @@ pub(super) fn publish_api_push(
 ) {
     state.metrics.inc_push();
     if let Ok(Some(rec)) = state.store.get_repo_by_path(rp) {
+        spawn_jj_sync(state, rp, rec.uuid, actor);
         state.bus.publish(VecoEvent::Push {
             repo_uuid: rec.uuid,
             repo_path: rec.path,

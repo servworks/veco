@@ -218,6 +218,16 @@ pub async fn record_post_receive_with_options(
             name: actor_name.clone(),
             email: format!("{actor_name}@{}", cfg.domain),
         };
+        let jj_sd = cfg.state_dir.clone();
+        let jj_bare = bare.clone();
+        let jj_uuid = rec.uuid;
+        let jj_actor = actor_name.clone();
+        let jj_email = author.email.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ =
+                crate::jj::store::sync_from_git(&jj_sd, &jj_bare, jj_uuid, &jj_actor, &jj_email);
+        })
+        .await;
         let default_ref = format!("refs/heads/{}", rec.default_branch);
 
         // Auto-update open/draft patches whose head_branch advanced in this push.

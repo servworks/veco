@@ -98,6 +98,8 @@ pub struct AppState {
     pub archive_semaphore: Arc<Semaphore>,
     /// Concurrency limit for active SSE event subscribers.
     pub sse_semaphore: Arc<Semaphore>,
+    /// Concurrency limit for in-process `jj-lib` revset evaluations.
+    pub revset_semaphore: Arc<Semaphore>,
     /// Optional RFC 8693 token exchanger for proxying Git LFS batch requests.
     pub lfs_exchanger: Option<Arc<oath::client::TokenExchanger>>,
     /// Bounded cache of per-caller RFC 8693 token exchangers for LFS proxy requests.
@@ -109,6 +111,7 @@ pub struct AppState {
 const MAX_CONCURRENT_GIT_PROCS: usize = 64;
 const MAX_CONCURRENT_ARCHIVES: usize = 16;
 const MAX_CONCURRENT_SSE_SUBSCRIBERS: usize = 256;
+const MAX_CONCURRENT_REVSETS: usize = 8;
 const API_REQUEST_TIMEOUT_SECS: u64 = 30;
 
 impl AppState {
@@ -161,6 +164,7 @@ impl AppState {
             git_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GIT_PROCS)),
             archive_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARCHIVES)),
             sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_SUBSCRIBERS)),
+            revset_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REVSETS)),
             lfs_exchanger,
             lfs_caller_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         })

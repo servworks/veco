@@ -111,7 +111,7 @@ async fn jj_graph_symbols_treemap_pulse_and_heatmap_rbac() {
     // Graph with revset filter on public repo.
     let graph: Value = http
         .get(format!(
-            "{base_url}/api/v1/veco/repo/alice/public-app/-/graph?limit=50&revset=author(alice)%20%26%20bookmarks()"
+            "{base_url}/api/v1/veco/repo/alice/public-app/-/graph?limit=50&revset=author(substring-i:%22alice%22)%20%26%20bookmarks()"
         ))
         .send()
         .await

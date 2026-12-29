@@ -36,6 +36,8 @@ ipnet = "2"
 jaq-core = "3.1"
 jaq-json = "2.0"
 jaq-std = "3.0"
+jiff = "1"
+jj-lib = { version = "0.48", default-features = false, features = ["git"] }
 libloading = "0.8"
 memchr = "2"
 oath = { git = "https://github.com/servworks/gate.git", tag = "v0.4.4", features = ["full"] }
@@ -70,4 +72,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
+
+[profile.release]
+lto = "thin"
+strip = true
 

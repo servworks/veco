@@ -1491,8 +1491,21 @@ pub fn handle_repo_git(
             limit,
             revset,
         } => {
+            let rp = RepoPath::parse(&repo)?;
             let disk = bare_path(cfg, &repo)?;
-            let graph = build_commit_graph(&disk, rev.as_deref(), limit, revset.as_deref())?;
+            let graph = if let Ok(Some(rec)) = store.get_repo_by_path(&rp) {
+                crate::jj::revset::build_commit_graph_jj(
+                    &cfg.state_dir,
+                    &disk,
+                    rec.uuid,
+                    Some(&rec.default_branch),
+                    rev.as_deref(),
+                    limit,
+                    revset.as_deref(),
+                )?
+            } else {
+                build_commit_graph(&disk, rev.as_deref(), limit, revset.as_deref())?
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&graph)?);
             } else {

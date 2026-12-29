@@ -260,8 +260,79 @@ pub fn resolve_commit_oid(
                 .map_err(|e| VecoError::NotFound(format!("'{spec}' is not a commit: {e}")))?;
             Ok(Some(commit.id))
         }
-        Err(_) => Err(VecoError::NotFound(format!("revision not found: {spec}"))),
+        Err(_) => {
+            if let Some(oid) = resolve_change_id_prefix_gix(repo, spec)? {
+                return Ok(Some(oid));
+            }
+            Err(VecoError::NotFound(format!("revision not found: {spec}")))
+        }
     }
+}
+
+/// Scans commits reachable from local refs for a unique Jujutsu `change-id` prefix match.
+fn resolve_change_id_prefix_gix(
+    repo: &gix::Repository,
+    spec: &str,
+) -> Result<Option<gix::ObjectId>> {
+    let trimmed = spec.trim();
+    if trimmed.len() < 4 {
+        return Ok(None);
+    }
+    let Some(norm) = normalize_change_id(trimmed) else {
+        return Ok(None);
+    };
+    let mut tips = Vec::new();
+    let mut seen_tips = HashSet::new();
+    if let Ok(mut head) = repo.head()
+        && !head.is_unborn()
+        && let Ok(c) = head.peel_to_commit()
+        && seen_tips.insert(c.id)
+    {
+        tips.push(c.id);
+    }
+    if let Ok(refs) = repo.references() {
+        if let Ok(iter) = refs.local_branches() {
+            for r in iter.flatten() {
+                let mut r = r;
+                if let Ok(c) = r.peel_to_commit()
+                    && seen_tips.insert(c.id)
+                {
+                    tips.push(c.id);
+                }
+            }
+        }
+        if let Ok(iter) = refs.tags() {
+            for r in iter.flatten() {
+                let mut r = r;
+                if let Ok(c) = r.peel_to_commit()
+                    && seen_tips.insert(c.id)
+                {
+                    tips.push(c.id);
+                }
+            }
+        }
+    }
+    if tips.is_empty() {
+        return Ok(None);
+    }
+    let Ok(walk) = repo.rev_walk(tips).all() else {
+        return Ok(None);
+    };
+    let mut matches: Vec<gix::ObjectId> = Vec::new();
+    for item in walk.take(10_000) {
+        let Ok(info) = item else { continue };
+        if let Some(cid) = read_commit_change_id(repo, info.id)
+            && cid.starts_with(&norm)
+        {
+            matches.push(info.id);
+            if matches.len() > 1 {
+                return Err(VecoError::Conflict(format!(
+                    "ambiguous change_id prefix: {trimmed}"
+                )));
+            }
+        }
+    }
+    Ok(matches.into_iter().next())
 }
 
 /// Lists all branches (`refs/heads/*`) sorted with default branch first.
@@ -799,6 +870,51 @@ pub fn is_binary_bytes(bytes: &[u8]) -> bool {
     memchr::memchr(0, sample).is_some()
 }
 
+pub(crate) fn commit_to_base_info(commit: &gix::Commit<'_>) -> Result<CommitInfo> {
+    let decoded = commit
+        .decode()
+        .map_err(|e| VecoError::Git(format!("failed to decode commit: {e}")))?;
+    let author = decoded
+        .author()
+        .map_err(|e| VecoError::Git(format!("failed to decode author: {e}")))?;
+    let committer = decoded
+        .committer()
+        .map_err(|e| VecoError::Git(format!("failed to decode committer: {e}")))?;
+
+    let authored_at = Utc
+        .timestamp_opt(author.seconds(), 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let committed_at = Utc
+        .timestamp_opt(committer.seconds(), 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+
+    let full_msg = decoded.message.to_str_lossy().into_owned();
+    let subject = full_msg.lines().next().unwrap_or("").trim().to_string();
+    let oid = commit.id.to_string();
+    let short_oid = oid.chars().take(7).collect();
+    let parents: Vec<String> = commit.parent_ids().map(|p| p.to_string()).collect();
+
+    Ok(CommitInfo {
+        oid,
+        short_oid,
+        parents,
+        change_id: None,
+        change_id_prefix_len: None,
+        is_empty: false,
+        has_conflict: false,
+        author_name: author.name.to_str_lossy().into_owned(),
+        author_email: author.email.to_str_lossy().into_owned(),
+        authored_at,
+        committer_name: committer.name.to_str_lossy().into_owned(),
+        committer_email: committer.email.to_str_lossy().into_owned(),
+        committed_at,
+        subject,
+        message: full_msg,
+    })
+}
+
 pub(crate) fn commit_to_info(commit: &gix::Commit<'_>) -> Result<CommitInfo> {
     let mut cache = HashMap::new();
     commit_to_info_cached(commit.repo, commit, &mut cache)
@@ -1153,7 +1269,39 @@ fn extract_jj_headers(decoded: &gix::objs::CommitRef<'_>) -> (Option<String>, bo
             has_conflict = true;
         }
     }
+    if change_id.is_none() {
+        change_id = extract_change_id_trailer(&decoded.message.to_str_lossy());
+    }
     (change_id, has_conflict)
+}
+
+fn extract_change_id_trailer(message: &str) -> Option<String> {
+    let mut in_trailer_block = false;
+    for line in message.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if in_trailer_block {
+                break;
+            }
+            continue;
+        }
+        in_trailer_block = true;
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.trim().eq_ignore_ascii_case("change-id")
+        {
+            let val = v.trim();
+            let cleaned = val
+                .strip_prefix(['I', 'i'])
+                .filter(|rest| rest.len() == 40 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or(val);
+            if let Some(norm) = normalize_change_id(cleaned)
+                && matches!(norm.len(), 32 | 40)
+            {
+                return Some(norm);
+            }
+        }
+    }
+    None
 }
 
 fn commit_is_empty(repo: &gix::Repository, commit: &gix::Commit<'_>) -> bool {
@@ -1413,7 +1561,9 @@ pub fn build_commit_graph(
     })
 }
 
-fn collect_graph_refs(repo: &gix::Repository) -> Result<HashMap<gix::ObjectId, Vec<GraphRef>>> {
+pub(crate) fn collect_graph_refs(
+    repo: &gix::Repository,
+) -> Result<HashMap<gix::ObjectId, Vec<GraphRef>>> {
     let mut map: HashMap<gix::ObjectId, Vec<GraphRef>> = HashMap::new();
     if let Some(head_oid) = resolve_commit_oid(repo, None)? {
         map.entry(head_oid).or_default().push(GraphRef {

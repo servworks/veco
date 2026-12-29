@@ -25,9 +25,7 @@ use crate::git::read::{
     CompareResult, compare_revs, is_binary_bytes, list_commits, open_gix, read_blob,
     resolve_commit_oid,
 };
-use crate::git::write::{
-    CommitAuthor, FileWriteRequest, commit_tree, prepare_file_write, resolve_exact_ref,
-};
+use crate::git::write::{CommitAuthor, FileWriteRequest, resolve_exact_ref};
 use crate::path::RepoPath;
 use crate::radicle::cob::{
     AutoMergeConfig, CobStore, CommentLocation, MergeQueueEntry, Patch, PatchState, ReviewVerdict,
@@ -873,9 +871,10 @@ pub fn apply_suggestion(
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("Apply review suggestion on {}", loc.file_path));
 
+    let fresh_cid = crate::jj::rewrite::generate_fresh_change_id();
     let base = resolve_exact_ref(&gix_repo, &format!("refs/heads/{}", patch.base_branch))?
         .ok_or_else(|| VecoError::NotFound("missing base branch".into()))?;
-    let (write_res, _) = prepare_file_write(
+    let (write_res, _) = crate::git::write::prepare_file_write_preserving_change_id(
         bare_dir,
         &FileWriteRequest {
             branch: patch.head_branch.clone(),
@@ -886,6 +885,7 @@ pub fn apply_suggestion(
             expected_old_oid: Some(old_head_oid.clone()),
             mode: None,
         },
+        Some(&fresh_cid),
     )?;
 
     let updated_patch =
@@ -1765,12 +1765,17 @@ pub(crate) fn resolve_conflicts_at(
         "Resolve merge conflicts with {} for patch #{}",
         patch.base_branch, patch.number
     );
-    let merge_commit_oid = commit_tree(
+    let fresh_cid = crate::jj::rewrite::generate_fresh_change_id();
+    let merge_commit_oid = crate::jj::rewrite::rewrite_commit_tree_preserving_change_id(
         bare_dir,
         &current_tree_oid,
         &[&current_head_oid, &current_base_oid],
-        &msg,
+        &author.name,
+        &author.email,
+        None,
         author,
+        &msg,
+        Some(&fresh_cid),
     )?;
     CobStore::publish_revision(
         bare_dir,

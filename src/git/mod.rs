@@ -255,6 +255,7 @@ impl RepoManager {
             r.path = dst.canonical();
             Ok(())
         })?;
+        let _ = crate::jj::store::update_git_target(&self.config.state_dir, rec.uuid, &dst_disk);
         let policy_path = self.config.policy_path();
         if policy_path.exists() {
             crate::acl::Policy::mutate_locked(&self.config.state_dir, &policy_path, |p| {
@@ -637,6 +638,7 @@ impl RepoManager {
         restored.path = dest.canonical();
         restored.updated_at = Utc::now();
         let saved = self.store.insert_repo(restored)?;
+        let _ = crate::jj::store::update_git_target(&self.config.state_dir, saved.uuid, &dst_disk);
         self.store.delete_trash_meta(&entry.id)?;
 
         self.bus.publish(VecoEvent::RepoRestored {
@@ -663,6 +665,7 @@ impl RepoManager {
                 fs::remove_dir_all(&wiki_path)?;
             }
         }
+        let _ = crate::jj::store::remove_sidecar(&self.config.state_dir, entry.repo.uuid);
         self.store.delete_trash_meta(&entry.id)?;
         Ok(entry)
     }
@@ -835,6 +838,9 @@ impl RepoManager {
                 r.path = new_canon.clone();
                 Ok(())
             })?;
+            let new_bare = new_rp.bare_disk_path(&self.config.repos_dir);
+            let _ =
+                crate::jj::store::update_git_target(&self.config.state_dir, repo.uuid, &new_bare);
             moved_pairs.push((repo.path.clone(), new_canon.clone()));
             self.bus.publish(VecoEvent::RepoMoved {
                 repo_uuid: repo.uuid,

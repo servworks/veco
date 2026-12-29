@@ -157,6 +157,14 @@ pub(crate) fn prepare_file_write(
     bare_dir: &Path,
     req: &FileWriteRequest,
 ) -> Result<(TreeWriteResult, String)> {
+    prepare_file_write_preserving_change_id(bare_dir, req, None)
+}
+
+pub(crate) fn prepare_file_write_preserving_change_id(
+    bare_dir: &Path,
+    req: &FileWriteRequest,
+    preserve_change_id: Option<&str>,
+) -> Result<(TreeWriteResult, String)> {
     validate_ref_short_name(&req.branch)?;
     let parts = validate_repo_file_path(&req.file_path)?;
 
@@ -212,13 +220,27 @@ pub(crate) fn prepare_file_write(
     )?;
 
     let parent_refs: Vec<&str> = current_oid.as_deref().into_iter().collect();
-    let new_commit = commit_tree(
-        bare_dir,
-        &new_root_tree,
-        &parent_refs,
-        &req.message,
-        &req.author,
-    )?;
+    let new_commit = if let Some(cid) = preserve_change_id {
+        crate::jj::rewrite::rewrite_commit_tree_preserving_change_id(
+            bare_dir,
+            &new_root_tree,
+            &parent_refs,
+            &req.author.name,
+            &req.author.email,
+            None,
+            &req.author,
+            &req.message,
+            Some(cid),
+        )?
+    } else {
+        commit_tree(
+            bare_dir,
+            &new_root_tree,
+            &parent_refs,
+            &req.message,
+            &req.author,
+        )?
+    };
 
     let cas_old = current_oid.as_deref().unwrap_or(ZERO_OID);
     Ok((

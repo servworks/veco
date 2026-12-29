@@ -875,10 +875,13 @@ impl CobStore {
         Ok(patches)
     }
 
-    /// Resolves a patch by full OID, short OID prefix, or ordinal `#number` / `number`.
+    /// Resolves a patch by full OID, short OID prefix, ordinal `#number`, `@branch`, or unique `change_id` prefix.
     pub fn get_patch(bare_dir: &Path, id_or_num: &str) -> Result<Patch> {
         let all = load_all_patches(bare_dir)?;
         let needle = id_or_num.trim().trim_start_matches(['#', '!']);
+        if needle.is_empty() {
+            return Err(VecoError::NotFound(format!("patch not found: {id_or_num}")));
+        }
         if let Some(branch) = needle.strip_prefix('@') {
             return find_patch_by_branch(all, branch);
         }
@@ -888,16 +891,51 @@ impl CobStore {
             return Ok(found.clone());
         }
         let matches: Vec<_> = all
-            .into_iter()
+            .iter()
             .filter(|p| p.id == needle || p.id.starts_with(needle))
+            .cloned()
             .collect();
         match matches.len() {
-            1 => Ok(matches.into_iter().next().expect("single patch")),
-            0 => Err(VecoError::NotFound(format!("patch not found: {id_or_num}"))),
-            _ => Err(VecoError::Conflict(format!(
-                "ambiguous patch id prefix: {id_or_num}"
-            ))),
+            1 => return Ok(matches.into_iter().next().expect("single patch")),
+            n if n > 1 => {
+                return Err(VecoError::Conflict(format!(
+                    "ambiguous patch id prefix: {id_or_num}"
+                )));
+            }
+            _ => {}
         }
+
+        // Fall back to unique Jujutsu `change_id` prefix match (preferring a single active patch).
+        if needle.len() >= 4
+            && let Some(norm_cid) = crate::git::read::normalize_change_id(needle)
+        {
+            let cid_matches: Vec<_> = all
+                .into_iter()
+                .filter(|p| {
+                    p.change_id
+                        .as_deref()
+                        .and_then(crate::git::read::normalize_change_id)
+                        .is_some_and(|cid| cid.starts_with(&norm_cid))
+                })
+                .collect();
+            match cid_matches.len() {
+                1 => return Ok(cid_matches.into_iter().next().expect("single patch")),
+                n if n > 1 => {
+                    let active: Vec<_> = cid_matches
+                        .into_iter()
+                        .filter(|p| matches!(p.state, PatchState::Open | PatchState::Draft))
+                        .collect();
+                    if active.len() == 1 {
+                        return Ok(active.into_iter().next().expect("single active patch"));
+                    }
+                    return Err(VecoError::Conflict(format!(
+                        "ambiguous patch change_id prefix: {id_or_num}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Err(VecoError::NotFound(format!("patch not found: {id_or_num}")))
     }
 
     /// Computes commit list and unified file diff for a patch's latest revision.
@@ -1312,14 +1350,18 @@ impl CobStore {
         author: &CommitAuthor,
     ) -> Result<Patch> {
         let patch = Self::get_patch(bare_dir, id_or_num)?;
+        let norm_cid =
+            change_id.and_then(|c| crate::git::read::normalize_change_id(&c).or(Some(c)));
+        let norm_parent = stack_parent_change_id
+            .and_then(|c| crate::git::read::normalize_change_id(&c).or(Some(c)));
         append_cob_op(
             bare_dir,
             PATCH_TYPE_NAME,
             &patch.id,
             &PatchOp::Stack {
-                change_id,
+                change_id: norm_cid,
                 stack_id,
-                stack_parent_change_id,
+                stack_parent_change_id: norm_parent,
             },
             author,
         )?;
