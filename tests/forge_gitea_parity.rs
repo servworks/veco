@@ -1666,6 +1666,29 @@ async fn tea_cli_gitea_sdk_compat() {
         },
     )
     .unwrap();
+    veco::git::write::create_branch(&bare, "feat/gt", "main").unwrap();
+    write_file_in_bare_repo(
+        &bare,
+        &FileWriteRequest {
+            branch: "feat/gt".into(),
+            file_path: "gt.txt".into(),
+            content: b"gt compat\n".to_vec(),
+            message: "feat: gt branch commit".into(),
+            author: alice.clone(),
+            expected_old_oid: None,
+            mode: None,
+        },
+    )
+    .unwrap();
+    let wiki_dir = mgr.ensure_wiki_repo(&rp).unwrap();
+    veco::git::write::wiki_save(&wiki_dir, "main", "Home", "# Demo Wiki\n", None, &alice).unwrap();
+    let rec = store.get_repo_by_path(&rp).unwrap().unwrap();
+    store
+        .update_repo(rec.uuid, |r| {
+            r.has_wiki = true;
+            Ok(())
+        })
+        .unwrap();
     veco::git::write::create_release(&bare, "v1.0.0", "main", "Release v1.0.0", "Notes", &alice)
         .unwrap();
     let state = AppState::try_new(cfg, store, EventBus::default()).unwrap();
@@ -1762,6 +1785,106 @@ async fn tea_cli_gitea_sdk_compat() {
     assert!(created_issue["id"].as_i64().unwrap() > 0);
     assert_eq!(created_issue["number"], 1);
     assert_eq!(created_issue["labels"][0]["name"], "bug");
+
+    // Verify Go nil-slice `null` arrays on issue creation, raw blob download, commits, wiki, and pagination.
+    let null_arrays_resp = http
+        .post(format!("{base}/api/v1/repos/alice/demo/issues"))
+        .header("Authorization", format!("token {alice_tok}"))
+        .json(&serde_json::json!({
+            "title": "Issue with null arrays",
+            "body": null,
+            "labels": null,
+            "assignees": null,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(null_arrays_resp.status(), 201);
+
+    let raw_readme = http
+        .get(format!("{base}/api/v1/repos/alice/demo/raw/README.md"))
+        .header("Authorization", format!("token {alice_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_readme.status(), 200);
+    assert_eq!(raw_readme.text().await.unwrap(), "# Demo\n");
+
+    let commits: serde_json::Value = http
+        .get(format!("{base}/api/v1/repos/alice/demo/commits"))
+        .header("Authorization", format!("token {alice_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(commits.as_array().unwrap().len(), 1);
+    assert_eq!(
+        commits[0]["commit"]["message"].as_str().unwrap().trim(),
+        "feat: initial commit"
+    );
+
+    let wiki_pages: serde_json::Value = http
+        .get(format!("{base}/api/v1/repos/alice/demo/wiki/pages"))
+        .header("Authorization", format!("token {alice_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wiki_pages[0]["title"], "Home");
+
+    let wiki_home: serde_json::Value = http
+        .get(format!("{base}/api/v1/repos/alice/demo/wiki/page/Home"))
+        .header("Authorization", format!("token {alice_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wiki_home["title"], "Home");
+    assert!(wiki_home["content_base64"].as_str().unwrap().len() > 4);
+
+    let ms_page1 = http
+        .get(format!(
+            "{base}/api/v1/repos/alice/demo/milestones?page=1&limit=1"
+        ))
+        .header("Authorization", format!("token {alice_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ms_page1
+            .headers()
+            .get("x-total-count")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        ms_page1
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let ms_page2: serde_json::Value = http
+        .get(format!(
+            "{base}/api/v1/repos/alice/demo/milestones?page=2&limit=1"
+        ))
+        .header("Authorization", format!("token {alice_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ms_page2.as_array().unwrap().is_empty());
 
     // If real `tea` CLI is available in PATH, run end-to-end `tea` commands against this server.
     if std::process::Command::new("tea")
@@ -1914,6 +2037,129 @@ async fn tea_cli_gitea_sdk_compat() {
                 stdout.lines().take(3).collect::<Vec<_>>().join(" | ")
             );
         }
+    }
+
+    // If real `gt` (gitea/cli) is available in PATH, run end-to-end `gt` commands against this server.
+    if std::process::Command::new("gt")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let gt_xdg = tmp.path().join("gt-xdg");
+        std::fs::create_dir_all(&gt_xdg).unwrap();
+        let run_gt = |label: &str, args: &[&str]| {
+            let gt_xdg = gt_xdg.clone();
+            let base = base.clone();
+            let tok = alice_tok.clone();
+            let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let label = label.to_string();
+            async move {
+                eprintln!("==> gt {label}: {:?}", owned_args);
+                let out = tokio::process::Command::new("gt")
+                    .args(&owned_args)
+                    .stdin(std::process::Stdio::null())
+                    .env("XDG_CONFIG_HOME", &gt_xdg)
+                    .env("XDG_CACHE_HOME", &gt_xdg)
+                    .env("HOME", &gt_xdg)
+                    .env("GITEA_TOKEN", &tok)
+                    .env("GITEA_CLI_HOST", &base)
+                    .output()
+                    .await
+                    .expect("run gt");
+                (
+                    out.status.success(),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            }
+        };
+
+        let mut failures = Vec::new();
+        for (label, args) in [
+            ("auth status", vec!["auth", "status"]),
+            ("repo list", vec!["repo", "list"]),
+            ("repo view", vec!["repo", "view", "alice/demo"]),
+            ("org list", vec!["org", "list"]),
+            ("issue list", vec!["issue", "list", "-R", "alice/demo"]),
+            (
+                "issue create",
+                vec![
+                    "issue",
+                    "create",
+                    "-R",
+                    "alice/demo",
+                    "--title",
+                    "From real gt",
+                    "--body",
+                    "Body from gt",
+                ],
+            ),
+            ("issue view", vec!["issue", "view", "1", "-R", "alice/demo"]),
+            (
+                "issue comment",
+                vec![
+                    "issue",
+                    "comment",
+                    "1",
+                    "-R",
+                    "alice/demo",
+                    "--body",
+                    "hi from gt",
+                ],
+            ),
+            (
+                "pr create",
+                vec![
+                    "pr",
+                    "create",
+                    "-R",
+                    "alice/demo",
+                    "--head",
+                    "feat/gt",
+                    "--base",
+                    "main",
+                    "--title",
+                    "GT PR",
+                    "--body",
+                    "Created by gt",
+                ],
+            ),
+            ("pr list", vec!["pr", "list", "-R", "alice/demo"]),
+            ("pr view", vec!["pr", "view", "1", "-R", "alice/demo"]),
+            ("release list", vec!["release", "list", "-R", "alice/demo"]),
+            ("label list", vec!["label", "list", "-R", "alice/demo"]),
+            (
+                "milestone list",
+                vec!["milestone", "list", "-R", "alice/demo"],
+            ),
+            ("branch list", vec!["branch", "list", "-R", "alice/demo"]),
+            ("tag list", vec!["tag", "list", "-R", "alice/demo"]),
+            ("webhook list", vec!["webhook", "list", "-R", "alice/demo"]),
+            ("ssh-key list", vec!["ssh-key", "list"]),
+            ("notification list", vec!["notification", "list"]),
+            ("commit list", vec!["commit", "list", "-R", "alice/demo"]),
+            ("wiki list", vec!["wiki", "list", "-R", "alice/demo"]),
+            (
+                "wiki view",
+                vec!["wiki", "view", "Home", "-R", "alice/demo"],
+            ),
+        ] {
+            let (ok, stdout, stderr) = run_gt(label, &args).await;
+            if ok {
+                eprintln!(
+                    "   GT OK: {}",
+                    stdout.lines().take(2).collect::<Vec<_>>().join(" | ")
+                );
+            } else {
+                eprintln!("   GT FAIL ({label}): stderr={stderr} stdout={stdout}");
+                failures.push(format!("{label}: {stderr}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "gt commands failed:\n{}",
+            failures.join("\n")
+        );
     }
 
     server.abort();

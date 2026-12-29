@@ -23,11 +23,13 @@ use crate::ci::CiEngine;
 use crate::error::{Result, VecoError};
 use crate::git::merge::MergeStrategy;
 use crate::git::read::{
-    list_branches, list_tags, list_tree, open_gix, read_blob, resolve_commit_oid,
+    CommitInfo, list_branches, list_commits, list_tags, list_tree, open_gix, read_blob,
+    resolve_commit_oid,
 };
 use crate::git::write::{
     CommitAuthor, FileWriteRequest, ReleaseInfo, create_release, delete_file_in_bare_repo,
-    hydrate_release_links, list_releases, validate_release_link_url, write_file_in_bare_repo,
+    hydrate_release_links, list_releases, validate_release_link_url, wiki_get, wiki_list,
+    write_file_in_bare_repo,
 };
 use crate::http::{ApiError, AppState, PeerIp, ViaUnixSocket, extract_principal_with_peer};
 use crate::path::RepoPath;
@@ -86,10 +88,45 @@ pub fn router() -> Router<AppState> {
         )
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+fn paginate_compat<T>(items: Vec<T>, query: &HashMap<String, String>) -> (Vec<T>, usize) {
+    let total = items.len();
+    let page = query
+        .get("page")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let limit = query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let skip = (page - 1).saturating_mul(limit);
+    let slice = items.into_iter().skip(skip).take(limit).collect();
+    (slice, total)
+}
+
+fn paginated_json_response(items: Vec<Value>, query: &HashMap<String, String>) -> Response {
+    let (slice, total) = paginate_compat(items, query);
+    let mut resp = Json(Value::Array(slice)).into_response();
+    if let Ok(val) = HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut().insert("x-total-count", val);
+    }
+    resp
+}
+
 #[derive(Debug, Deserialize)]
 struct CreateRepoPayload {
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     description: String,
     #[serde(default)]
     private: Option<bool>,
@@ -117,11 +154,11 @@ enum CompatLabelRef {
 #[derive(Debug, Deserialize)]
 struct CreateIssuePayload {
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     labels: Vec<CompatLabelRef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     assignees: Vec<String>,
     #[serde(default)]
     assignee: Option<String>,
@@ -144,7 +181,7 @@ struct CreateStatusPayload {
     context: Option<String>,
     #[serde(default)]
     target_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     description: String,
 }
 
@@ -161,11 +198,11 @@ struct CreateReleasePayload {
     target_commitish: Option<String>,
     #[serde(default, alias = "title")]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     draft: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     prerelease: bool,
 }
 
@@ -447,6 +484,39 @@ fn to_compat_milestone(m: &MilestoneRecord, idx: usize) -> Value {
     })
 }
 
+fn to_compat_commit(c: &CommitInfo, domain: &str, repo_canonical: &str) -> Value {
+    let url = format!(
+        "https://{domain}/api/v1/repos/{repo_canonical}/git/commits/{}",
+        c.oid
+    );
+    json!({
+        "sha": c.oid,
+        "url": url,
+        "html_url": format!("https://{domain}/{repo_canonical}/commit/{}", c.oid),
+        "created": c.committed_at,
+        "commit": {
+            "url": url,
+            "message": c.message,
+            "author": {
+                "name": c.author_name,
+                "email": c.author_email,
+                "date": c.authored_at,
+            },
+            "committer": {
+                "name": c.committer_name,
+                "email": c.committer_email,
+                "date": c.committed_at,
+            },
+        },
+        "author": compat_user_stub(&c.author_name),
+        "committer": compat_user_stub(&c.committer_name),
+        "parents": c.parents.iter().map(|p| json!({
+            "sha": p,
+            "url": format!("https://{domain}/api/v1/repos/{repo_canonical}/git/commits/{p}"),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 fn to_compat_org(org: &OrgRecord) -> Value {
     let vis = match org.visibility {
         OrgVisibility::Public => "public",
@@ -467,8 +537,9 @@ async fn list_user_keys_compat(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
     Extension(peer_ip): Extension<PeerIp>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let Principal::User { username, .. } = principal else {
         return Err(VecoError::Unauthorized("authentication required".into()).into());
@@ -480,7 +551,7 @@ async fn list_user_keys_compat(
         .filter(|k| matches!(&k.kind, SshKeyKind::User { username: u, .. } if u.eq_ignore_ascii_case(&username)))
         .map(|k| to_compat_key(&k))
         .collect();
-    Ok(Json(Value::Array(keys)))
+    Ok(paginated_json_response(keys, &query))
 }
 
 async fn create_user_key_compat(
@@ -599,8 +670,9 @@ async fn list_user_orgs_compat(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
     Extension(peer_ip): Extension<PeerIp>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let Principal::User { username, .. } = principal else {
         return Err(VecoError::Unauthorized("authentication required".into()).into());
@@ -616,7 +688,7 @@ async fn list_user_orgs_compat(
         })
         .map(|o| to_compat_org(&o))
         .collect();
-    Ok(Json(Value::Array(orgs)))
+    Ok(paginated_json_response(orgs, &query))
 }
 
 async fn get_org_compat(
@@ -654,8 +726,9 @@ async fn list_org_repos_compat(
     Extension(via_unix): Extension<ViaUnixSocket>,
     Extension(peer_ip): Extension<PeerIp>,
     Path(org_name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let org = state
         .store
@@ -702,7 +775,7 @@ async fn list_org_repos_compat(
             ))?);
         }
     }
-    Ok(Json(Value::Array(repos)))
+    Ok(paginated_json_response(repos, &query))
 }
 
 fn to_compat_status(status: &CiStatusRecord, id: usize) -> Value {
@@ -801,8 +874,9 @@ async fn list_named_user_orgs_compat(
     Extension(via_unix): Extension<ViaUnixSocket>,
     Extension(peer_ip): Extension<PeerIp>,
     Path(username): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let orgs: Vec<Value> = state
         .store
@@ -829,7 +903,7 @@ async fn list_named_user_orgs_compat(
         })
         .map(|o| to_compat_org(&o))
         .collect();
-    Ok(Json(Value::Array(orgs)))
+    Ok(paginated_json_response(orgs, &query))
 }
 
 async fn list_owner_repos_compat(
@@ -878,8 +952,9 @@ async fn list_orgs_compat(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
     Extension(peer_ip): Extension<PeerIp>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> std::result::Result<Json<Value>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let principal = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
     let orgs: Vec<Value> = state
         .store
@@ -897,7 +972,7 @@ async fn list_orgs_compat(
         })
         .map(|o| to_compat_org(&o))
         .collect();
-    Ok(Json(Value::Array(orgs)))
+    Ok(paginated_json_response(orgs, &query))
 }
 
 async fn list_user_repos_compat(
@@ -1111,6 +1186,117 @@ async fn repo_wildcard_get(
     let decoded = decode_compat_path(&raw_path);
     let trimmed = decoded.as_str();
 
+    // GET /api/v1/repos/{*repo}/raw/{*file}
+    if let Some((repo_str, file_path)) = split_compat_repo_subpath(&state.store, trimmed, "/raw/") {
+        let rp = RepoPath::parse(&repo_str)?;
+        check_acl(&state, &principal, "repo:read", &rp)?;
+        let bare = rp.bare_disk_path(&state.config.repos_dir);
+        let rev = query.get("ref").map(String::as_str);
+        let blob = read_blob(&bare, rev, &file_path)?;
+        let ct = if !blob.is_binary && blob.text.is_some() {
+            HeaderValue::from_static("text/plain; charset=utf-8")
+        } else {
+            HeaderValue::from_static("application/octet-stream")
+        };
+        let mut resp = Response::new(Body::from(blob.bytes));
+        resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+        resp.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        resp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+        return Ok(resp);
+    }
+
+    // GET /api/v1/repos/{*repo}/wiki/pages
+    if let Some(repo_str) = trimmed
+        .strip_suffix("/wiki/pages")
+        .filter(|s| s.contains('/'))
+    {
+        let rp = RepoPath::parse(repo_str)?;
+        check_acl(&state, &principal, "repo:read", &rp)?;
+        let rec = state
+            .store
+            .get_repo_by_path(&rp)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+        if !rec.has_wiki {
+            return Err(VecoError::NotFound(format!("wiki disabled for {rp}")).into());
+        }
+        let wiki_dir = rp
+            .parent_repo()
+            .wiki_repo()
+            .bare_disk_path(&state.config.repos_dir);
+        let pages = wiki_list(&wiki_dir)?;
+        let last_commit = list_commits(&wiki_dir, None, 1, 0, None)
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .map(|c| {
+                json!({
+                    "sha": c.oid,
+                    "message": c.message,
+                    "author": { "name": c.author_name, "email": c.author_email, "date": c.authored_at },
+                    "committer": { "name": c.committer_name, "email": c.committer_email, "date": c.committed_at },
+                })
+            });
+        let domain = &state.config.domain;
+        let canonical = rp.canonical();
+        let out: Vec<Value> = pages
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "title": p.slug,
+                    "sub_url": p.slug,
+                    "html_url": format!("https://{domain}/{canonical}/wiki/{}", p.slug),
+                    "last_commit": last_commit,
+                })
+            })
+            .collect();
+        return Ok(paginated_json_response(out, &query));
+    }
+
+    // GET /api/v1/repos/{*repo}/wiki/page/{*page}
+    if let Some((repo_str, page_name)) =
+        split_compat_repo_subpath(&state.store, trimmed, "/wiki/page/")
+    {
+        let rp = RepoPath::parse(&repo_str)?;
+        check_acl(&state, &principal, "repo:read", &rp)?;
+        let rec = state
+            .store
+            .get_repo_by_path(&rp)?
+            .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
+        if !rec.has_wiki {
+            return Err(VecoError::NotFound(format!("wiki disabled for {rp}")).into());
+        }
+        let wiki_dir = rp
+            .parent_repo()
+            .wiki_repo()
+            .bare_disk_path(&state.config.repos_dir);
+        let content = wiki_get(&wiki_dir, &page_name)?;
+        let last_commit = list_commits(&wiki_dir, None, 1, 0, None)
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .map(|c| {
+                json!({
+                    "sha": c.oid,
+                    "message": c.message,
+                    "author": { "name": c.author_name, "email": c.author_email, "date": c.authored_at },
+                    "committer": { "name": c.committer_name, "email": c.committer_email, "date": c.committed_at },
+                })
+            });
+        return Ok(Json(json!({
+            "title": page_name,
+            "sub_url": page_name,
+            "html_url": format!("https://{}/{}/wiki/{}", state.config.domain, rp.canonical(), page_name),
+            "content_base64": BASE64_STANDARD.encode(content.as_bytes()),
+            "commit_count": 1,
+            "last_commit": last_commit,
+        }))
+        .into_response());
+    }
+
     // GET /api/v1/repos/{*repo}/contents (root tree)
     if let Some(repo_str) = trimmed
         .strip_suffix("/contents")
@@ -1185,7 +1371,7 @@ async fn repo_wildcard_get(
         check_acl(&state, &principal, "patch:read", &rp)?;
         let patch = CobStore::get_patch(&rp.bare_disk_path(&state.config.repos_dir), index)?;
         let out: Vec<Value> = patch.reviews.iter().map(to_compat_review).collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/pulls/{index}
@@ -1226,7 +1412,7 @@ async fn repo_wildcard_get(
             .iter()
             .map(|p| to_compat_pull(p, &state.config.domain, &canonical))
             .collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/branch_protections
@@ -1280,7 +1466,7 @@ async fn repo_wildcard_get(
                 })
             })
             .collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/branches/{*branch}
@@ -1330,7 +1516,7 @@ async fn repo_wildcard_get(
                 })
             })
             .collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/hooks
@@ -1342,7 +1528,7 @@ async fn repo_wildcard_get(
             .get_repo_by_path(&rp)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {rp}")))?;
         let out: Vec<Value> = rec.webhooks.iter().map(to_compat_hook).collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/keys
@@ -1362,7 +1548,7 @@ async fn repo_wildcard_get(
             )
             .map(|k| to_compat_key(&k))
             .collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/labels
@@ -1379,7 +1565,7 @@ async fn repo_wildcard_get(
             .enumerate()
             .map(|(i, l)| to_compat_label(l, i))
             .collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/milestones
@@ -1399,7 +1585,7 @@ async fn repo_wildcard_get(
             .enumerate()
             .map(|(i, m)| to_compat_milestone(m, i))
             .collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     if let Some((prefix, asset_name)) = trimmed.rsplit_once("/assets/")
@@ -1423,7 +1609,7 @@ async fn repo_wildcard_get(
         return Ok(Json(Value::Array(Vec::new())).into_response());
     }
 
-    // GET /api/v1/repos/{*repo}/commits/{ref}/status (combined commit status for `tea pulls <n>`)
+    // GET /api/v1/repos/{*repo}/commits/{ref}/status
     if let Some(prefix) = trimmed.strip_suffix("/status")
         && let Some((repo_str, ref_spec)) = prefix.rsplit_once("/commits/")
         && repo_str.contains('/')
@@ -1442,6 +1628,39 @@ async fn repo_wildcard_get(
         return Ok(
             list_commit_statuses_compat(&state, &principal, repo_str, ref_spec)?.into_response(),
         );
+    }
+
+    // GET /api/v1/repos/{*repo}/commits
+    if let Some(repo_str) = trimmed.strip_suffix("/commits").filter(|s| s.contains('/')) {
+        let rp = RepoPath::parse(repo_str)?;
+        check_acl(&state, &principal, "repo:read", &rp)?;
+        let bare = rp.bare_disk_path(&state.config.repos_dir);
+        let sha = query
+            .get("sha")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let path_filter = query
+            .get("path")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let page = query
+            .get("page")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let limit = query
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(30)
+            .clamp(1, 200);
+        let skip = (page - 1).saturating_mul(limit);
+        let commits = list_commits(&bare, sha, limit, skip, path_filter)?;
+        let canonical = rp.canonical();
+        let out: Vec<Value> = commits
+            .iter()
+            .map(|c| to_compat_commit(c, &state.config.domain, &canonical))
+            .collect();
+        return Ok(Json(Value::Array(out)).into_response());
     }
 
     if let Some((repo_str, ref_spec)) = trimmed.rsplit_once("/statuses/")
@@ -1495,7 +1714,7 @@ async fn repo_wildcard_get(
             .iter()
             .map(|r| to_compat_release(r, &state.config.domain, &canonical))
             .collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     if let Some(repo_str) = trimmed.strip_suffix("/tags").filter(|s| s.contains('/')) {
@@ -1513,7 +1732,7 @@ async fn repo_wildcard_get(
                 })
             })
             .collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/issues/{index}/reactions
@@ -1542,7 +1761,7 @@ async fn repo_wildcard_get(
                 }));
             }
         }
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/issues/{index}/comments
@@ -1561,7 +1780,7 @@ async fn repo_wildcard_get(
             CobStore::get_patch(&bare, index)?.comments
         };
         let out: Vec<Value> = comments.iter().map(to_compat_comment).collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/issues/{index}/timeline
@@ -1592,7 +1811,7 @@ async fn repo_wildcard_get(
                 })
             })
             .collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     // GET /api/v1/repos/{*repo}/issues/{index}
@@ -1684,7 +1903,7 @@ async fn repo_wildcard_get(
             .iter()
             .map(|i| to_compat_issue(i, &state.config.domain, &canonical))
             .collect();
-        return Ok(Json(Value::Array(out)).into_response());
+        return Ok(paginated_json_response(out, &query));
     }
 
     let rp = RepoPath::parse(trimmed)?;
