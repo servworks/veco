@@ -937,12 +937,23 @@ pub enum RadAction {
     Proposals {
         /// Repository path.
         repo: String,
-        /// Optional revision OID to act on.
-        #[arg(long)]
+        /// Optional revision OID to act on (requires `--action`).
+        #[arg(long, requires = "action")]
         revision: Option<String>,
-        /// Action (`accept`, `reject`, or `redact`).
-        #[arg(long)]
+        /// Action (`accept`, `reject`, or `redact`; requires `--revision`).
+        #[arg(long, requires = "revision")]
         action: Option<String>,
+    },
+    /// Update private peer DID allow-list for an opt-in private Radicle repository.
+    Allow {
+        /// Repository path.
+        repo: String,
+        /// Add a peer DID (`did:key:z6Mk...`).
+        #[arg(long)]
+        add: Option<String>,
+        /// Remove a peer DID (`did:key:z6Mk...`).
+        #[arg(long)]
+        remove: Option<String>,
     },
     /// Print the local Radicle node ID (`nid`).
     Nid,
@@ -2112,16 +2123,7 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             Ok(())
         }
         RadAction::Publish { repo, scope } => {
-            let parsed_scope = match scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                None => None,
-                Some("all") => Some(radicle::node::policy::Scope::All),
-                Some("followed") => Some(radicle::node::policy::Scope::Followed),
-                Some(other) => {
-                    return Err(VecoError::InvalidInput(format!(
-                        "invalid radicle scope '{other}' (expected 'followed' or 'all')"
-                    )));
-                }
-            };
+            let parsed_scope = crate::radicle::sync::parse_rad_scope(scope.as_deref())?;
             let rp = RepoPath::parse(&repo)?;
             let rec = rad.publish_with_scope(&rp, parsed_scope)?;
             if json {
@@ -2249,6 +2251,18 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             }
             Ok(())
         }
+        RadAction::Allow { repo, add, remove } => {
+            let rp = RepoPath::parse(&repo)?;
+            let allowed = rad.update_private_allow(&rp, add.as_deref(), remove.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&allowed)?);
+            } else {
+                for d in allowed {
+                    println!("{d}");
+                }
+            }
+            Ok(())
+        }
         RadAction::Nid => {
             let nid = rad.nid()?;
             if json {
@@ -2312,16 +2326,7 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             Ok(())
         }
         RadAction::Seed { rid, scope, fetch } => {
-            let parsed_scope = match scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                None => None,
-                Some("all") => Some(radicle::node::policy::Scope::All),
-                Some("followed") => Some(radicle::node::policy::Scope::Followed),
-                Some(other) => {
-                    return Err(VecoError::InvalidInput(format!(
-                        "invalid radicle scope '{other}' (expected 'followed' or 'all')"
-                    )));
-                }
-            };
+            let parsed_scope = crate::radicle::sync::parse_rad_scope(scope.as_deref())?;
             let (repo, fetch_report) = rad.seed_external(&rid, parsed_scope, fetch)?;
             if json {
                 println!(
@@ -2456,7 +2461,7 @@ pub fn handle_rad(cmd: RadCmd, cfg: &VecoConfig, store: &StateStore, json: bool)
             private,
         } => {
             let rp = RepoPath::parse(&target)?;
-            let rec = rad.import_external_rid(&rid, &rp, private, EventBus::default())?;
+            let rec = rad.import_external_rid(&rid, &rp, private, true, EventBus::default())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rec)?);
             } else {

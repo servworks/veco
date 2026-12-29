@@ -119,6 +119,7 @@ impl AppState {
         config.lfs.validate()?;
         config.webhooks.validate()?;
         config.backup.validate()?;
+        config.radicle.validate()?;
         let jwt = JwtEngine::from_config(config.auth.token.as_ref(), &config.state_dir)?;
         let auth = AuthService::new(store.clone());
         let external_auth = ExternalAuthAdapter::new(config.auth.clone(), store.clone());
@@ -458,13 +459,12 @@ async fn readyz_handler(State(state): State<AppState>) -> Response {
 
 async fn api_timeout_middleware(req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path();
-    if path.ends_with("/-/archive")
-        || (path.contains("/releases/") && path.ends_with("/assets"))
-        || path.starts_with("/rad/")
-    {
+    if path.ends_with("/-/archive") || (path.contains("/releases/") && path.ends_with("/assets")) {
         return next.run(req).await;
     }
-    let timeout_secs = if path.starts_with("/api/v1/veco/rad/connect")
+    let timeout_secs = if path.starts_with("/rad/") {
+        60
+    } else if path.starts_with("/api/v1/veco/rad/connect")
         || path.starts_with("/api/v1/veco/rad/seed")
         || path.starts_with("/api/v1/veco/rad/fetch")
         || path.ends_with("/-/rad/sync")

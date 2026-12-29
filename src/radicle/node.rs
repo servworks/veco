@@ -127,7 +127,7 @@ impl EmbeddedRadicleNode {
             }
         }
 
-        // Persist effective node config so external `rad` commands and `Profile::policies()` stay in sync.
+        // Persist effective node config to RAD_HOME/config.json.
         let mut persisted_cfg = profile.config.clone();
         persisted_cfg.node = node_cfg.clone();
         if let Err(err) = persisted_cfg.write(&profile.home.config()) {
@@ -444,16 +444,16 @@ pub fn parse_seed_repo_spec(
     Ok((rid, scope))
 }
 
-/// Parses a declarative follow spec (`z6Mk...` or `z6Mk...:alias`).
+/// Parses a declarative follow spec (`z6Mk...`, `did:key:z6Mk...`, or `<nid>:<alias>`).
 pub fn parse_follow_node_spec(raw: &str) -> Result<(NodeId, Option<Alias>)> {
     let trimmed = raw.trim();
-    let (nid_raw, alias_raw) = match trimmed.split_once(':') {
-        Some((nid, alias)) if !nid.eq_ignore_ascii_case("did") => (nid, Some(alias.trim())),
-        _ => (trimmed, None),
+    let without_did = trimmed.strip_prefix("did:key:").unwrap_or(trimmed);
+    let (nid_clean, alias_raw) = match without_did.split_once(':') {
+        Some((nid, alias)) => (nid.trim(), Some(alias.trim())),
+        None => (without_did, None),
     };
-    let nid_clean = nid_raw.strip_prefix("did:key:").unwrap_or(nid_raw);
     let nid = NodeId::from_str(nid_clean)
-        .map_err(|e| VecoError::InvalidInput(format!("invalid Radicle NodeId '{nid_raw}': {e}")))?;
+        .map_err(|e| VecoError::InvalidInput(format!("invalid Radicle NodeId '{trimmed}': {e}")))?;
     let alias =
         match alias_raw.filter(|s| !s.is_empty()) {
             Some(a) => Some(Alias::from_str(a).map_err(|e| {
@@ -469,7 +469,7 @@ fn apply_declarative_policies(cfg: &VecoConfig, handle: &mut NodeHandle) {
     let storage_dir = cfg.radicle.rad_home.join("storage");
     let over_cap = cfg.radicle.max_storage_mb.is_some_and(|max_mb| {
         let cap = max_mb.saturating_mul(1024 * 1024);
-        dir_size_bytes(&storage_dir) >= cap
+        crate::radicle::sync::dir_size_bytes(&storage_dir) >= cap
     });
     if over_cap {
         tracing::warn!(
@@ -510,20 +510,4 @@ fn apply_declarative_policies(cfg: &VecoConfig, handle: &mut NodeHandle) {
             }
         }
     }
-}
-
-fn dir_size_bytes(path: &std::path::Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.is_file() {
-        return meta.len();
-    }
-    if !meta.is_dir() {
-        return 0;
-    }
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    entries.flatten().map(|e| dir_size_bytes(&e.path())).sum()
 }

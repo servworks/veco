@@ -271,11 +271,95 @@ pub fn build_openapi_schema(domain: &str) -> Value {
         ),
         (
             "/api/v1/veco/rad/seeds",
-            json!({ "get": { "summary": "List configured Radicle seed nodes" } }),
+            json!({ "get": { "summary": "List configured Radicle seed nodes (admin)" } }),
         ),
         (
             "/api/v1/veco/rad/nid",
             json!({ "get": { "summary": "Get local Radicle node ID" } }),
+        ),
+        (
+            "/api/v1/veco/rad/sessions",
+            json!({ "get": { "summary": "List live Radicle peer sessions (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/connect",
+            json!({ "post": { "summary": "Connect the embedded Radicle node to a peer (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/disconnect",
+            json!({ "post": { "summary": "Disconnect a Radicle peer by NID (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/repos",
+            json!({ "get": { "summary": "List local and externally seeded Radicle repositories" } }),
+        ),
+        (
+            "/api/v1/veco/rad/repos/{rid}/seeds",
+            json!({ "get": { "summary": "List per-seed sync status for a Radicle RID" } }),
+        ),
+        (
+            "/api/v1/veco/rad/repos/{rid}/import",
+            json!({ "post": { "summary": "Import an externally seeded Radicle repository into a local Veco repo (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/routing",
+            json!({ "get": { "summary": "Query the Radicle node routing table" } }),
+        ),
+        (
+            "/api/v1/veco/rad/debug",
+            json!({ "get": { "summary": "Inspect embedded Radicle node runtime diagnostics (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/seed",
+            json!({ "post": { "summary": "Seed an external Radicle RID (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/seed/{rid}",
+            json!({ "delete": { "summary": "Unseed an external Radicle RID (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/fetch",
+            json!({ "post": { "summary": "Fetch a seeded Radicle RID from connected peers (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/following",
+            json!({ "get": { "summary": "List followed/blocked Radicle peers (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/follow",
+            json!({ "post": { "summary": "Follow a Radicle peer NID (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/follow/{nid}",
+            json!({ "delete": { "summary": "Unfollow a Radicle peer NID (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/block",
+            json!({ "post": { "summary": "Block a Radicle peer NID (admin)" } }),
+        ),
+        (
+            "/api/v1/veco/rad/inventory",
+            json!({ "post": { "summary": "Announce full Radicle node inventory to connected peers (admin)" } }),
+        ),
+        (
+            "/api/v1/radicle",
+            json!({ "get": { "summary": "radicle-httpd compatible root endpoint" } }),
+        ),
+        (
+            "/api/v1/node",
+            json!({ "get": { "summary": "radicle-httpd compatible node metadata" } }),
+        ),
+        (
+            "/api/v1/stats",
+            json!({ "get": { "summary": "radicle-httpd compatible seed repository stats" } }),
+        ),
+        (
+            "/api/v1/radicle/repos",
+            json!({ "get": { "summary": "radicle-httpd compatible seeded repository list" } }),
+        ),
+        (
+            "/api/v1/radicle/repos/{rid}",
+            json!({ "get": { "summary": "radicle-httpd compatible repository metadata" } }),
         ),
         (
             "/api/v1/veco/mirrors",
@@ -488,7 +572,7 @@ pub fn build_openapi_schema(domain: &str) -> Value {
                 },
                 "post": {
                     "summary": "Repository POST operations",
-                    "description": "file, branch, tag, release, release/edit, releases/links, wiki, deploy-keys, settings, template, mv, fork, sync-fork, star, watch, watch/preset, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, patches/stack, patches/reviewers, patches/resolve-thread, patches/review-file, patches/pending, patches/pending/submit, patches/pending/discard, patches/apply-suggestion, patches/resolve-conflicts, patches/auto-merge, patches/queue, patches/queue/process, patches/queue/dequeue, rad/publish, rad/unpublish, rad/sync, rad/delegates, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status, ci/runs/cancel, deployments, labels, milestones, issues/milestone, issues/pin, issues/lock, issues/comment/edit, issues/delete, issues/transfer, patches/edit, patches/label, patches/milestone, patches/lock, patches/comment/edit, patches/update-branch"
+                    "description": "file, branch, tag, release, release/edit, releases/links, wiki, deploy-keys, settings, template, mv, fork, sync-fork, star, watch, watch/preset, archive-toggle, trash, issues, issues/comment, issues/edit, issues/label, issues/assign, issues/state, patches, patches/comment, patches/update, patches/review, patches/merge, patches/state, patches/stack, patches/reviewers, patches/resolve-thread, patches/review-file, patches/pending, patches/pending/submit, patches/pending/discard, patches/apply-suggestion, patches/resolve-conflicts, patches/auto-merge, patches/queue, patches/queue/process, patches/queue/dequeue, rad/publish, rad/unpublish, rad/sync, rad/delegates, rad/threshold, rad/proposals, rad/allow, webhooks, webhooks/test, webhooks/replay, mirrors, mirrors/probe, mirrors/sync, ci/trigger, ci/status, ci/runs/cancel, deployments, labels, milestones, issues/milestone, issues/pin, issues/lock, issues/comment/edit, issues/delete, issues/transfer, patches/edit, patches/label, patches/milestone, patches/lock, patches/comment/edit, patches/update-branch"
                 },
                 "delete": {
                     "summary": "Repository DELETE operations",

@@ -242,16 +242,30 @@ pub fn run_doctor(cfg: &VecoConfig, store: &StateStore) -> Result<DoctorReport> 
                 match profile.storage.repository(rid) {
                     Ok(stored) => {
                         validated += 1;
-                        if let Ok(remote) = stored.remote(&profile.public_key)
-                            && let Ok(errs) = stored.validate_remote(&remote)
-                            && !errs.is_empty()
-                        {
-                            invalid_rad.push(format!(
-                                "{} ({}): {} validation errors",
-                                r.path,
-                                rid,
-                                errs.len()
-                            ));
+                        match stored.remote(&profile.public_key) {
+                            Ok(remote) => match stored.validate_remote(&remote) {
+                                Ok(errs) if !errs.is_empty() => {
+                                    invalid_rad.push(format!(
+                                        "{} ({}): {} validation errors",
+                                        r.path,
+                                        rid,
+                                        errs.len()
+                                    ));
+                                }
+                                Err(e) => {
+                                    invalid_rad.push(format!(
+                                        "{} ({}): validation failed: {e}",
+                                        r.path, rid
+                                    ));
+                                }
+                                Ok(_) => {}
+                            },
+                            Err(e) => {
+                                invalid_rad.push(format!(
+                                    "{} ({}): missing local remote: {e}",
+                                    r.path, rid
+                                ));
+                            }
                         }
                     }
                     Err(_) => missing_rad.push(format!("{} ({rid})", r.path)),
@@ -278,6 +292,18 @@ pub fn run_doctor(cfg: &VecoConfig, store: &StateStore) -> Result<DoctorReport> 
                 });
             }
         }
+        match Command::new("sqlite3").arg("--version").output() {
+            Ok(out) if out.status.success() => checks.push(DoctorCheck {
+                name: "sqlite3-binary".into(),
+                status: "ok".into(),
+                detail: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            }),
+            _ => checks.push(DoctorCheck {
+                name: "sqlite3-binary".into(),
+                status: "warn".into(),
+                detail: "sqlite3 CLI not found in PATH (online RAD_HOME SQLite snapshots require sqlite3)".into(),
+            }),
+        }
     }
 
     let ok = !checks.iter().any(|c| c.status == "fail");
@@ -292,34 +318,8 @@ pub fn run_gc(
 ) -> Result<Vec<MaintTaskResult>> {
     let mut results =
         run_git_maint_op(cfg, store, repo_filter, "gc", &["gc", "--auto", "--quiet"])?;
-    if repo_filter.is_none()
-        && cfg.radicle.enabled
-        && let Ok(profile) = crate::radicle::node::ensure_profile(cfg)
-    {
-        use radicle::storage::{ReadStorage as _, WriteStorage as _};
-        if let Ok(infos) = profile.storage.repositories() {
-            for info in infos {
-                let _ = profile.storage.clean(info.rid);
-                let repo_dir = profile.storage.path_of(&info.rid);
-                if repo_dir.exists() {
-                    let out = Command::new("git")
-                        .arg("--git-dir")
-                        .arg(&repo_dir)
-                        .args(["gc", "--auto", "--quiet"])
-                        .output()?;
-                    results.push(MaintTaskResult {
-                        repo_path: format!("radicle:{}", info.rid),
-                        operation: "gc".to_string(),
-                        ok: out.status.success(),
-                        detail: if out.status.success() {
-                            "ok".to_string()
-                        } else {
-                            String::from_utf8_lossy(&out.stderr).trim().to_string()
-                        },
-                    });
-                }
-            }
-        }
+    if repo_filter.is_none() {
+        run_radicle_git_maint_op(cfg, "gc", &["gc", "--auto", "--quiet"], &mut results)?;
     }
     Ok(results)
 }
@@ -337,35 +337,55 @@ pub fn run_fsck(
         "fsck",
         &["fsck", "--full", "--no-dangling"],
     )?;
-    if repo_filter.is_none()
-        && cfg.radicle.enabled
-        && let Ok(profile) = crate::radicle::node::ensure_profile(cfg)
-    {
-        use radicle::storage::ReadStorage as _;
-        if let Ok(infos) = profile.storage.repositories() {
-            for info in infos {
-                let repo_dir = profile.storage.path_of(&info.rid);
-                if repo_dir.exists() {
-                    let out = Command::new("git")
-                        .arg("--git-dir")
-                        .arg(&repo_dir)
-                        .args(["fsck", "--full", "--no-dangling"])
-                        .output()?;
-                    results.push(MaintTaskResult {
-                        repo_path: format!("radicle:{}", info.rid),
-                        operation: "fsck".to_string(),
-                        ok: out.status.success(),
-                        detail: if out.status.success() {
-                            "ok".to_string()
-                        } else {
-                            String::from_utf8_lossy(&out.stderr).trim().to_string()
-                        },
-                    });
-                }
-            }
-        }
+    if repo_filter.is_none() {
+        run_radicle_git_maint_op(
+            cfg,
+            "fsck",
+            &["fsck", "--full", "--no-dangling"],
+            &mut results,
+        )?;
     }
     Ok(results)
+}
+
+fn run_radicle_git_maint_op(
+    cfg: &VecoConfig,
+    op_name: &str,
+    git_args: &[&str],
+    results: &mut Vec<MaintTaskResult>,
+) -> Result<()> {
+    if !cfg.radicle.enabled {
+        return Ok(());
+    }
+    let Ok(profile) = crate::radicle::node::ensure_profile(cfg) else {
+        return Ok(());
+    };
+    use radicle::storage::ReadStorage as _;
+    let Ok(infos) = profile.storage.repositories() else {
+        return Ok(());
+    };
+    for info in infos {
+        let repo_dir = profile.storage.path_of(&info.rid);
+        if !repo_dir.exists() {
+            continue;
+        }
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(&repo_dir)
+            .args(git_args)
+            .output()?;
+        results.push(MaintTaskResult {
+            repo_path: format!("radicle:{}", info.rid),
+            operation: op_name.to_string(),
+            ok: out.status.success(),
+            detail: if out.status.success() {
+                "ok".to_string()
+            } else {
+                String::from_utf8_lossy(&out.stderr).trim().to_string()
+            },
+        });
+    }
+    Ok(())
 }
 
 /// Runs `git commit-graph write --reachable --changed-paths` on one or all repositories.
@@ -495,49 +515,60 @@ pub fn prune_trash(
     Ok(purged)
 }
 
-/// Creates and verifies a `.tar.gz` backup containing `state_dir`, `repos_dir`, and `RAD_HOME` (with SQLite online snapshots).
+/// Creates and verifies a `0600` `.tar.gz` backup containing `state_dir`, `repos_dir`, and `RAD_HOME`.
 pub fn create_verified_backup(cfg: &VecoConfig, output: &Path) -> Result<BackupReport> {
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }
 
     let sqlite_scratch = tempfile::tempdir()?;
+    let tmp_out = output.with_extension(format!("tar.gz.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let canonical_output = output
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .and_then(|p| output.file_name().map(|f| p.join(f)));
+    let backups_dir = fs::canonicalize(cfg.state_dir.join("backups")).ok();
+
     {
-        let file = fs::File::create(output)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp_out)?;
         let encoder = GzEncoder::new(file, Compression::default());
         let mut tar = tar::Builder::new(encoder);
+        tar.follow_symlinks(false);
+
+        let rad_home_canon = fs::canonicalize(&cfg.radicle.rad_home).ok();
+        let ctx = BackupWalkCtx {
+            sqlite_scratch: sqlite_scratch.path(),
+            rad_home: rad_home_canon.as_deref(),
+            backups_dir: backups_dir.as_deref(),
+            output_path: canonical_output.as_deref(),
+            tmp_out_path: fs::canonicalize(&tmp_out).ok(),
+            has_sqlite3: sqlite3_available(),
+        };
 
         if cfg.state_dir.exists() {
-            append_dir_filtered(
-                &mut tar,
-                &cfg.state_dir,
-                Path::new("state"),
-                sqlite_scratch.path(),
-            )?;
+            append_dir_filtered(&mut tar, &cfg.state_dir, Path::new("state"), &ctx)?;
         }
         if cfg.repos_dir.exists() {
-            append_dir_filtered(
-                &mut tar,
-                &cfg.repos_dir,
-                Path::new("repos"),
-                sqlite_scratch.path(),
-            )?;
+            append_dir_filtered(&mut tar, &cfg.repos_dir, Path::new("repos"), &ctx)?;
         }
         if cfg.radicle.enabled
             && cfg.radicle.rad_home.exists()
             && !cfg.radicle.rad_home.starts_with(&cfg.state_dir)
         {
-            append_dir_filtered(
-                &mut tar,
-                &cfg.radicle.rad_home,
-                Path::new("radicle"),
-                sqlite_scratch.path(),
-            )?;
+            append_dir_filtered(&mut tar, &cfg.radicle.rad_home, Path::new("radicle"), &ctx)?;
         }
 
         let encoder = tar.into_inner()?;
         encoder.finish()?;
     }
+    fs::rename(&tmp_out, output)?;
 
     // Verify archive integrity by streaming through GzDecoder + tar::Archive and computing SHA-256.
     let mut file = fs::File::open(output)?;
@@ -686,53 +717,133 @@ pub fn spawn_scheduler(cfg: VecoConfig, store: StateStore) -> tokio::task::JoinH
     })
 }
 
+struct BackupWalkCtx<'a> {
+    sqlite_scratch: &'a Path,
+    rad_home: Option<&'a Path>,
+    backups_dir: Option<&'a Path>,
+    output_path: Option<&'a Path>,
+    tmp_out_path: Option<PathBuf>,
+    has_sqlite3: bool,
+}
+
+const RADICLE_SQLITE_ALLOWLIST: &[&str] = &[
+    "node/radicle.db",
+    "node/node.db",
+    "node/policies.db",
+    "node/notifications.db",
+    "cobs/cache.db",
+];
+
+fn is_allowlisted_radicle_sqlite(path: &Path, rad_home: Option<&Path>) -> bool {
+    let Some(rh) = rad_home else {
+        return false;
+    };
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(rel) = canon.strip_prefix(rh) else {
+        return false;
+    };
+    let rel_str = rel.to_string_lossy();
+    RADICLE_SQLITE_ALLOWLIST
+        .iter()
+        .any(|allowed| *allowed == rel_str)
+}
+
 fn append_dir_filtered<W: std::io::Write>(
     tar: &mut tar::Builder<W>,
     src_dir: &Path,
     archive_prefix: &Path,
-    sqlite_scratch: &Path,
+    ctx: &BackupWalkCtx<'_>,
 ) -> Result<()> {
     for entry in fs::read_dir(src_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        // Skip transient lock files, Unix sockets, SQLite WAL/SHM sidecars, and mirror scratch work repos.
         if name_str == ".locks"
             || name_str.ends_with(".sock")
-            || name_str.ends_with(".db-wal")
-            || name_str.ends_with(".db-shm")
+            || name_str.contains(".tmp.")
+            || name_str.ends_with(".tmp")
         {
             continue;
         }
         let path = entry.path();
+        if let Ok(canon) = fs::canonicalize(&path)
+            && (ctx.backups_dir.is_some_and(|b| canon == b)
+                || ctx.output_path.is_some_and(|o| canon == o)
+                || ctx.tmp_out_path.as_deref().is_some_and(|t| canon == t))
+        {
+            continue;
+        }
         let rel = archive_prefix.join(&name);
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
         if meta.is_dir() {
             if path.ends_with(Path::new("mirror/work")) {
                 continue;
             }
-            tar.append_dir(&rel, &path)?;
-            append_dir_filtered(tar, &path, &rel, sqlite_scratch)?;
-        } else if meta.is_file() {
-            if name_str.ends_with(".db")
-                && let Some(snap) = snapshot_sqlite_db(&path, sqlite_scratch)
-            {
-                tar.append_path_with_name(&snap, &rel)?;
-                let _ = fs::remove_file(&snap);
-                continue;
+            if let Err(e) = tar.append_dir(&rel, &path) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(e.into());
             }
-            tar.append_path_with_name(&path, &rel)?;
+            append_dir_filtered(tar, &path, &rel, ctx)?;
+        } else if meta.is_file() {
+            if is_allowlisted_radicle_sqlite(&path, ctx.rad_home) {
+                if ctx.has_sqlite3 {
+                    if let Some(snap) = snapshot_sqlite_db(&path, ctx.sqlite_scratch) {
+                        tar.append_path_with_name(&snap, &rel)?;
+                        let _ = fs::remove_file(&snap);
+                        continue;
+                    }
+                    tracing::warn!(
+                        db = %path.display(),
+                        "sqlite3 VACUUM INTO failed; archiving raw db alongside WAL"
+                    );
+                }
+            } else if (name_str.ends_with(".db-wal") || name_str.ends_with(".db-shm"))
+                && ctx.has_sqlite3
+            {
+                let base_name = name_str
+                    .strip_suffix("-wal")
+                    .or_else(|| name_str.strip_suffix("-shm"))
+                    .unwrap_or(&name_str);
+                let parent_db = path.with_file_name(base_name);
+                if is_allowlisted_radicle_sqlite(&parent_db, ctx.rad_home) {
+                    continue;
+                }
+            }
+            if let Err(e) = tar.append_path_with_name(&path, &rel) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(e.into());
+            }
         }
     }
     Ok(())
+}
+
+fn sqlite3_available() -> bool {
+    Command::new("sqlite3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 fn snapshot_sqlite_db(db_path: &Path, scratch_dir: &Path) -> Option<PathBuf> {
     let fname = db_path.file_name()?.to_string_lossy();
     let dst = scratch_dir.join(format!("snap-{}-{fname}", uuid::Uuid::new_v4().simple()));
     let escaped = dst.to_string_lossy().replace('\'', "''");
-    let sql = format!("VACUUM INTO '{escaped}';");
+    let sql = format!("PRAGMA busy_timeout=10000; VACUUM INTO '{escaped}';");
     let out = Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 10000")
+        .arg("--")
         .arg(db_path)
         .arg(&sql)
         .output()
@@ -746,21 +857,7 @@ fn snapshot_sqlite_db(db_path: &Path, scratch_dir: &Path) -> Option<PathBuf> {
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    let mut sum = 0u64;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.is_dir() {
-                sum += dir_size_bytes(&p);
-            } else if meta.is_file() {
-                sum += meta.len();
-            }
-        }
-    }
-    sum
+    crate::radicle::sync::dir_size_bytes(path)
 }
 
 #[cfg(test)]

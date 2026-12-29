@@ -523,6 +523,11 @@ impl RepoManager {
             .get_repo_by_path(&parent)?
             .ok_or_else(|| VecoError::NotFound(format!("repository not found: {parent}")))?;
 
+        if rec.radicle.published || rec.rid.is_some() || rec.radicle.rid.is_some() {
+            let rad = crate::radicle::RadicleEngine::new(self.config.clone(), self.store.clone());
+            let _ = rad.unpublish(&parent);
+        }
+
         let now = Utc::now();
         let ts = now.format("%Y%m%dT%H%M%SZ");
         let slug = parent.canonical().replace('/', "_");

@@ -1797,7 +1797,7 @@ pub fn radicle_availability(
         });
     }
 
-    if rec.private {
+    if rec.private && !(cfg.radicle.allow_private_publish && rec.radicle.private_federation) {
         return Ok(RadicleAvailabilityReport {
             status: IntegrationStatus::NoEvidence,
             detail: "private repository is local-only and never published to Radicle P2P"

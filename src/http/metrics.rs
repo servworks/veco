@@ -114,33 +114,33 @@ pub async fn metrics_handler(
         .filter(|m| m.state == MirrorSyncState::Diverged)
         .count();
     let trash_count = state.store.list_trash().map(|v| v.len()).unwrap_or(0);
-    let rad_online = u8::from(state.radicle.node_online());
-    let rad_status = if state.config.radicle.enabled {
+    let rad_summary = if state.config.radicle.enabled {
         let rad = state.radicle.clone();
-        tokio::task::spawn_blocking(move || rad.status(None))
+        tokio::task::spawn_blocking(move || rad.metrics_summary())
             .await
             .ok()
-            .and_then(std::result::Result::ok)
     } else {
         None
     };
     let (
+        rad_online,
         rad_in_peers,
         rad_out_peers,
         rad_local_seeded,
         rad_ext_seeded,
         rad_storage_bytes,
         rad_routing_entries,
-    ) = match rad_status {
+    ) = match rad_summary {
         Some(s) => (
+            u8::from(s.node_online),
             s.inbound_peers,
             s.outbound_peers,
-            s.seeded_repos.saturating_sub(s.external_seeded_repos),
+            s.local_seeded_repos,
             s.external_seeded_repos,
             s.storage_bytes,
             s.routing_entries,
         ),
-        None => (0, 0, 0, 0, 0, 0),
+        None => (0, 0, 0, 0, 0, 0, 0),
     };
 
     let m = &state.metrics;

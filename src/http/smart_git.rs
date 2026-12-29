@@ -873,8 +873,35 @@ async fn handle_radicle_smart_git(
     };
     let is_admin = ctx.principal.is_admin();
     let is_anon = matches!(ctx.principal, Principal::Anonymous);
-    if is_anon && !state.config.radicle.web.public_read {
-        return unauthorized_challenge();
+    if !state.config.radicle.web.public_read {
+        if is_anon {
+            return unauthorized_challenge();
+        }
+        let restricted = matches!(ctx.principal, Principal::DeployKey { .. })
+            || matches!(
+                ctx.principal,
+                Principal::User {
+                    repo_grants: Some(_),
+                    ..
+                }
+            );
+        if restricted && !is_admin {
+            return (StatusCode::FORBIDDEN, "node-wide radicle read denied").into_response();
+        }
+    }
+
+    if endpoint == "git-upload-pack"
+        && let Some(len) = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+        && len > MAX_UPLOAD_PACK_BODY_BYTES
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "git-upload-pack request body exceeds limit",
+        )
+            .into_response();
     }
 
     let cfg = state.config.clone();
@@ -904,10 +931,7 @@ async fn handle_radicle_smart_git(
     };
 
     if !is_public && !is_admin {
-        if is_anon {
-            return unauthorized_challenge();
-        }
-        return (StatusCode::FORBIDDEN, "private radicle repository").into_response();
+        return (StatusCode::NOT_FOUND, "radicle repo not found").into_response();
     }
 
     let git_protocol = headers

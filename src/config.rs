@@ -641,6 +641,70 @@ impl RadicleConfig {
                 "radicle.limits.fetch_concurrency must be >= 1".into(),
             ));
         }
+        if let Some(0) = self.limits.max_inbound {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.max_inbound must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.max_outbound {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.max_outbound must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.routing_max_size {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.routing_max_size must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.gossip_max_age_secs {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.gossip_max_age_secs must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.max_open_files {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.max_open_files must be >= 1".into(),
+            ));
+        }
+        if let Some(0) = self.limits.routing_max_age_secs {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.routing_max_age_secs must be >= 1".into(),
+            ));
+        }
+        if let Some(fill) = self.limits.rate_inbound_fill
+            && (!fill.is_finite() || fill <= 0.0)
+        {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.rate_inbound_fill must be a finite positive number".into(),
+            ));
+        }
+        if let Some(0) = self.limits.rate_inbound_cap {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.rate_inbound_cap must be >= 1".into(),
+            ));
+        }
+        if let Some(fill) = self.limits.rate_outbound_fill
+            && (!fill.is_finite() || fill <= 0.0)
+        {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.rate_outbound_fill must be a finite positive number".into(),
+            ));
+        }
+        if let Some(0) = self.limits.rate_outbound_cap {
+            return Err(crate::error::VecoError::InvalidInput(
+                "radicle.limits.rate_outbound_cap must be >= 1".into(),
+            ));
+        }
+        if let Some(ref ua) = self.user_agent
+            && !ua.trim().is_empty()
+        {
+            ua.trim().parse::<radicle::node::UserAgent>().map_err(|e| {
+                crate::error::VecoError::InvalidInput(format!(
+                    "invalid radicle.user_agent '{}': {e}",
+                    ua.trim()
+                ))
+            })?;
+        }
         if let Some(0) = self.max_storage_mb {
             return Err(crate::error::VecoError::InvalidInput(
                 "radicle.max_storage_mb must be >= 1".into(),

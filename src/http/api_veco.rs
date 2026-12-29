@@ -295,9 +295,28 @@ async fn sse_events(
             return None;
         }
 
-        if let VecoEvent::Radicle { ref rid, .. } = ev {
-            if matches!(principal, Principal::Anonymous) && !state.config.radicle.web.public_read {
+        if let VecoEvent::Radicle {
+            kind: ref rad_kind,
+            ref rid,
+            ..
+        } = ev
+        {
+            let public_allowed = state.config.radicle.enabled
+                && state.config.radicle.web.enabled
+                && state.config.radicle.web.public_read;
+            if matches!(principal, Principal::Anonymous) && !public_allowed {
                 return None;
+            }
+            if !principal.is_admin() {
+                if matches!(rad_kind.as_str(), "peer_connected" | "peer_disconnected") {
+                    return None;
+                }
+                if let Some(rid_str) = rid.as_deref()
+                    && let Ok(parsed_rid) = std::str::FromStr::from_str(rid_str)
+                    && !state.radicle.is_rid_public(parsed_rid)
+                {
+                    return None;
+                }
             }
             if let Some(ref rf) = repo_filter
                 && !rid
@@ -2000,21 +2019,49 @@ async fn activity_heatmap(
     Ok(Json(serde_json::to_value(heatmap)?))
 }
 
+fn ensure_radicle_read_access(
+    state: &AppState,
+    headers: &HeaderMap,
+    via_unix: bool,
+    peer_ip: Option<IpAddr>,
+) -> Result<Principal> {
+    let caller = extract_principal_with_peer(headers, via_unix, peer_ip, state)?;
+    let public_allowed = state.config.radicle.enabled
+        && state.config.radicle.web.enabled
+        && state.config.radicle.web.public_read;
+    if !public_allowed {
+        match &caller {
+            Principal::Anonymous => {
+                return Err(VecoError::Unauthorized("authentication required".into()));
+            }
+            Principal::DeployKey { .. }
+            | Principal::User {
+                repo_grants: Some(_),
+                ..
+            } => {
+                return Err(VecoError::Forbidden(
+                    "scoped tokens cannot access node-wide radicle endpoints".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(caller)
+}
+
 async fn rad_status(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) && !state.config.radicle.web.public_read {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
-    }
+    let caller = ensure_radicle_read_access(&state, &headers, via_unix.0, peer_ip.0)?;
+    let is_admin = caller.is_admin();
     let rad = state.radicle.clone();
-    let status = tokio::task::spawn_blocking(move || rad.status(None))
+    let status = tokio::task::spawn_blocking(move || rad.status_for_caller(None, is_admin))
         .await
         .map_err(|e| VecoError::Internal(format!("radicle status join error: {e}")))??;
-    if caller.is_admin() {
+    if is_admin {
         Ok(Json(serde_json::to_value(status)?))
     } else {
         Ok(Json(json!({
@@ -2053,29 +2100,9 @@ fn require_radicle_node_admin(
     if p.is_admin() {
         return Ok(p);
     }
-    if let Principal::User {
-        token_scopes: Some(ref scopes),
-        repo_grants: None,
-        ..
-    } = p
-        && scopes.contains(&TokenScope::RadicleAdmin)
-    {
-        return Ok(p);
-    }
     Err(VecoError::Forbidden(
-        "radicle node administration requires admin or radicle:admin scope".into(),
+        "radicle node administration requires administrator privileges".into(),
     ))
-}
-
-fn parse_rad_scope(raw: Option<&str>) -> Result<Option<radicle::node::policy::Scope>> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Ok(None),
-        Some("all") => Ok(Some(radicle::node::policy::Scope::All)),
-        Some("followed") => Ok(Some(radicle::node::policy::Scope::Followed)),
-        Some(other) => Err(VecoError::InvalidInput(format!(
-            "invalid radicle scope '{other}' (expected 'followed' or 'all')"
-        ))),
-    }
 }
 
 async fn rad_sessions(
@@ -2084,10 +2111,7 @@ async fn rad_sessions(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
-    }
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
     let rad = state.radicle.clone();
     let sessions = tokio::task::spawn_blocking(move || rad.list_sessions())
         .await
@@ -2157,10 +2181,7 @@ async fn rad_repos(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) && !state.config.radicle.web.public_read {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
-    }
+    let caller = ensure_radicle_read_access(&state, &headers, via_unix.0, peer_ip.0)?;
     let is_admin = caller.is_admin();
     let rad = state.radicle.clone();
     let mut repos = tokio::task::spawn_blocking(move || rad.list_seeded_repos())
@@ -2189,7 +2210,7 @@ async fn rad_seed_external(
     Json(req): Json<RadSeedReq>,
 ) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
     let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
-    let scope = parse_rad_scope(req.scope.as_deref())?;
+    let scope = crate::radicle::sync::parse_rad_scope(req.scope.as_deref())?;
     let rad = state.radicle.clone();
     let rid = req.rid;
     let fetch = req.fetch;
@@ -2249,10 +2270,7 @@ async fn rad_following(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
-    }
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
     let rad = state.radicle.clone();
     let list = tokio::task::spawn_blocking(move || rad.list_followed_peers())
         .await
@@ -2339,10 +2357,7 @@ async fn rad_seeds(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
-    }
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
     Ok(Json(serde_json::to_value(
         &state.config.radicle.default_seeds,
     )?))
@@ -2354,11 +2369,12 @@ async fn rad_nid(
     Extension(peer_ip): Extension<PeerIp>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) && !state.config.radicle.web.public_read {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
-    }
-    Ok(Json(json!({ "nid": state.radicle.nid()? })))
+    let _ = ensure_radicle_read_access(&state, &headers, via_unix.0, peer_ip.0)?;
+    let rad = state.radicle.clone();
+    let nid = tokio::task::spawn_blocking(move || rad.nid())
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle nid join error: {e}")))??;
+    Ok(Json(json!({ "nid": nid })))
 }
 
 async fn rad_repo_seeds(
@@ -2368,12 +2384,10 @@ async fn rad_repo_seeds(
     headers: HeaderMap,
     Path(rid): Path<String>,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) && !state.config.radicle.web.public_read {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
-    }
+    let caller = ensure_radicle_read_access(&state, &headers, via_unix.0, peer_ip.0)?;
+    let is_admin = caller.is_admin();
     let rad = state.radicle.clone();
-    let seeds = tokio::task::spawn_blocking(move || rad.repo_seeds(&rid))
+    let seeds = tokio::task::spawn_blocking(move || rad.repo_seeds_for(&rid, is_admin))
         .await
         .map_err(|e| VecoError::Internal(format!("radicle repo_seeds join error: {e}")))??;
     Ok(Json(serde_json::to_value(seeds)?))
@@ -2396,14 +2410,12 @@ async fn rad_routing(
     headers: HeaderMap,
     Query(q): Query<RadRoutingQuery>,
 ) -> std::result::Result<Json<Value>, ApiError> {
-    let caller = extract_principal_with_peer(&headers, via_unix.0, peer_ip.0, &state)?;
-    if matches!(caller, Principal::Anonymous) && !state.config.radicle.web.public_read {
-        return Err(VecoError::Unauthorized("authentication required".into()).into());
-    }
+    let caller = ensure_radicle_read_access(&state, &headers, via_unix.0, peer_ip.0)?;
+    let is_admin = caller.is_admin();
     let rad = state.radicle.clone();
     let limit = q.limit.unwrap_or(100);
     let entries = tokio::task::spawn_blocking(move || {
-        rad.routing_table(q.rid.as_deref(), q.nid.as_deref(), limit)
+        rad.routing_table_for(q.rid.as_deref(), q.nid.as_deref(), limit, is_admin)
     })
     .await
     .map_err(|e| VecoError::Internal(format!("radicle routing join error: {e}")))??;
@@ -2439,13 +2451,15 @@ async fn rad_import_external(
     Path(rid): Path<String>,
     Json(req): Json<RadImportReq>,
 ) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
-    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let caller = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
     let target_rp = RepoPath::parse(&req.target_path)?;
+    authorize(&state, &caller, "repo:create", &target_rp, None)?;
     let rad = state.radicle.clone();
     let bus = state.bus.clone();
     let private = req.private;
+    let allow_private = caller.is_admin();
     let rec = tokio::task::spawn_blocking(move || {
-        rad.import_external_rid(&rid, &target_rp, private, bus)
+        rad.import_external_rid(&rid, &target_rp, private, allow_private, bus)
     })
     .await
     .map_err(|e| VecoError::Internal(format!("radicle import join error: {e}")))??;
@@ -3065,7 +3079,18 @@ async fn repo_ops_get(
                     .ok_or_else(|| VecoError::InvalidInput("missing ?id=<patch>".into()))?;
             Ok(Json(CobStore::check_mergeable(&bare, id)?).into_response())
         }
-        "rad" => Ok(Json(state.radicle.status(Some(&rp))?).into_response()),
+        "rad" => {
+            let rad = state.radicle.clone();
+            let rp_c = rp.clone();
+            let is_admin = principal.is_admin();
+            let st =
+                tokio::task::spawn_blocking(move || rad.status_for_caller(Some(&rp_c), is_admin))
+                    .await
+                    .map_err(|e| {
+                        VecoError::Internal(format!("radicle status join error: {e}"))
+                    })??;
+            Ok(Json(st).into_response())
+        }
         "mirrors" => {
             authorize(&state, &principal, "mirror:admin", &rp, None)?;
             let eng = crate::mirror::MirrorEngine::new(state.config.clone(), state.store.clone());
@@ -3999,10 +4024,17 @@ async fn repo_ops_post(
                     .into());
                 }
             }
-            if body.get("private").and_then(Value::as_bool) == Some(true)
+            if !rec.private
+                && body.get("private").and_then(Value::as_bool) == Some(true)
                 && (rec.radicle.published || rec.radicle.rid.is_some() || rec.rid.is_some())
             {
-                let _ = state.radicle.unpublish(&rp);
+                let rad = state.radicle.clone();
+                let rp_unpub = rp.clone();
+                tokio::task::spawn_blocking(move || rad.unpublish(&rp_unpub))
+                    .await
+                    .map_err(|e| {
+                        VecoError::Internal(format!("radicle unpublish join error: {e}"))
+                    })??;
             }
             let updated = state.store.update_repo(rec.uuid, |r| {
                 if let Some(desc) = body.get("description").and_then(Value::as_str) {
@@ -4028,7 +4060,9 @@ async fn repo_ops_post(
                 Ok(())
             })?;
             if updated.radicle.published
-                && !updated.private
+                && (!updated.private
+                    || (state.config.radicle.allow_private_publish
+                        && updated.radicle.private_federation))
                 && (body.get("description").is_some() || new_default_branch.is_some())
             {
                 let rad = state.radicle.clone();
@@ -4112,7 +4146,8 @@ async fn repo_ops_post(
         }
         "rad/publish" => {
             authorize(&state, &principal, "radicle:admin", &rp, None)?;
-            let scope = parse_rad_scope(body.get("scope").and_then(Value::as_str))?;
+            let scope =
+                crate::radicle::sync::parse_rad_scope(body.get("scope").and_then(Value::as_str))?;
             let rad = state.radicle.clone();
             let rp_c = rp.clone();
             let rec = tokio::task::spawn_blocking(move || rad.publish_with_scope(&rp_c, scope))
@@ -4131,7 +4166,8 @@ async fn repo_ops_post(
         }
         "rad/sync" => {
             authorize(&state, &principal, "radicle:admin", &rp, None)?;
-            let scope = parse_rad_scope(body.get("scope").and_then(Value::as_str))?;
+            let scope =
+                crate::radicle::sync::parse_rad_scope(body.get("scope").and_then(Value::as_str))?;
             let confirm = body
                 .get("confirm")
                 .and_then(Value::as_bool)

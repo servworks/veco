@@ -1678,8 +1678,11 @@ impl RemoteClient {
             RadAction::Seeds => self.get_json("/api/v1/veco/rad/seeds").await,
             RadAction::RepoSeeds { target } => {
                 if target.starts_with("rad:z") {
-                    self.get_json(&format!("/api/v1/veco/rad/repos/{target}/seeds"))
-                        .await
+                    self.get_json(&format!(
+                        "/api/v1/veco/rad/repos/{}/seeds",
+                        url_encode(target)
+                    ))
+                    .await
                 } else {
                     self.get_json(&format!("/api/v1/veco/repo/{target}/-/rad/seeds"))
                         .await
@@ -1716,6 +1719,13 @@ impl RemoteClient {
                         .await
                 }
             }
+            RadAction::Allow { repo, add, remove } => {
+                self.post_json(
+                    &format!("/api/v1/veco/repo/{repo}/-/rad/allow"),
+                    &json!({ "add": add, "remove": remove }),
+                )
+                .await
+            }
             RadAction::Peers => self.get_json("/api/v1/veco/rad/sessions").await,
             RadAction::Connect { addr, persistent } => {
                 self.post_json(
@@ -1737,7 +1747,7 @@ impl RemoteClient {
                 .await
             }
             RadAction::Unseed { rid } => {
-                self.delete_json(&format!("/api/v1/veco/rad/seed/{rid}"))
+                self.delete_json(&format!("/api/v1/veco/rad/seed/{}", url_encode(rid)))
                     .await
             }
             RadAction::Fetch { rid, from } => {
@@ -1756,7 +1766,7 @@ impl RemoteClient {
                 .await
             }
             RadAction::Unfollow { nid } => {
-                self.delete_json(&format!("/api/v1/veco/rad/follow/{nid}"))
+                self.delete_json(&format!("/api/v1/veco/rad/follow/{}", url_encode(nid)))
                     .await
             }
             RadAction::Block { nid } => {
@@ -1770,10 +1780,10 @@ impl RemoteClient {
             RadAction::Routing { rid, nid, limit } => {
                 let mut qs = vec![format!("limit={limit}")];
                 if let Some(r) = rid {
-                    qs.push(format!("rid={r}"));
+                    qs.push(format!("rid={}", url_encode(r)));
                 }
                 if let Some(n) = nid {
-                    qs.push(format!("nid={n}"));
+                    qs.push(format!("nid={}", url_encode(n)));
                 }
                 self.get_json(&format!("/api/v1/veco/rad/routing?{}", qs.join("&")))
                     .await
@@ -1785,7 +1795,7 @@ impl RemoteClient {
                 private,
             } => {
                 self.post_json(
-                    &format!("/api/v1/veco/rad/repos/{rid}/import"),
+                    &format!("/api/v1/veco/rad/repos/{}/import", url_encode(rid)),
                     &json!({ "target_path": target, "private": private }),
                 )
                 .await

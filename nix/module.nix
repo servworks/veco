@@ -133,6 +133,18 @@ let
           }
           // lib.optionalAttrs (cfg.radicle.limits.routingMaxAgeSecs != null) {
             routing_max_age_secs = cfg.radicle.limits.routingMaxAgeSecs;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.rateInboundFill != null) {
+            rate_inbound_fill = cfg.radicle.limits.rateInboundFill;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.rateInboundCap != null) {
+            rate_inbound_cap = cfg.radicle.limits.rateInboundCap;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.rateOutboundFill != null) {
+            rate_outbound_fill = cfg.radicle.limits.rateOutboundFill;
+          }
+          // lib.optionalAttrs (cfg.radicle.limits.rateOutboundCap != null) {
+            rate_outbound_cap = cfg.radicle.limits.rateOutboundCap;
           };
         web = {
           enabled = cfg.radicle.web.enable;
@@ -156,6 +168,8 @@ let
         workers = cfg.radicle.workers;
       } // lib.optionalAttrs (cfg.radicle.maxStorageMb != null) {
         max_storage_mb = cfg.radicle.maxStorageMb;
+      } // lib.optionalAttrs (cfg.radicle.userAgent != null) {
+        user_agent = cfg.radicle.userAgent;
       };
 
       mirror = {
@@ -678,6 +692,32 @@ in
           default = null;
           description = "Maximum routing table entry age in seconds before pruning.";
         };
+        rateInboundFill = lib.mkOption {
+          type = lib.types.nullOr lib.types.float;
+          default = null;
+          description = "Inbound peer rate limiter fill rate (tokens/sec).";
+        };
+        rateInboundCap = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Inbound peer rate limiter burst capacity.";
+        };
+        rateOutboundFill = lib.mkOption {
+          type = lib.types.nullOr lib.types.float;
+          default = null;
+          description = "Outbound peer rate limiter fill rate (tokens/sec).";
+        };
+        rateOutboundCap = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Outbound peer rate limiter burst capacity.";
+        };
+      };
+
+      userAgent = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Radicle user-agent advertised to peers (e.g. /veco:0.6.0/).";
       };
 
       web = {
@@ -991,6 +1031,14 @@ in
         ];
         message = "services.veco secret file paths (*SecretFile, passphraseFile, sshKeyFile, environmentFile) must be absolute runtime paths outside /nix/store/.";
       }
+      {
+        assertion = cfg.radicle.onion.mode != "proxy" || cfg.radicle.onion.address != null;
+        message = "services.veco.radicle.onion.address must be set when services.veco.radicle.onion.mode = \"proxy\".";
+      }
+      {
+        assertion = cfg.radicle.i2p.mode != "proxy" || cfg.radicle.i2p.address != null;
+        message = "services.veco.radicle.i2p.address must be set when services.veco.radicle.i2p.mode = \"proxy\".";
+      }
     ];
 
     users.users.${cfg.user} = {
@@ -1045,6 +1093,7 @@ in
       path = [
         pkgs.git
         pkgs.coreutils
+        pkgs.sqlite
       ];
 
       environment = {
