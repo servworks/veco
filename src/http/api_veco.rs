@@ -162,6 +162,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/veco/rad/seed", post(rad_seed_external))
         .route("/api/v1/veco/rad/seed/{rid}", delete(rad_unseed_external))
         .route("/api/v1/veco/rad/fetch", post(rad_fetch_rid))
+        .route("/api/v1/veco/rad/reconcile", post(rad_reconcile))
         .route("/api/v1/veco/rad/following", get(rad_following))
         .route("/api/v1/veco/rad/follow", post(rad_follow_peer))
         .route("/api/v1/veco/rad/follow/{nid}", delete(rad_unfollow_peer))
@@ -2317,6 +2318,28 @@ async fn rad_fetch_rid(
     let report = tokio::task::spawn_blocking(move || rad.fetch_rid(&rid, from.as_deref()))
         .await
         .map_err(|e| VecoError::Internal(format!("radicle fetch join error: {e}")))??;
+    Ok(Json(serde_json::to_value(report)?))
+}
+
+#[derive(Deserialize, Default)]
+struct RadReconcileReq {
+    #[serde(default)]
+    reinit_missing: bool,
+}
+
+async fn rad_reconcile(
+    State(state): State<AppState>,
+    Extension(via_unix): Extension<ViaUnixSocket>,
+    Extension(peer_ip): Extension<PeerIp>,
+    headers: HeaderMap,
+    body: Option<Json<RadReconcileReq>>,
+) -> std::result::Result<Json<Value>, ApiError> {
+    let _ = require_radicle_node_admin(&state, &headers, via_unix.0, peer_ip.0)?;
+    let reinit_missing = body.map(|b| b.0.reinit_missing).unwrap_or(false);
+    let rad = state.radicle.clone();
+    let report = tokio::task::spawn_blocking(move || rad.reconcile_published_repos(reinit_missing))
+        .await
+        .map_err(|e| VecoError::Internal(format!("radicle reconcile join error: {e}")))??;
     Ok(Json(serde_json::to_value(report)?))
 }
 

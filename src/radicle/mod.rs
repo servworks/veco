@@ -13,8 +13,8 @@ pub use cob::{
 pub use node::EmbeddedRadicleNode;
 pub use sync::{
     RadicleEngine, RadicleFetchReport, RadicleFollowEntry, RadicleIdentityProposal,
-    RadiclePeerSession, RadicleRepoSeedStatus, RadicleRepoStatus, RadicleRoutingEntry,
-    RadicleSeededRepo, RadicleStatus, RadicleSyncReport,
+    RadiclePeerSession, RadicleReconcileItem, RadicleReconcileReport, RadicleRepoSeedStatus,
+    RadicleRepoStatus, RadicleRoutingEntry, RadicleSeededRepo, RadicleStatus, RadicleSyncReport,
 };
 
 #[cfg(test)]
@@ -458,6 +458,150 @@ mod tests {
                 .iter()
                 .any(|r| r.rid == rid)
         );
+
+        node_b.shutdown();
+        node_a.shutdown();
+    }
+
+    #[test]
+    fn reconcile_lists_and_recovers_wiped_storage_offline() {
+        let tmp = tempdir().unwrap();
+        let mut cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+        cfg.radicle.node_enabled = false;
+        let store = StateStore::open(&cfg.state_dir).unwrap();
+        store
+            .create_user("bresilla", None, None, true, false)
+            .unwrap();
+        let mgr = RepoManager::new(cfg.clone(), store.clone(), EventBus::default());
+        let rp = RepoPath::parse("bresilla/reconcile-offline").unwrap();
+        mgr.create_repo(&rp, Some(false), Some("offline recovery"), None)
+            .unwrap();
+        let bare = rp.bare_disk_path(&cfg.repos_dir);
+        write_file_in_bare_repo(
+            &bare,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "README.md".into(),
+                content: b"# offline\n".to_vec(),
+                message: "init".into(),
+                author: CommitAuthor {
+                    name: "alice".into(),
+                    email: "alice@example.com".into(),
+                },
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        let rad = RadicleEngine::new(cfg.clone(), store.clone());
+        let published = rad.publish(&rp).unwrap();
+        let old_rid = published.rid.expect("rid");
+
+        // Simulate wiped RAD_HOME/storage while keeping keys and repos/*.json.
+        std::fs::remove_dir_all(cfg.radicle.rad_home.join("storage")).unwrap();
+
+        let seeded_before = rad.list_seeded_repos().unwrap();
+        let entry = seeded_before
+            .iter()
+            .find(|r| r.rid == old_rid)
+            .expect("published repo must remain listed when storage is missing");
+        assert!(!entry.in_storage);
+        assert_eq!(entry.policy, "allow");
+        assert!(!rad.status(Some(&rp)).unwrap().repo.unwrap().in_storage);
+
+        let report = rad.reconcile_published_repos(false).unwrap();
+        assert_eq!(report.total_published, 1);
+        assert_eq!(report.reinitialized, 1);
+        assert_eq!(report.failed, 0);
+
+        let after_rec = store.get_repo_by_path(&rp).unwrap().unwrap();
+        let new_rid = after_rec.rid.expect("new rid");
+        assert!(rad.status(Some(&rp)).unwrap().repo.unwrap().in_storage);
+        assert!(
+            rad.list_seeded_repos()
+                .unwrap()
+                .iter()
+                .any(|r| r.rid == new_rid && r.in_storage)
+        );
+    }
+
+    #[test]
+    fn reconcile_recovers_original_rid_from_connected_peer() {
+        let tmp_a = tempdir().unwrap();
+        let mut cfg_a =
+            VecoConfig::for_dirs(tmp_a.path().join("repos"), tmp_a.path().join("state"));
+        cfg_a.radicle.listen = vec!["127.0.0.1:0".to_string()];
+        let store_a = StateStore::open(&cfg_a.state_dir).unwrap();
+        store_a
+            .create_user("bresilla", None, None, true, false)
+            .unwrap();
+        let mgr_a = RepoManager::new(cfg_a.clone(), store_a.clone(), EventBus::default());
+        let rp = RepoPath::parse("bresilla/peer-recover").unwrap();
+        mgr_a
+            .create_repo(&rp, Some(false), Some("peer recovery"), None)
+            .unwrap();
+        let bare_a = rp.bare_disk_path(&cfg_a.repos_dir);
+        write_file_in_bare_repo(
+            &bare_a,
+            &FileWriteRequest {
+                branch: "main".into(),
+                file_path: "README.md".into(),
+                content: b"# v1\n".to_vec(),
+                message: "init".into(),
+                author: CommitAuthor {
+                    name: "alice".into(),
+                    email: "alice@example.com".into(),
+                },
+                expected_old_oid: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+        let node_a = EmbeddedRadicleNode::start_isolated(&cfg_a).unwrap();
+        let rad_a = RadicleEngine::new(cfg_a.clone(), store_a.clone());
+        let published = rad_a.publish(&rp).unwrap();
+        let original_rid = published.rid.expect("rid");
+
+        let tmp_b = tempdir().unwrap();
+        let mut cfg_b =
+            VecoConfig::for_dirs(tmp_b.path().join("repos"), tmp_b.path().join("state"));
+        cfg_b.radicle.listen = vec!["127.0.0.1:0".to_string()];
+        let store_b = StateStore::open(&cfg_b.state_dir).unwrap();
+        let node_b = EmbeddedRadicleNode::start_isolated(&cfg_b).unwrap();
+        let rad_b = RadicleEngine::new(cfg_b.clone(), store_b.clone());
+
+        let peer_a_addr = format!("{}@{}", node_a.nid(), node_a.local_addrs()[0]);
+        assert!(rad_b.connect_peer(&peer_a_addr).unwrap().connected);
+        let (_, fetch_b) = rad_b
+            .seed_external(
+                &original_rid,
+                Some(::radicle::node::policy::Scope::All),
+                true,
+            )
+            .unwrap();
+        assert!(fetch_b.unwrap().ok);
+
+        // Wipe Node A's storage + policies while keeping radicle/keys and repos/*.json.
+        node_a.shutdown();
+        std::fs::remove_dir_all(cfg_a.radicle.rad_home.join("storage")).unwrap();
+        let _ = std::fs::remove_dir_all(cfg_a.radicle.rad_home.join("node"));
+
+        // Restart Node A and connect back to Node B (acting as external seed).
+        let node_a = EmbeddedRadicleNode::start_isolated(&cfg_a).unwrap();
+        let peer_b_addr = format!("{}@{}", node_b.nid(), node_b.local_addrs()[0]);
+        assert!(rad_a.connect_peer(&peer_b_addr).unwrap().connected);
+
+        let report = rad_a.reconcile_published_repos(false).unwrap();
+        assert_eq!(report.total_published, 1);
+        assert_eq!(report.recovered_from_peers, 1);
+        assert_eq!(report.reinitialized, 0);
+        assert_eq!(report.failed, 0);
+
+        let after_rec = store_a.get_repo_by_path(&rp).unwrap().unwrap();
+        assert_eq!(after_rec.rid.as_deref(), Some(original_rid.as_str()));
+        assert!(rad_a.status(Some(&rp)).unwrap().repo.unwrap().in_storage);
 
         node_b.shutdown();
         node_a.shutdown();
