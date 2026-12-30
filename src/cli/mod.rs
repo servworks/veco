@@ -1710,6 +1710,7 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     );
     let rad_task = state.radicle.clone().spawn_event_listener(bus.clone());
     let rad_p2p_task = state.radicle.clone().spawn_p2p_event_listener(bus.clone());
+    let rad_reconcile_task = state.radicle.clone().spawn_startup_reconcile(bus.clone());
     let mirror_task =
         crate::mirror::MirrorEngine::new(cfg.clone(), store.clone()).spawn_workers(bus.clone());
     let webhook_task = crate::webhooks::WebhookEngine::new(cfg.clone(), store.clone())
@@ -1783,6 +1784,7 @@ async fn run_server(cfg: VecoConfig, store: StateStore, bus: EventBus) -> Result
     merge_task.abort();
     rad_task.abort();
     rad_p2p_task.abort();
+    rad_reconcile_task.abort();
     mirror_task.abort();
     webhook_task.abort();
     ci_task.abort();

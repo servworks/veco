@@ -248,6 +248,9 @@ pub struct RadicleRepoStatus {
     pub issue_count: usize,
     /// Number of native `xyz.radicle.patch` COBs in the repository.
     pub patch_count: usize,
+    /// Whether this repository is physically present in `RAD_HOME/storage`.
+    #[serde(default)]
+    pub in_storage: bool,
     /// Last synchronization timestamp.
     pub last_sync_at: Option<chrono::DateTime<Utc>>,
 }
@@ -282,6 +285,44 @@ pub struct RadicleSyncReport {
     pub pushed_to_storage: bool,
     /// Whether `radicle-node` announced updated refs over P2P.
     pub announced_to_node: bool,
+    /// Optional recovery action performed when local storage was missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
+}
+
+/// Per-repository outcome produced by `RadicleEngine::reconcile_published_repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadicleReconcileItem {
+    /// Canonical Veco repository path.
+    pub repo_path: String,
+    /// Radicle repository ID (`rad:z...`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rid: Option<String>,
+    /// Outcome status (`present`, `recovered`, `reinitialized`, `pending`, or `failed`).
+    pub status: String,
+    /// Optional human-readable detail or error message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Summary report returned by `RadicleEngine::reconcile_published_repos`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadicleReconcileReport {
+    /// Total published Veco repositories checked.
+    pub total_published: usize,
+    /// Repositories already present in `RAD_HOME/storage`.
+    pub already_present: usize,
+    /// Repositories recovered from connected Radicle peers with their original RID.
+    pub recovered_from_peers: usize,
+    /// Repositories re-initialized locally when absent from peers.
+    pub reinitialized: usize,
+    /// Repositories waiting for known seeds to connect before recovery.
+    pub pending_peers: usize,
+    /// Repositories that failed reconciliation.
+    pub failed: usize,
+    /// Per-repository outcomes for non-present or failing entries.
+    #[serde(default)]
+    pub details: Vec<RadicleReconcileItem>,
 }
 
 /// Per-seed sync and connection status for a repository from `node.seeds_for`.
@@ -431,11 +472,12 @@ impl RadicleEngine {
                     .map(|v| v.len())
                     .unwrap_or(0);
                 let rid_str = rec.rid.clone().or_else(|| rec.radicle.rid.clone());
-                let (threshold, scope) = match (
+                let (threshold, scope, in_storage) = match (
                     profile.as_ref(),
                     rid_str.as_deref().and_then(|s| RepoId::from_str(s).ok()),
                 ) {
                     (Some(prof), Some(rid)) => {
+                        let in_storage = prof.storage.path_of(&rid).exists();
                         let threshold = prof
                             .storage
                             .repository(rid)
@@ -455,7 +497,7 @@ impl RadicleEngine {
                                 RadicleSeedingScope::Followed => "followed".to_string(),
                                 RadicleSeedingScope::All => "all".to_string(),
                             });
-                        (threshold, scope)
+                        (threshold, scope, in_storage)
                     }
                     _ => (
                         1,
@@ -463,6 +505,7 @@ impl RadicleEngine {
                             RadicleSeedingScope::Followed => "followed".to_string(),
                             RadicleSeedingScope::All => "all".to_string(),
                         },
+                        false,
                     ),
                 };
                 Some(RadicleRepoStatus {
@@ -474,6 +517,7 @@ impl RadicleEngine {
                     scope,
                     issue_count,
                     patch_count,
+                    in_storage,
                     last_sync_at: rec.radicle.last_sync_at,
                 })
             }
@@ -893,6 +937,13 @@ impl RadicleEngine {
         let mut all_rids: BTreeSet<RepoId> = BTreeSet::new();
         all_rids.extend(policies_by_rid.keys().copied());
         all_rids.extend(stored_by_rid.keys().copied());
+        for (rid_str, rec) in &local_by_rid {
+            if rec.radicle.published
+                && let Ok(rid) = RepoId::from_str(rid_str)
+            {
+                all_rids.insert(rid);
+            }
+        }
 
         let default_policy = match self.config.radicle.seeding_policy {
             RadicleSeedingPolicy::Block => SeedingPolicy::Block,
@@ -905,7 +956,13 @@ impl RadicleEngine {
         for rid in all_rids {
             let rid_str = rid.to_string();
             let local = local_by_rid.get(&rid_str);
-            let policy = policies_by_rid.get(&rid).copied().unwrap_or(default_policy);
+            let policy = policies_by_rid.get(&rid).copied().unwrap_or_else(|| {
+                if local.is_some_and(|l| l.radicle.published) {
+                    SeedingPolicy::Allow { scope: Scope::All }
+                } else {
+                    default_policy
+                }
+            });
             let (policy_lbl, scope_lbl) = match policy {
                 SeedingPolicy::Block => ("block".to_string(), "followed".to_string()),
                 SeedingPolicy::Allow { scope } => ("allow".to_string(), scope.to_string()),
@@ -2268,11 +2325,23 @@ impl RadicleEngine {
         let signer = load_signing_key(&self.config, &profile)?;
         let nid_str = profile.public_key.to_string();
 
-        if !profile.storage.path_of(&rid).exists() {
-            return Err(VecoError::NotFound(format!(
-                "Radicle storage repository not found for {rid}"
-            )));
-        }
+        let (rid, recovery) = if !profile.storage.path_of(&rid).exists() {
+            if !rec.radicle.published {
+                return Err(VecoError::NotFound(format!(
+                    "Radicle storage repository not found for {rid}"
+                )));
+            }
+            self.recover_missing_storage_repo(
+                &profile,
+                &rec,
+                &parent,
+                rid,
+                scope.unwrap_or(Scope::All),
+                confirm_announce,
+            )?
+        } else {
+            (rid, None)
+        };
 
         let stored = profile
             .storage
@@ -2285,6 +2354,13 @@ impl RadicleEngine {
             return Err(VecoError::InvalidInput(format!(
                 "Radicle storage visibility for {rid} does not match repository visibility; unpublish and republish"
             )));
+        }
+        let doc_delegates: Vec<String> = doc.delegates().iter().map(ToString::to_string).collect();
+        if !doc_delegates.is_empty() && doc_delegates != rec.radicle.delegates {
+            let _ = self.store.update_repo_silent(rec.uuid, |r| {
+                r.radicle.delegates = doc_delegates.clone();
+                Ok(())
+            });
         }
         let bare_dir = parent.bare_disk_path(&self.config.repos_dir);
 
@@ -2391,6 +2467,270 @@ impl RadicleEngine {
             rid: rid.to_string(),
             pushed_to_storage: push_ok,
             announced_to_node: announced,
+            recovery,
+        })
+    }
+
+    fn recover_missing_storage_repo(
+        &self,
+        profile: &radicle::Profile,
+        rec: &RepoRecord,
+        parent: &RepoPath,
+        rid: RepoId,
+        eff_scope: Scope,
+        reinit_if_known_by_peers: bool,
+    ) -> Result<(RepoId, Option<String>)> {
+        let mut node = Node::new(profile.home.node().join("control.sock"));
+        if profile.policies().ok().is_some_and(|p| {
+            p.seed_policies().ok().is_some_and(|iter| {
+                iter.flatten()
+                    .any(|e| e.rid == rid && matches!(e.policy, SeedingPolicy::Block))
+            })
+        }) && let Ok(mut policies) = profile.policies_mut()
+        {
+            let _ = policies.set_seed_policy(&rid, RadPolicy::Allow);
+        }
+        let _ = profile.seed(rid, eff_scope, &mut node);
+
+        if node.is_running() {
+            if let Ok(report) = self.fetch_rid(&rid.to_string(), None)
+                && report.ok
+                && profile.storage.path_of(&rid).exists()
+            {
+                invalidate_rid_visibility_cache(&self.config.radicle.rad_home, rid);
+                tracing::info!(repo = %parent, rid = %rid, peer = ?report.peer, "recovered Radicle storage from peer");
+                return Ok((rid, Some("recovered_from_peers".to_string())));
+            }
+            let routing_seeds = self.routing_seed_count(rid);
+            if routing_seeds > 0 && !reinit_if_known_by_peers {
+                return Err(VecoError::Radicle(format!(
+                    "Radicle storage missing for {rid}; seed policy restored, waiting for peer fetch ({routing_seeds} seed(s) in routing table)"
+                )));
+            }
+        }
+
+        let signer = load_signing_key(&self.config, profile)?;
+        let new_rid = init_radicle_repository(
+            profile,
+            &signer,
+            rec,
+            parent,
+            self.config.radicle.allow_private_publish,
+        )?;
+        let new_rid_str = new_rid.to_string();
+        let local_did = Did::from(profile.public_key).to_string();
+        self.store.update_repo(rec.uuid, |r| {
+            r.rid = Some(new_rid_str.clone());
+            r.radicle.rid = Some(new_rid_str.clone());
+            if !r.radicle.delegates.contains(&local_did) {
+                r.radicle.delegates.push(local_did.clone());
+            }
+            Ok(())
+        })?;
+        invalidate_rid_visibility_cache(&self.config.radicle.rad_home, rid);
+        invalidate_rid_visibility_cache(&self.config.radicle.rad_home, new_rid);
+        tracing::info!(repo = %parent, old_rid = %rid, new_rid = %new_rid, "reinitialized missing Radicle storage repository");
+        Ok((new_rid, Some("reinitialized".to_string())))
+    }
+
+    /// Reconciles all published local Veco repositories against `RAD_HOME/storage` and node policies.
+    pub fn reconcile_published_repos(
+        &self,
+        reinit_missing: bool,
+    ) -> Result<RadicleReconcileReport> {
+        if !self.config.radicle.enabled {
+            return Ok(RadicleReconcileReport::default());
+        }
+        let profile = ensure_profile(&self.config)?;
+        let mut node = Node::new(self.control_socket_path());
+        let repos = self.store.list_repos()?;
+        let mut report = RadicleReconcileReport::default();
+
+        for rec in repos {
+            if !rec.radicle.published {
+                continue;
+            }
+            if rec.private
+                && !(self.config.radicle.allow_private_publish && rec.radicle.private_federation)
+            {
+                continue;
+            }
+            report.total_published += 1;
+
+            let Ok(rp) = RepoPath::parse(&rec.path) else {
+                report.failed += 1;
+                report.details.push(RadicleReconcileItem {
+                    repo_path: rec.path.clone(),
+                    rid: rec.rid.clone().or_else(|| rec.radicle.rid.clone()),
+                    status: "failed".to_string(),
+                    detail: Some("invalid repository path".to_string()),
+                });
+                continue;
+            };
+
+            let rid_opt = rec
+                .rid
+                .as_deref()
+                .or(rec.radicle.rid.as_deref())
+                .and_then(|s| RepoId::from_str(s).ok());
+
+            if let Some(rid) = rid_opt
+                && profile.storage.path_of(&rid).exists()
+            {
+                let has_allow = profile
+                    .policies()
+                    .ok()
+                    .and_then(|p| p.seed_policy(&rid).ok())
+                    .is_some_and(|e| matches!(e.policy, SeedingPolicy::Allow { .. }));
+                if !has_allow {
+                    let _ = profile.seed(rid, Scope::All, &mut node);
+                }
+                if node.is_running() {
+                    let _ = profile.add_inventory(rid, &mut node);
+                }
+                report.already_present += 1;
+                continue;
+            }
+
+            let res = if rid_opt.is_some() {
+                self.sync_with_options(&rp, Some(Scope::All), reinit_missing)
+            } else {
+                self.publish_with_scope(&rp, Some(Scope::All))
+                    .map(|updated| RadicleSyncReport {
+                        repo_path: rp.canonical(),
+                        rid: updated.rid.or(updated.radicle.rid).unwrap_or_default(),
+                        pushed_to_storage: true,
+                        announced_to_node: node.is_running(),
+                        recovery: Some("reinitialized".to_string()),
+                    })
+            };
+
+            match res {
+                Ok(sync_rep) => match sync_rep.recovery.as_deref() {
+                    Some("recovered_from_peers") => {
+                        report.recovered_from_peers += 1;
+                        report.details.push(RadicleReconcileItem {
+                            repo_path: sync_rep.repo_path,
+                            rid: Some(sync_rep.rid),
+                            status: "recovered".to_string(),
+                            detail: None,
+                        });
+                    }
+                    Some("reinitialized") => {
+                        report.reinitialized += 1;
+                        report.details.push(RadicleReconcileItem {
+                            repo_path: sync_rep.repo_path,
+                            rid: Some(sync_rep.rid),
+                            status: "reinitialized".to_string(),
+                            detail: None,
+                        });
+                    }
+                    _ => {
+                        report.already_present += 1;
+                    }
+                },
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("waiting for peer fetch") {
+                        report.pending_peers += 1;
+                        report.details.push(RadicleReconcileItem {
+                            repo_path: rp.canonical(),
+                            rid: rid_opt.map(|r| r.to_string()),
+                            status: "pending".to_string(),
+                            detail: Some(msg),
+                        });
+                    } else {
+                        report.failed += 1;
+                        report.details.push(RadicleReconcileItem {
+                            repo_path: rp.canonical(),
+                            rid: rid_opt.map(|r| r.to_string()),
+                            status: "failed".to_string(),
+                            detail: Some(msg),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Spawns a startup background task that reconciles missing Radicle storage for published repos.
+    pub fn spawn_startup_reconcile(self, bus: EventBus) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            if !self.config.radicle.enabled {
+                return;
+            }
+            if self.config.radicle.node_enabled {
+                let wait_for_peers = !self.config.radicle.default_seeds.is_empty();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < deadline {
+                    let eng = self.clone();
+                    let ready = tokio::task::spawn_blocking(move || {
+                        if !eng.node_online() {
+                            return false;
+                        }
+                        if !wait_for_peers {
+                            return true;
+                        }
+                        eng.list_sessions()
+                            .map(|s| s.iter().any(|p| p.connected))
+                            .unwrap_or(false)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ready {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+
+            for attempt in 0..2 {
+                let eng = self.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || eng.reconcile_published_repos(false)).await;
+                match res {
+                    Ok(Ok(rep)) => {
+                        let changed = rep.recovered_from_peers + rep.reinitialized;
+                        if changed > 0 || rep.pending_peers > 0 || rep.failed > 0 {
+                            tracing::info!(
+                                total = rep.total_published,
+                                present = rep.already_present,
+                                recovered = rep.recovered_from_peers,
+                                reinitialized = rep.reinitialized,
+                                pending = rep.pending_peers,
+                                failed = rep.failed,
+                                "radicle published repository reconciliation finished"
+                            );
+                            bus.publish(VecoEvent::Radicle {
+                                kind: "reconciled".to_string(),
+                                rid: None,
+                                remote: None,
+                                detail: format!(
+                                    "recovered {}, reinitialized {}, pending {}, failed {}",
+                                    rep.recovered_from_peers,
+                                    rep.reinitialized,
+                                    rep.pending_peers,
+                                    rep.failed
+                                ),
+                            });
+                        }
+                        if rep.pending_peers == 0 || attempt > 0 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "radicle startup reconciliation failed");
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "radicle startup reconciliation task failed");
+                        break;
+                    }
+                }
+            }
         })
     }
 
