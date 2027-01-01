@@ -9,6 +9,50 @@ use crate::error::{Result, VecoError};
 
 const MAX_SEGMENT_LEN: usize = 100;
 
+const RESERVED_ROOT_NAMES: &[&str] = &[
+    "api",
+    "bff",
+    "org",
+    "orgs",
+    "u",
+    "user",
+    "users",
+    "explore",
+    "radicle",
+    "mirrors",
+    "mirror",
+    "health",
+    "healthz",
+    "readyz",
+    "metrics",
+    "settings",
+    "login",
+    "logout",
+    "auth",
+    "oauth",
+    "static",
+    "assets",
+    "robots.txt",
+    "favicon.ico",
+    "sitemap.xml",
+    "search",
+    "snippets",
+    "trash",
+    "new",
+    "admin",
+    "system",
+    "internal",
+    "webhooks",
+    "ci",
+    "lfs",
+];
+
+/// Checks whether a top-level user/org name conflicts with a reserved Veco or Halo route.
+pub fn is_reserved_root_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    RESERVED_ROOT_NAMES.contains(&lower.as_str())
+}
+
 /// Single validated path component used for owners, folders, and repository names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -169,17 +213,17 @@ impl From<NamespacePath> for String {
     }
 }
 
-/// Validated repository path (`owner/[folder/.../]repo`, optionally `.wiki`).
+/// Validated repository path (`owner`, `owner/[folder/.../]repo`, optionally `.wiki`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct RepoPath {
-    namespace: NamespacePath,
+    parent: Option<NamespacePath>,
     name: Segment,
     is_wiki: bool,
 }
 
 impl RepoPath {
-    /// Parses a repository path such as `owner/repo`, `owner/a/b/repo.git`, or `owner/repo.wiki.git`.
+    /// Parses a repository path such as `owner`, `owner/repo`, `owner/a/b/repo.git`, or `owner/repo.wiki.git`.
     pub fn parse(raw: &str) -> Result<Self> {
         if raw.is_empty() || raw.starts_with('/') || raw.ends_with('/') {
             return Err(VecoError::InvalidPath(format!(
@@ -187,16 +231,18 @@ impl RepoPath {
             )));
         }
         let parts: Vec<&str> = raw.split('/').collect();
-        if parts.len() < 2 {
-            return Err(VecoError::InvalidPath(format!(
-                "repository path must include owner and name: {raw}"
-            )));
-        }
 
-        let mut ns_segments = Vec::with_capacity(parts.len() - 1);
-        for part in &parts[..parts.len() - 1] {
-            ns_segments.push(Segment::parse(part)?);
-        }
+        let parent = if parts.len() >= 2 {
+            let mut ns_segments = Vec::with_capacity(parts.len() - 1);
+            for part in &parts[..parts.len() - 1] {
+                ns_segments.push(Segment::parse(part)?);
+            }
+            Some(NamespacePath {
+                segments: ns_segments,
+            })
+        } else {
+            None
+        };
 
         let last = parts[parts.len() - 1];
         let stripped_git = last.strip_suffix(".git").unwrap_or(last);
@@ -208,9 +254,7 @@ impl RepoPath {
 
         let name = Segment::parse(base_name)?;
         Ok(Self {
-            namespace: NamespacePath {
-                segments: ns_segments,
-            },
+            parent,
             name,
             is_wiki,
         })
@@ -222,14 +266,33 @@ impl RepoPath {
         Self::parse(trimmed)
     }
 
-    /// Returns the namespace prefix (owner and any nested folders).
-    pub fn namespace(&self) -> &NamespacePath {
-        &self.namespace
+    /// Returns whether this path targets a top-level user or organization root repository (`owner.git`).
+    pub fn is_root_repo(&self) -> bool {
+        self.parent.is_none()
+    }
+
+    /// Returns the parent namespace prefix (`None` for 1-segment root repositories).
+    pub fn parent_namespace(&self) -> Option<&NamespacePath> {
+        self.parent.as_ref()
+    }
+
+    /// Returns the full namespace path corresponding to this repository's container path.
+    pub fn as_namespace(&self) -> NamespacePath {
+        let mut segments = self
+            .parent
+            .as_ref()
+            .map(|p| p.segments().to_vec())
+            .unwrap_or_default();
+        segments.push(self.name.clone());
+        NamespacePath { segments }
     }
 
     /// Returns the root owner segment.
     pub fn owner(&self) -> &Segment {
-        self.namespace.owner()
+        self.parent
+            .as_ref()
+            .map(NamespacePath::owner)
+            .unwrap_or(&self.name)
     }
 
     /// Returns the repository leaf name (without `.git` or `.wiki`).
@@ -245,7 +308,7 @@ impl RepoPath {
     /// Returns the parent code repository path (identical for non-wiki paths).
     pub fn parent_repo(&self) -> Self {
         Self {
-            namespace: self.namespace.clone(),
+            parent: self.parent.clone(),
             name: self.name.clone(),
             is_wiki: false,
         }
@@ -254,24 +317,31 @@ impl RepoPath {
     /// Returns the sibling wiki repository path.
     pub fn wiki_repo(&self) -> Self {
         Self {
-            namespace: self.namespace.clone(),
+            parent: self.parent.clone(),
             name: self.name.clone(),
             is_wiki: true,
         }
     }
 
-    /// Returns the canonical path string (`owner/folder/repo` or `owner/folder/repo.wiki`).
+    /// Returns the canonical path string (`owner`, `owner/folder/repo`, or `*.wiki`).
     pub fn canonical(&self) -> String {
-        if self.is_wiki {
-            format!("{}/{}.wiki", self.namespace.canonical(), self.name)
+        let leaf = if self.is_wiki {
+            format!("{}.wiki", self.name)
         } else {
-            format!("{}/{}", self.namespace.canonical(), self.name)
+            self.name.as_str().to_string()
+        };
+        match &self.parent {
+            Some(ns) => format!("{}/{leaf}", ns.canonical()),
+            None => leaf,
         }
     }
 
     /// Returns the on-disk bare repository directory under `repos_dir`.
     pub fn bare_disk_path(&self, repos_dir: &Path) -> PathBuf {
-        let mut dir = self.namespace.disk_path(repos_dir);
+        let mut dir = match &self.parent {
+            Some(ns) => ns.disk_path(repos_dir),
+            None => repos_dir.to_path_buf(),
+        };
         let leaf = if self.is_wiki {
             format!("{}.wiki.git", self.name)
         } else {
@@ -281,9 +351,12 @@ impl RepoPath {
         dir
     }
 
-    /// Checks whether this repository resides under the given namespace prefix.
+    /// Checks whether this repository strictly resides inside the given namespace prefix.
     pub fn is_under_namespace(&self, prefix: &NamespacePath) -> bool {
-        let segs = self.namespace.segments();
+        let Some(parent) = &self.parent else {
+            return false;
+        };
+        let segs = parent.segments();
         let p_segs = prefix.segments();
         if segs.len() < p_segs.len() {
             return false;
@@ -294,22 +367,55 @@ impl RepoPath {
             .all(|(a, b)| a.to_lower() == b.to_lower())
     }
 
-    /// Rewrites the namespace prefix when a parent folder is moved.
-    pub fn rebase_namespace(&self, from: &NamespacePath, to: &NamespacePath) -> Result<Self> {
-        if !self.is_under_namespace(from) {
-            return Err(VecoError::InvalidPath(format!(
-                "{} is not under {}",
-                self.canonical(),
-                from.canonical()
-            )));
+    /// Checks whether this repository is the container repo for `prefix` or strictly resides beneath it.
+    pub fn matches_namespace_or_descendant(&self, prefix: &NamespacePath) -> bool {
+        if self.is_under_namespace(prefix) {
+            return true;
         }
-        let mut new_segs = to.segments().to_vec();
-        new_segs.extend_from_slice(&self.namespace.segments()[from.segments().len()..]);
-        Ok(Self {
-            namespace: NamespacePath { segments: new_segs },
-            name: self.name.clone(),
-            is_wiki: self.is_wiki,
-        })
+        let own = self.as_namespace();
+        let own_segs = own.segments();
+        let p_segs = prefix.segments();
+        own_segs.len() == p_segs.len()
+            && own_segs
+                .iter()
+                .zip(p_segs.iter())
+                .all(|(a, b)| a.to_lower() == b.to_lower())
+    }
+
+    /// Rewrites the namespace prefix when a parent folder is moved (including the folder's own repo).
+    pub fn rebase_namespace(&self, from: &NamespacePath, to: &NamespacePath) -> Result<Self> {
+        if let Some(parent) = &self.parent
+            && self.is_under_namespace(from)
+        {
+            let mut new_segs = to.segments().to_vec();
+            new_segs.extend_from_slice(&parent.segments()[from.segments().len()..]);
+            return Ok(Self {
+                parent: Some(NamespacePath { segments: new_segs }),
+                name: self.name.clone(),
+                is_wiki: self.is_wiki,
+            });
+        }
+        if self.matches_namespace_or_descendant(from) {
+            let to_segs = to.segments();
+            let leaf = to_segs.last().expect("non-empty namespace").clone();
+            let parent = if to_segs.len() > 1 {
+                Some(NamespacePath {
+                    segments: to_segs[..to_segs.len() - 1].to_vec(),
+                })
+            } else {
+                None
+            };
+            return Ok(Self {
+                parent,
+                name: leaf,
+                is_wiki: self.is_wiki,
+            });
+        }
+        Err(VecoError::InvalidPath(format!(
+            "{} is not under {}",
+            self.canonical(),
+            from.canonical()
+        )))
     }
 }
 
@@ -357,8 +463,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_nested_and_wiki_paths() {
+    fn accepts_root_nested_and_wiki_paths() {
+        let root = RepoPath::parse("servworks.git").unwrap();
+        assert!(root.is_root_repo());
+        assert!(root.parent_namespace().is_none());
+        assert_eq!(root.canonical(), "servworks");
+        assert_eq!(root.owner().as_str(), "servworks");
+        assert_eq!(root.name().as_str(), "servworks");
+        assert_eq!(
+            root.bare_disk_path(Path::new("/repos")),
+            PathBuf::from("/repos/servworks.git")
+        );
+
+        let root_wiki = RepoPath::parse("servworks.wiki.git").unwrap();
+        assert!(root_wiki.is_root_repo());
+        assert!(root_wiki.is_wiki());
+        assert_eq!(root_wiki.canonical(), "servworks.wiki");
+        assert_eq!(root_wiki.parent_repo().canonical(), "servworks");
+
         let p = RepoPath::parse("bresilla/tools/sub/veco.git").unwrap();
+        assert!(!p.is_root_repo());
         assert_eq!(p.canonical(), "bresilla/tools/sub/veco");
         assert_eq!(p.owner().as_str(), "bresilla");
         assert!(!p.is_wiki());
@@ -367,13 +491,21 @@ mod tests {
         assert_eq!(w.canonical(), "bresilla/tools/veco.wiki");
         assert!(w.is_wiki());
         assert_eq!(w.parent_repo().canonical(), "bresilla/tools/veco");
+
+        let ns = NamespacePath::parse("org1/folder1").unwrap();
+        let folder_repo = RepoPath::parse("org1/folder1.git").unwrap();
+        assert!(!folder_repo.is_under_namespace(&ns));
+        assert!(folder_repo.matches_namespace_or_descendant(&ns));
+        let rebased = folder_repo
+            .rebase_namespace(&ns, &NamespacePath::parse("org1/folder2").unwrap())
+            .unwrap();
+        assert_eq!(rebased.canonical(), "org1/folder2");
     }
 
     #[test]
     fn rejects_invalid_segments() {
         for bad in [
             "",
-            "onlyowner",
             "/leading/slash",
             "trailing/slash/",
             "owner/.veco/repo",
@@ -387,6 +519,11 @@ mod tests {
         ] {
             assert!(RepoPath::parse(bad).is_err(), "expected error for {bad}");
         }
+        assert!(is_reserved_root_name("orgs"));
+        assert!(is_reserved_root_name("API"));
+        assert!(is_reserved_root_name("radicle"));
+        assert!(!is_reserved_root_name("servworks"));
+        assert!(!is_reserved_root_name("bresilla"));
     }
 
     #[test]

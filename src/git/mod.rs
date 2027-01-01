@@ -35,6 +35,9 @@ pub struct FolderEntry {
     pub path: String,
     /// Kind: `"folder"` or `"repo"`.
     pub kind: String,
+    /// Whether a folder entry has an attached sibling `<name>.git` container repository.
+    #[serde(default)]
+    pub has_repo: bool,
 }
 
 /// Outcome of synchronizing a forked repository with its upstream parent.
@@ -96,6 +99,13 @@ impl RepoManager {
             return Err(VecoError::InvalidPath(
                 "cannot create a standalone wiki repository".to_string(),
             ));
+        }
+        if repo_path.is_root_repo() && crate::path::is_reserved_root_name(repo_path.name().as_str())
+        {
+            return Err(VecoError::InvalidPath(format!(
+                "repository name '{}' is reserved",
+                repo_path.name()
+            )));
         }
 
         let owner = repo_path.owner().to_lower();
@@ -783,16 +793,19 @@ impl RepoManager {
                     name: repo_name.to_string(),
                     path: full,
                     kind: "repo".to_string(),
+                    has_repo: true,
                 });
             } else {
                 let full = match &prefix {
                     Some(p) => format!("{p}/{raw_name}"),
                     None => raw_name.clone(),
                 };
+                let sibling_git = dir.join(format!("{raw_name}.git"));
                 entries.push(FolderEntry {
                     name: raw_name,
                     path: full,
                     kind: "folder".to_string(),
+                    has_repo: sibling_git.is_dir(),
                 });
             }
         }
@@ -800,7 +813,7 @@ impl RepoManager {
         Ok(entries)
     }
 
-    /// Moves a nested folder subtree and updates all repository metadata paths underneath it.
+    /// Moves a nested folder subtree (plus any attached `<folder>.git` container repo) and updates metadata.
     pub fn folder_mv(&self, src: &NamespacePath, dst: &NamespacePath) -> Result<usize> {
         if src.segments().len() < 2 || dst.segments().len() < 2 {
             return Err(VecoError::InvalidPath(
@@ -826,14 +839,51 @@ impl RepoManager {
                 "destination folder already exists: {dst}"
             )));
         }
+
+        let src_container_rp = RepoPath::parse(&src.canonical())?;
+        let dst_container_rp = RepoPath::parse(&dst.canonical())?;
+        let src_container_disk = src_container_rp.bare_disk_path(&self.config.repos_dir);
+        let dst_container_disk = dst_container_rp.bare_disk_path(&self.config.repos_dir);
+        let has_container_repo = src_container_disk.exists()
+            || self.store.get_repo_by_path(&src_container_rp)?.is_some();
+        if has_container_repo
+            && (dst_container_disk.exists()
+                || self.store.get_repo_by_path(&dst_container_rp)?.is_some())
+        {
+            return Err(VecoError::Conflict(format!(
+                "destination folder repository already exists: {}",
+                dst_container_rp.canonical()
+            )));
+        }
+
         if let Some(parent) = dst_disk.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        let affected = self.store.list_repos_under(src)?;
+        let affected = self.store.list_repos_in_subtree(src)?;
         let owner_changed = src.owner().to_lower() != dst.owner().to_lower();
 
         move_dir(&src_disk, &dst_disk)?;
+
+        if src_container_disk.exists() {
+            if let Err(err) = move_dir(&src_container_disk, &dst_container_disk) {
+                let _ = move_dir(&dst_disk, &src_disk);
+                return Err(err);
+            }
+            let src_wiki = src_container_rp
+                .wiki_repo()
+                .bare_disk_path(&self.config.repos_dir);
+            if src_wiki.exists() {
+                let dst_wiki = dst_container_rp
+                    .wiki_repo()
+                    .bare_disk_path(&self.config.repos_dir);
+                if let Err(err) = move_dir(&src_wiki, &dst_wiki) {
+                    let _ = move_dir(&dst_container_disk, &src_container_disk);
+                    let _ = move_dir(&dst_disk, &src_disk);
+                    return Err(err);
+                }
+            }
+        }
 
         let mut moved_pairs = Vec::with_capacity(affected.len());
         for repo in &affected {
@@ -1448,5 +1498,104 @@ mod tests {
             .unwrap_err();
             assert_eq!(sym_err.http_status(), 400);
         }
+    }
+
+    #[test]
+    fn container_repos_coexist_and_move_with_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+        let store = StateStore::open(&cfg.state_dir).unwrap();
+        store.create_user("alice", None, None, true, false).unwrap();
+        store
+            .create_org(
+                "acme",
+                None,
+                None,
+                crate::store::OrgVisibility::Public,
+                Some("alice"),
+            )
+            .unwrap();
+        assert!(store.create_user("orgs", None, None, false, false).is_err());
+        assert!(
+            store
+                .create_org(
+                    "api",
+                    None,
+                    None,
+                    crate::store::OrgVisibility::Public,
+                    Some("alice"),
+                )
+                .is_err()
+        );
+
+        let mgr = RepoManager::new(cfg.clone(), store.clone(), EventBus::new(16));
+
+        // User and org root repos coexist with nested folders and repos.
+        let alice_root = mgr
+            .create_repo(&RepoPath::parse("alice").unwrap(), Some(false), None, None)
+            .unwrap();
+        assert_eq!(alice_root.path, "alice");
+        assert!(cfg.repos_dir.join("alice.git").is_dir());
+
+        let acme_root = mgr
+            .create_repo(&RepoPath::parse("acme").unwrap(), Some(false), None, None)
+            .unwrap();
+        assert_eq!(acme_root.path, "acme");
+        assert!(cfg.repos_dir.join("acme.git").is_dir());
+
+        // Folder repo + child repo coexist under acme/libs.
+        mgr.folder_mkdir(&NamespacePath::parse("acme/libs").unwrap())
+            .unwrap();
+        let libs_repo = mgr
+            .create_repo(
+                &RepoPath::parse("acme/libs").unwrap(),
+                Some(false),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(libs_repo.path, "acme/libs");
+        let core_repo = mgr
+            .create_repo(
+                &RepoPath::parse("acme/libs/core").unwrap(),
+                Some(false),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(core_repo.path, "acme/libs/core");
+
+        let acme_entries = mgr
+            .folder_ls(Some(&NamespacePath::parse("acme").unwrap()))
+            .unwrap();
+        let libs_folder = acme_entries
+            .iter()
+            .find(|e| e.kind == "folder" && e.name == "libs")
+            .unwrap();
+        assert!(libs_folder.has_repo);
+
+        // Moving folder moves both the folder repo and all descendants.
+        let moved = mgr
+            .folder_mv(
+                &NamespacePath::parse("acme/libs").unwrap(),
+                &NamespacePath::parse("acme/packages").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(moved, 2);
+        assert!(cfg.repos_dir.join("acme/packages.git").is_dir());
+        assert!(cfg.repos_dir.join("acme/packages/core.git").is_dir());
+        assert!(!cfg.repos_dir.join("acme/libs.git").exists());
+        assert!(
+            store
+                .get_repo_by_path(&RepoPath::parse("acme/packages").unwrap())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_repo_by_path(&RepoPath::parse("acme/packages/core").unwrap())
+                .unwrap()
+                .is_some()
+        );
     }
 }
