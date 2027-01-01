@@ -82,16 +82,39 @@ pub fn handle_raw_shortcut(
     peer_ip: Option<IpAddr>,
 ) -> Option<Response> {
     let trimmed = raw_path.trim_start_matches('/');
-    let (repo_part, rest) = trimmed.split_once("/raw/")?;
+    let mut matched: Option<(RepoPath, &str)> = None;
+    let mut search_from = 0usize;
+    while let Some(rel) = trimmed[search_from..].find("/raw/") {
+        let idx = search_from + rel;
+        let repo_part = &trimmed[..idx];
+        let rest = &trimmed[idx + "/raw/".len()..];
+        if let Ok(cand) = RepoPath::parse_transport(repo_part)
+            && !(cand.is_root_repo() && crate::path::is_reserved_root_name(cand.name().as_str()))
+            && state.store.get_repo_by_path(&cand).ok().flatten().is_some()
+        {
+            matched = Some((cand, rest));
+        }
+        search_from = idx + 1;
+    }
+
+    let (rp, rest) = match matched {
+        Some(pair) => pair,
+        None => {
+            let (repo_part, rest) = trimmed.split_once("/raw/")?;
+            let rp = match RepoPath::parse_transport(repo_part) {
+                Ok(p) => p,
+                Err(e) => return Some((StatusCode::BAD_REQUEST, e.to_string()).into_response()),
+            };
+            if rp.is_root_repo() && crate::path::is_reserved_root_name(rp.name().as_str()) {
+                return None;
+            }
+            (rp, rest)
+        }
+    };
     let (rev, file_path) = rest.split_once('/')?;
     if rev.is_empty() || file_path.is_empty() {
         return None;
     }
-
-    let rp = match RepoPath::parse_transport(repo_part) {
-        Ok(p) => p,
-        Err(e) => return Some((StatusCode::BAD_REQUEST, e.to_string()).into_response()),
-    };
     let principal = match extract_principal_with_peer(headers, via_unix, peer_ip, state) {
         Ok(p) => p,
         Err(e) => return Some((StatusCode::UNAUTHORIZED, e.to_string()).into_response()),

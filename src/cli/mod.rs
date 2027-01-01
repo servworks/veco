@@ -2347,7 +2347,7 @@ async fn handle_repo(
     match cmd.action {
         RepoAction::Ls { namespace, filter } => {
             let list = match namespace {
-                Some(ns) => store.list_repos_under(&NamespacePath::parse(&ns)?)?,
+                Some(ns) => store.list_repos_in_subtree(&NamespacePath::parse(&ns)?)?,
                 None => store.list_repos()?,
             };
             let kept = filter.apply(serde_json::to_value(list)?);

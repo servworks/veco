@@ -482,6 +482,27 @@ async fn list_users(
     Ok(Json(Value::Array(users)))
 }
 
+fn container_repo_visible(state: &AppState, caller: &Principal, canonical: &str) -> bool {
+    let Ok(rp) = RepoPath::parse(canonical) else {
+        return false;
+    };
+    let Ok(Some(rec)) = state.store.get_repo_by_path(&rp) else {
+        return false;
+    };
+    let Ok(policy) = Policy::load_or_default(&state.config.policy_path()) else {
+        return false;
+    };
+    let acl = AclEngine::new(policy, state.store.clone());
+    acl.evaluate(&AuthzRequest {
+        principal: caller.clone(),
+        action: "repo:read".into(),
+        path: rp,
+        ref_name: None,
+        repo: Some(rec),
+    })
+    .is_ok_and(|d| d.allowed)
+}
+
 async fn get_user(
     State(state): State<AppState>,
     Extension(via_unix): Extension<ViaUnixSocket>,
@@ -494,7 +515,14 @@ async fn get_user(
         .store
         .get_user(&username)?
         .ok_or_else(|| VecoError::NotFound(format!("user not found: {username}")))?;
-    Ok(Json(sanitize_user(&u, &caller)))
+    let mut val = sanitize_user(&u, &caller);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "has_repo".into(),
+            Value::Bool(container_repo_visible(&state, &caller, &u.username)),
+        );
+    }
+    Ok(Json(val))
 }
 
 async fn create_user(
@@ -1039,7 +1067,14 @@ async fn get_org(
     if !org_visible_to(&org, &caller) {
         return Err(VecoError::NotFound(format!("org not found: {name}")).into());
     }
-    Ok(Json(serde_json::to_value(org)?))
+    let mut val = serde_json::to_value(&org)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "has_repo".into(),
+            Value::Bool(container_repo_visible(&state, &caller, &org.name)),
+        );
+    }
+    Ok(Json(val))
 }
 
 async fn create_org(
@@ -1273,7 +1308,9 @@ async fn list_repos(
     let acl = AclEngine::new(policy, state.store.clone());
 
     let raw = match q.namespace {
-        Some(ns) => state.store.list_repos_under(&NamespacePath::parse(&ns)?)?,
+        Some(ns) => state
+            .store
+            .list_repos_in_subtree(&NamespacePath::parse(&ns)?)?,
         None => state.store.list_repos()?,
     };
     let mut visible = Vec::new();
@@ -1501,18 +1538,22 @@ async fn list_folders(
             let has_visible_repo = if direct_ok {
                 true
             } else {
-                state.store.list_repos_under(&sub_ns)?.into_iter().any(|r| {
-                    RepoPath::parse(&r.path).is_ok_and(|rp| {
-                        acl.evaluate(&AuthzRequest {
-                            principal: principal.clone(),
-                            action: "repo:read".into(),
-                            path: rp,
-                            ref_name: None,
-                            repo: Some(r),
+                state
+                    .store
+                    .list_repos_in_subtree(&sub_ns)?
+                    .into_iter()
+                    .any(|r| {
+                        RepoPath::parse(&r.path).is_ok_and(|rp| {
+                            acl.evaluate(&AuthzRequest {
+                                principal: principal.clone(),
+                                action: "repo:read".into(),
+                                path: rp,
+                                ref_name: None,
+                                repo: Some(r),
+                            })
+                            .is_ok_and(|d| d.allowed)
                         })
-                        .is_ok_and(|d| d.allowed)
                     })
-                })
             };
             if has_visible_repo {
                 visible.push(entry);
@@ -1997,7 +2038,9 @@ async fn activity_heatmap(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let mut candidate_repos = match owner_clean.as_deref() {
-        Some(ns) => state.store.list_repos_under(&NamespacePath::parse(ns)?)?,
+        Some(ns) => state
+            .store
+            .list_repos_in_subtree(&NamespacePath::parse(ns)?)?,
         None => state.store.list_repos()?,
     };
     candidate_repos.sort_by_key(|a| std::cmp::Reverse(a.last_activity_at()));

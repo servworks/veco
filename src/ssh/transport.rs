@@ -219,3 +219,29 @@ pub async fn run_git_stdio(
     let status = proc.status().await?;
     Ok(status.code().unwrap_or(1))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_root_and_folder_container_ssh_commands() {
+        let root_up = GitSshCommand::try_parse("git-upload-pack 'servworks.git'")
+            .unwrap()
+            .unwrap();
+        assert_eq!(root_up.repo_path().canonical(), "servworks");
+        assert!(root_up.repo_path().is_root_repo());
+
+        let root_rx = GitSshCommand::try_parse("git-receive-pack '/bresilla.git'")
+            .unwrap()
+            .unwrap();
+        assert_eq!(root_rx.repo_path().canonical(), "bresilla");
+        assert!(root_rx.repo_path().is_root_repo());
+
+        let folder_up = GitSshCommand::try_parse("git-upload-pack 'fol/libraries.git'")
+            .unwrap()
+            .unwrap();
+        assert_eq!(folder_up.repo_path().canonical(), "fol/libraries");
+        assert!(!folder_up.repo_path().is_root_repo());
+    }
+}
