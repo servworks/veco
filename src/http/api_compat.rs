@@ -1186,6 +1186,28 @@ async fn repo_wildcard_get(
     let decoded = decode_compat_path(&raw_path);
     let trimmed = decoded.as_str();
 
+    // Disambiguate child repos named like compat suffixes (e.g. `org/folder/branches`)
+    // when the parent folder is not itself a repository.
+    if trimmed.contains('/')
+        && let Ok(exact_rp) = RepoPath::parse(trimmed)
+        && let Ok(Some(exact_rec)) = state.store.get_repo_by_path(&exact_rp)
+    {
+        let parent_is_repo = exact_rp
+            .parent_namespace()
+            .and_then(|ns| RepoPath::parse(&ns.canonical()).ok())
+            .and_then(|prp| state.store.get_repo_by_path(&prp).ok().flatten())
+            .is_some();
+        if !parent_is_repo {
+            check_acl(&state, &principal, "repo:read", &exact_rp)?;
+            return Ok(Json(serde_json::to_value(to_compat_repo(
+                &exact_rec,
+                &state.config.domain,
+                &state.config.server.ssh_user,
+            ))?)
+            .into_response());
+        }
+    }
+
     // GET /api/v1/repos/{*repo}/raw/{*file}
     if let Some((repo_str, file_path)) = split_compat_repo_subpath(&state.store, trimmed, "/raw/") {
         let rp = RepoPath::parse(&repo_str)?;

@@ -812,6 +812,11 @@ impl StateStore {
     ) -> Result<UserRecord> {
         let seg = Segment::parse(username)?;
         let canonical = seg.to_lower();
+        if crate::path::is_reserved_root_name(&canonical) {
+            return Err(VecoError::InvalidPath(format!(
+                "username '{canonical}' is reserved"
+            )));
+        }
 
         let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "namespaces"))?;
         let mut users: Vec<UserRecord> = read_json_or_default(&self.users_path())?;
@@ -1031,6 +1036,11 @@ impl StateStore {
     ) -> Result<OrgRecord> {
         let seg = Segment::parse(name)?;
         let canonical = seg.to_lower();
+        if crate::path::is_reserved_root_name(&canonical) {
+            return Err(VecoError::InvalidPath(format!(
+                "organization name '{canonical}' is reserved"
+            )));
+        }
 
         let _lock = FileLock::exclusive(&lock_file(&self.state_dir, "namespaces"))?;
         let users: Vec<UserRecord> = read_json_or_default(&self.users_path())?;
@@ -1585,13 +1595,27 @@ impl StateStore {
             .find(|r| r.path.to_ascii_lowercase() == target))
     }
 
-    /// Lists repositories inside a given namespace subtree.
+    /// Lists repositories strictly inside a given namespace subtree.
     pub fn list_repos_under(&self, prefix: &NamespacePath) -> Result<Vec<RepoRecord>> {
         let repos = self.list_repos()?;
         let mut matched = Vec::new();
         for repo in repos {
             if let Ok(rp) = RepoPath::parse(&repo.path)
                 && rp.is_under_namespace(prefix)
+            {
+                matched.push(repo);
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Lists repositories matching `prefix` itself (container repo) or strictly inside it.
+    pub fn list_repos_in_subtree(&self, prefix: &NamespacePath) -> Result<Vec<RepoRecord>> {
+        let repos = self.list_repos()?;
+        let mut matched = Vec::new();
+        for repo in repos {
+            if let Ok(rp) = RepoPath::parse(&repo.path)
+                && rp.matches_namespace_or_descendant(prefix)
             {
                 matched.push(repo);
             }

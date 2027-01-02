@@ -875,3 +875,224 @@ async fn desk_write_pat_allows_refs_desk_and_issues_only() {
 
     server_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn container_repos_smart_http_api_and_folder_move() {
+    let tmp = tempdir().unwrap();
+    let cfg = VecoConfig::for_dirs(tmp.path().join("repos"), tmp.path().join("state"));
+    let store = StateStore::open(&cfg.state_dir).unwrap();
+    store
+        .create_user(
+            "alice",
+            Some("Alice"),
+            Some("alice@example.com"),
+            true,
+            false,
+        )
+        .unwrap();
+    store
+        .create_org("acme", None, None, OrgVisibility::Public, Some("alice"))
+        .unwrap();
+
+    let auth = AuthService::new(store.clone());
+    let (token, _) = auth
+        .create_token("alice", "admin", vec![TokenScope::Admin], None)
+        .unwrap();
+
+    let state = AppState::new(cfg.clone(), store.clone(), EventBus::new(64));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_task = tokio::spawn(async move {
+        let _ = serve_tcp(state, listener).await;
+    });
+
+    let http = reqwest::Client::new();
+
+    // Create user root repo, org root repo, folder, folder repo, and child repo.
+    for path in ["alice", "acme"] {
+        let r = http
+            .post(format!("{base_url}/api/v1/veco/repos"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "path": path, "private": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201, "failed to create root repo {path}");
+    }
+    let mk = http
+        .post(format!("{base_url}/api/v1/veco/folders"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "path": "acme/libs" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mk.status(), 201);
+    for path in ["acme/libs", "acme/libs/core"] {
+        let r = http
+            .post(format!("{base_url}/api/v1/veco/repos"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "path": path, "private": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201, "failed to create {path}");
+    }
+
+    // Push README.md to org root repo `acme.git` and folder repo `acme/libs.git`.
+    for (repo_rel, body) in [
+        ("acme", "# Acme Org\n"),
+        ("acme/libs", "# Acme Libraries\n"),
+    ] {
+        let wt = tmp
+            .path()
+            .join(format!("wt_{}", repo_rel.replace('/', "_")));
+        fs::create_dir_all(&wt).unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(&wt)
+                .args(["init", "-b", "main"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        configure_git_identity(&wt);
+        fs::write(wt.join("README.md"), body).unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(&wt)
+                .args(["add", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(&wt)
+                .args(["commit", "-m", "initial readme"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let remote = format!("http://alice:{token}@{addr}/{repo_rel}.git");
+        let push = Command::new("git")
+            .current_dir(&wt)
+            .args(["push", &remote, "HEAD:refs/heads/main"])
+            .output()
+            .unwrap();
+        assert!(
+            push.status.success(),
+            "push to {repo_rel}.git failed: {}",
+            String::from_utf8_lossy(&push.stderr)
+        );
+    }
+
+    // Verify raw shortcut, native repo summary, org/user has_repo, folder_ls has_repo, and subtree list.
+    let raw = http
+        .get(format!("{base_url}/acme/raw/main/README.md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw.status(), 200);
+    assert_eq!(raw.text().await.unwrap(), "# Acme Org\n");
+
+    let sum: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/veco/repo/acme/-/summary"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sum["repo"]["path"], "acme");
+
+    let org_v: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/veco/orgs/acme"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(org_v["has_repo"], true);
+
+    let user_v: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/veco/users/alice"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(user_v["has_repo"], true);
+
+    let folders: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/veco/folders?path=acme"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let libs_entry = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "folder" && e["name"] == "libs")
+        .unwrap();
+    assert_eq!(libs_entry["has_repo"], true);
+
+    let subtree: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/veco/repos?namespace=acme"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let paths: Vec<&str> = subtree
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"acme"));
+    assert!(paths.contains(&"acme/libs"));
+    assert!(paths.contains(&"acme/libs/core"));
+
+    // Move folder `acme/libs` -> `acme/packages` and clone moved folder repo via Smart HTTP.
+    let mv = http
+        .post(format!("{base_url}/api/v1/veco/folders/mv"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "src": "acme/libs", "dst": "acme/packages" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mv.status(), 200);
+
+    let clone_dst = tmp.path().join("cloned_packages");
+    let clone = Command::new("git")
+        .args([
+            "clone",
+            &format!("http://alice:{token}@{addr}/acme/packages.git"),
+            clone_dst.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        clone.status.success(),
+        "clone of moved folder repo failed: {}",
+        String::from_utf8_lossy(&clone.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(clone_dst.join("README.md")).unwrap(),
+        "# Acme Libraries\n"
+    );
+
+    server_task.abort();
+}

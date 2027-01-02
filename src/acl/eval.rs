@@ -1274,4 +1274,154 @@ effect = "deny"
         assert!(!arch.allowed);
         assert_eq!(arch.reason, DecisionReason::ArchivedLock);
     }
+
+    #[test]
+    fn root_and_folder_container_repo_acl_and_token_scoping() {
+        let (_tmp, _cfg, store, mgr) = setup_fixture();
+        let acme_root = RepoPath::parse("acme").unwrap();
+        let bresilla_root = RepoPath::parse("bresilla").unwrap();
+        let folder_repo = RepoPath::parse("acme/libs").unwrap();
+        let child_repo = RepoPath::parse("acme/libs/core").unwrap();
+
+        mgr.create_repo(&acme_root, Some(true), None, None).unwrap();
+        mgr.create_repo(&bresilla_root, Some(true), None, None)
+            .unwrap();
+        mgr.create_repo(&folder_repo, Some(true), None, None)
+            .unwrap();
+        mgr.create_repo(&child_repo, Some(true), None, None)
+            .unwrap();
+
+        let engine = AclEngine::new(Policy::starter(), store);
+
+        // User owns their own root repo; non-owner is denied.
+        let owner = Principal::User {
+            username: "bresilla".into(),
+            is_admin: false,
+            token_scopes: None,
+            repo_grants: None,
+        };
+        let bob = Principal::User {
+            username: "bob".into(),
+            is_admin: false,
+            token_scopes: None,
+            repo_grants: None,
+        };
+        assert!(
+            engine
+                .evaluate(&AuthzRequest {
+                    principal: owner.clone(),
+                    action: "repo:write".into(),
+                    path: bresilla_root.clone(),
+                    ref_name: None,
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            !engine
+                .evaluate(&AuthzRequest {
+                    principal: bob,
+                    action: "repo:read".into(),
+                    path: bresilla_root,
+                    ref_name: None,
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+
+        // Exact token grant on `acme` allows `acme.git` and denies `acme/libs.git`.
+        let mut exact_grants = std::collections::BTreeMap::new();
+        exact_grants.insert(
+            "acme".to_string(),
+            crate::auth::VecoRepoPerm {
+                read: true,
+                write: true,
+                admin: false,
+            },
+        );
+        let exact_tok = Principal::User {
+            username: "bresilla".into(),
+            is_admin: false,
+            token_scopes: None,
+            repo_grants: Some(exact_grants),
+        };
+        assert!(
+            engine
+                .evaluate(&AuthzRequest {
+                    principal: exact_tok.clone(),
+                    action: "repo:write".into(),
+                    path: acme_root.clone(),
+                    ref_name: None,
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            !engine
+                .evaluate(&AuthzRequest {
+                    principal: exact_tok,
+                    action: "repo:read".into(),
+                    path: folder_repo.clone(),
+                    ref_name: None,
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+
+        // Container + subtree grants (`acme/libs` + `acme/libs/**`) cover both container and children.
+        let mut folder_grants = std::collections::BTreeMap::new();
+        let rw = crate::auth::VecoRepoPerm {
+            read: true,
+            write: true,
+            admin: false,
+        };
+        folder_grants.insert("acme/libs".to_string(), rw.clone());
+        folder_grants.insert("acme/libs/**".to_string(), rw);
+        let folder_tok = Principal::User {
+            username: "bresilla".into(),
+            is_admin: false,
+            token_scopes: None,
+            repo_grants: Some(folder_grants),
+        };
+        assert!(
+            engine
+                .evaluate(&AuthzRequest {
+                    principal: folder_tok.clone(),
+                    action: "repo:write".into(),
+                    path: folder_repo,
+                    ref_name: None,
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            engine
+                .evaluate(&AuthzRequest {
+                    principal: folder_tok.clone(),
+                    action: "repo:write".into(),
+                    path: child_repo,
+                    ref_name: None,
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            !engine
+                .evaluate(&AuthzRequest {
+                    principal: folder_tok,
+                    action: "repo:read".into(),
+                    path: acme_root,
+                    ref_name: None,
+                    repo: None,
+                })
+                .unwrap()
+                .allowed
+        );
+    }
 }

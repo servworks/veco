@@ -43,7 +43,7 @@ pub fn execute_ssh_command(
         "ls" => {
             let ns = tokens.get(1).map(|s| NamespacePath::parse(s)).transpose()?;
             let list = match ns {
-                Some(ref prefix) => store.list_repos_under(prefix)?,
+                Some(ref prefix) => store.list_repos_in_subtree(prefix)?,
                 None => store.list_repos()?,
             };
             let mut out = String::new();

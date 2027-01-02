@@ -109,14 +109,16 @@ pub fn build_palette_index(
         }
 
         if let Ok(rp) = RepoPath::parse(&repo.path) {
-            let segs = rp.namespace().segments();
-            for depth in 2..=segs.len() {
-                let folder_path = segs[..depth]
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                folders.insert(folder_path);
+            if let Some(ns) = rp.parent_namespace() {
+                let segs = ns.segments();
+                for depth in 2..=segs.len() {
+                    let folder_path = segs[..depth]
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    folders.insert(folder_path);
+                }
             }
 
             let bare = rp.bare_disk_path(&cfg.repos_dir);
